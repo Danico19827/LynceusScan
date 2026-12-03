@@ -483,7 +483,8 @@ class GridSnapTests(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="snaplegacy_"))
         self.addCleanup(shutil.rmtree, tmp, True)
         paths = []
-        for tile, value in zip(tiles, (10.0, 20.0)):
+        # Two tiles paired with two values by construction.
+        for tile, value in zip(tiles, (10.0, 20.0), strict=True):
             transform, cols, rows = tile_transform(tile, 0.3)
             arr = np.full((rows, cols), value, np.float32)
             path = tmp / f"{tile['tile_id']}.tif"
@@ -656,6 +657,151 @@ class BigTiffTests(unittest.TestCase):
             self.assertEqual(magic, 43, path.name)
             arr, _, _, _ = _read(path)
             self.assertTrue(bool((arr == 1.0).all()))
+
+    def test_accumulators_fast_path_exact_parity(self) -> None:
+        from lynceus.processing.raster.accumulators import CountAccumulator, TileAccumulator
+
+        tile = {
+            "tile_id": "t_acc",
+            "core_x_min": 0.0,
+            "core_x_max": 4.0,
+            "core_y_min": 0.0,
+            "core_y_max": 4.0,
+        }
+        # Points hitting cells: (c=0,r=3) -> [10.0, 20.0], (c=2,r=1) -> [5.5], rest empty
+        xs = np.array([0.5, 0.5, 2.5], dtype=np.float64)
+        ys = np.array([0.5, 0.5, 2.5], dtype=np.float64)
+        zs = np.array([10.0, 20.0, 5.5], dtype=np.float64)
+
+        for reducer, c0_want in (("min", 10.0), ("max", 20.0), ("mean", 15.0)):
+            acc = TileAccumulator(tile, 1.0, reducer=reducer)
+            acc.add(xs, ys, zs)
+            grid, _ = acc.result()
+            self.assertEqual(grid.shape, (4, 4))
+            self.assertAlmostEqual(float(grid[3, 0]), c0_want, places=5)
+            self.assertAlmostEqual(float(grid[1, 2]), 5.5, places=5)
+            self.assertEqual(float(grid[0, 0]), -9999.0)
+
+        c_acc = CountAccumulator(tile, 1.0)
+        c_acc.add(xs, ys)
+        g_cnt, _ = c_acc.result(mode="count")
+        self.assertEqual(float(g_cnt[3, 0]), 2.0)
+        self.assertEqual(float(g_cnt[1, 2]), 1.0)
+        self.assertEqual(float(g_cnt[0, 0]), -9999.0)
+
+        s_acc = CountAccumulator(tile, 1.0)
+        s_acc.add_sum(xs, ys, np.array([4.0, 6.0, 9.0], dtype=np.float64))
+        g_sum, _ = s_acc.result(mode="mean")
+        self.assertAlmostEqual(float(g_sum[3, 0]), 5.0, places=5)
+        self.assertAlmostEqual(float(g_sum[1, 2]), 9.0, places=5)
+
+        u_acc = CountAccumulator(tile, 1.0)
+        u_acc.add_unique(xs, ys, np.array([7, 7, 3], dtype=np.int32))
+        g_uni, _ = u_acc.result(mode="unique")
+        self.assertEqual(float(g_uni[3, 0]), 1.0)
+        self.assertEqual(float(g_uni[1, 2]), 1.0)
+
+    def test_window_side_aligned_to_256(self) -> None:
+        from lynceus.processing.raster import _window_side
+
+        for budget in (1, 1024, 1 << 20, 100 << 20, 560 << 20, 4 << 30):
+            side = _window_side(budget, 8, 6)
+            self.assertEqual(side % 256, 0)
+            self.assertGreaterEqual(side, 256)
+            self.assertLessEqual(side, 4096)
+
+    def test_valid_metadata_tags_and_block_occupancy_parity(self) -> None:
+        import rasterio
+        from lynceus.processing.raster_io import (
+            _valid_box_and_occ_streaming,
+            _valid_box_streaming,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            arr = np.full((1200, 1300), -9999.0, dtype=np.float32)
+            arr[100:250, 150:320] = 42.5
+            arr[1050:1150, 1100:1250] = 88.0
+            p = root / "tagged.tif"
+            write_geotiff(p, arr, Affine(1.0, 0.0, 0.0, 0.0, -1.0, 1200.0), crs=CRS)
+            box = _valid_box_streaming(str(p), -9999.0)
+            self.assertEqual(box, (150, 100, 1250, 1150))
+            box2, occ, bs, all_fin = _valid_box_and_occ_streaming(str(p), -9999.0, 1024)
+            self.assertEqual(box2, box)
+            self.assertEqual(bs, 1024)
+            self.assertTrue(all_fin)
+            self.assertEqual(occ, {(0, 0), (1, 1)})
+            with rasterio.open(p) as src:
+                tags = src.tags()
+                self.assertIn("lynceus_valid_box", tags)
+                self.assertIn("lynceus_occ", tags)
+
+    def test_finish_mosaic_large_subtiled_matches_direct_bit_exact(self) -> None:
+        rng = np.random.default_rng(123)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srcs = []
+            for idx, (ox, oy) in enumerate(((0, 0), (550, 0), (0, 550), (550, 550))):
+                arr = (rng.random((600, 600)) * 50.0 + 100.0).astype(np.float32)
+                arr[rng.random((600, 600)) < 0.05] = -9999.0
+                if idx == 3:
+                    arr[200:, 200:] = -9999.0
+                p = root / f"f{idx}.tif"
+                write_geotiff(
+                    p,
+                    arr,
+                    Affine(1.0, 0.0, float(ox), 0.0, -1.0, float(1200 - oy)),
+                    crs=CRS,
+                )
+                srcs.append(p)
+            direct = root / "direct.tif"
+            windowed = root / "windowed.tif"
+            finish_mosaic(
+                srcs,
+                direct,
+                crs=CRS,
+                fill_dist_m=3.0,
+                smooth_sigma=1.0,
+                median_size=3,
+                resolution=1.0,
+                memory_budget_bytes=None,
+            )
+            finish_mosaic(
+                srcs,
+                windowed,
+                crs=CRS,
+                fill_dist_m=3.0,
+                smooth_sigma=1.0,
+                median_size=3,
+                resolution=1.0,
+                memory_budget_bytes=1,
+            )
+            da, dt, _, _ = _read(direct)
+            wa, wt, _, _ = _read(windowed)
+            self.assertEqual(da.shape, wa.shape)
+            self.assertEqual(tuple(dt), tuple(wt))
+            self.assertTrue(np.array_equal(da, wa, equal_nan=True))
+
+    def test_terrain_ops_bit_exact_variants(self) -> None:
+        from scipy.ndimage import gaussian_filter
+        from lynceus.processing.terrain_ops import fill_holes, smooth_nodata
+
+        rng = np.random.default_rng(9)
+        dense = (rng.random((128, 128)) * 40.0 + 100.0).astype(np.float32)
+        ref_dense = gaussian_filter(dense, sigma=1.0).astype(np.float32)
+        self.assertTrue(np.array_equal(smooth_nodata(dense, 1.0, -9999.0), ref_dense))
+        self.assertTrue(np.array_equal(fill_holes(dense, 0.5, 3.0, -9999.0), dense))
+
+        void = np.full((64, 64), -9999.0, dtype=np.float32)
+        self.assertTrue(np.array_equal(smooth_nodata(void, 1.0, -9999.0), void))
+        self.assertTrue(np.array_equal(fill_holes(void, 0.5, 3.0, -9999.0), void))
+
+        island = np.full((120, 120), -9999.0, dtype=np.float32)
+        island[40:80, 40:80] = dense[:40, :40]
+        island[55:60, 55:60] = -9999.0
+        filled = fill_holes(island, 1.0, 4.0, -9999.0)
+        self.assertTrue((filled[55:60, 55:60] != -9999.0).all())
+        self.assertTrue((filled[:30, :] == -9999.0).all())
 
 
 if __name__ == "__main__":

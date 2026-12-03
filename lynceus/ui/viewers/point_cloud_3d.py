@@ -10,13 +10,9 @@ Tiles are shown with their buffers to avoid visual gaps; the export node is
 responsible for removing overlap from final products.
 """
 
-import hashlib
+import logging
 import math
-import os
-import sys
-from pathlib import Path
 
-import laspy
 import numpy as np
 from OpenGL.GL import (
     GL_COLOR_BUFFER_BIT,
@@ -37,415 +33,219 @@ from OpenGL.GL import (
     glGetString,
     glPointSize,
     glUniform1f,
+    glViewport,
 )
 
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QMatrix4x4, QPixmap, QSurfaceFormat, QVector3D
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSizeF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QFontMetrics,
+    QIcon,
+    QImage,
+    QMatrix4x4,
+    QPainter,
+    QPen,
+    QPixmap,
+    QPolygonF,
+    QSurfaceFormat,
+    QVector3D,
+)
 from PySide6.QtOpenGL import (
     QOpenGLBuffer,
+    QOpenGLFramebufferObject,
+    QOpenGLFramebufferObjectFormat,
     QOpenGLShader,
     QOpenGLShaderProgram,
     QOpenGLVertexArrayObject,
 )
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QSlider,
+    QToolButton,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from lynceus.plugins.locale import t
-from lynceus.ui.viewers.base import BaseViewer, viewer_title
+from lynceus.ui.translate import language_changed
+from lynceus.ui.viewers.base import (
+    SNAPSHOT_SCALE,
+    BaseViewer,
+    viewer_title,
+    widget_image,
+)
 from lynceus.ui.viewers.palette import elevation_colors
 from lynceus.ui.viewers.registry import register
 
-# ---------------------------------------------------------------------------
-# OpenGL constants (avoid relying on constant bindings)
-# ---------------------------------------------------------------------------
-DISPLAY_POINT_BUDGET = 1_500_000
-MIN_DISPLAY_POINT_BUDGET = 750_000
-MAX_DISPLAY_POINT_BUDGET = 100_000_000
-POINT_MEMORY_ESTIMATE = 88  # retained arrays, upload preparation, and VBO allowance
-VIEWER_CHUNK = 1_000_000
+from lynceus.ui.viewers.point_cloud_loader import (
+    BACKGROUND,
+    CLASS_COLORS as CLASS_COLORS,
+    CLASS_NAMES as CLASS_NAMES,
+    CROSS_SECTION_DOTS_MAX,
+    GRID_COLOR,
+    INTEGRATED_AUTO_POINT_CAP as INTEGRATED_AUTO_POINT_CAP,
+    MAX_DISPLAY_POINT_BUDGET as MAX_DISPLAY_POINT_BUDGET,
+    MIN_DISPLAY_POINT_BUDGET as MIN_DISPLAY_POINT_BUDGET,
+    _auto_point_budget as _auto_point_budget,
+    _bounded_sample_merge as _bounded_sample_merge,
+    _CLASS_COLOR_LUT as _CLASS_COLOR_LUT,
+    _interleaved_points,
+    _localize_coordinates as _localize_coordinates,
+    _PointCloudLoader,
+    _shuffled_order,
+    class_display_name as class_display_name,
+    classification_colors,
+    classify_gpu as classify_gpu,
+    cross_section,
+    cross_section_stats,
+    elevation_labels,
+    filter_points_by_class,
+    find_cached_preview as find_cached_preview,
+    legend_entries,
+    load_preview_cache as load_preview_cache,
+    note_gpu_renderer,
+    preview_cache_dir as preview_cache_dir,
+    preview_cache_name as preview_cache_name,
+    reservoir_downsample as reservoir_downsample,
+    save_preview_cache as save_preview_cache,
+    scene_stats,
+    section_extent,
+    stats_chip_lines,
+)
 
-def legend_entries(classes: np.ndarray | None) -> list[tuple[int, str, tuple]]:
-    """Legend rows for the ASPRS classes present: ``(code, name, rgb)``.
-
-    Pure helper (unit-tested): unknown codes fall back to ``Class {n}``
-    grey so future LAS classes never break the legend.
-    """
-    if classes is None:
-        return []
-    rows = []
-    for code in sorted({int(c) for c in np.unique(classes)}):
-        if 0 <= code < len(CLASS_NAMES):
-            name = CLASS_NAMES[code]
-        else:
-            name = f"Class {code}"
-        if 0 <= code < len(CLASS_COLORS):
-            rgb = tuple(float(v) for v in CLASS_COLORS[code])
-        else:
-            rgb = (0.65, 0.65, 0.65)
-        rows.append((code, name, rgb))
-    return rows
+logger = logging.getLogger(__name__)
 
 
-def _legend_position(view_w: int, view_h: int, legend_w: int,
-                     legend_h: int, margin: int = 8):
+def _legend_position(view_w: int, legend_w: int, margin: int = 8):
     """Top-right corner for the floating legend (pure helper, tested)."""
-    from PySide6.QtCore import QPoint
-
     return QPoint(max(0, view_w - legend_w - margin), margin)
 
 
-# ASPRS LAS class names for the classification legend (catalog keys).
-CLASS_NAMES = (
-    "Created",             # 0 never classified
-    "Unclassified",        # 1
-    "Ground",              # 2
-    "Low vegetation",      # 3
-    "Medium vegetation",   # 4
-    "High vegetation",     # 5
-    "Building",            # 6
-    "Low point",           # 7 noise
-    "Model key-point",     # 8
-    "Water",               # 9
-    "Rail",                # 10
-    "Road surface",        # 11
-    "Overlap",             # 12
-    "Wire guard",          # 13
-    "Wire conductor",      # 14
-    "Transmission tower",  # 15
-    "Wire connector",      # 16
-    "Bridge deck",         # 17
-    "High noise",          # 18
-)
-
-BACKGROUND = (0.043, 0.059, 0.102)  # #0b0f1a
-SINGLE_COLOR = (0.49, 0.62, 0.83)  # #7d9fd4
-GRID_COLOR = (0.18, 0.23, 0.31)  # #2f3a4f
-CLASS_COLORS = np.array(
-    [
-        (0.55, 0.55, 0.55),  # 0 created / never classified
-        (0.75, 0.75, 0.75),  # 1 unclassified
-        (0.32, 0.70, 0.24),  # 2 ground
-        (0.42, 0.56, 0.24),  # 3 low vegetation
-        (0.12, 0.52, 0.16),  # 4 medium vegetation
-        (0.05, 0.35, 0.10),  # 5 high vegetation
-        (0.25, 0.25, 0.28),  # 6 building
-        (0.92, 0.25, 0.18),  # 7 low noise
-        (0.95, 0.70, 0.12),  # 8 model key point
-        (0.10, 0.55, 0.85),  # 9 water
-        (0.55, 0.35, 0.20),  # 10 rail
-        (0.70, 0.25, 0.75),  # 11 road surface
-        (0.80, 0.45, 0.15),  # 12 overlap
-        (0.85, 0.15, 0.55),  # 13 wire guard
-        (0.75, 0.75, 0.20),  # 14 wire conductor
-        (0.95, 0.20, 0.65),  # 15 transmission tower
-        (0.45, 0.45, 0.50),  # 16 wire connector
-        (0.85, 0.15, 0.15),  # 17 bridge deck
-        (0.98, 0.05, 0.05),  # 18 high noise
-    ],
-    dtype=np.float32,
-)
-_CLASS_COLOR_LUT = np.full((256, 3), (0.65, 0.65, 0.65), dtype=np.float32)
-_CLASS_COLOR_LUT[: len(CLASS_COLORS)] = CLASS_COLORS
+def elevation_ramp_image(width: int = 12, height: int = 120) -> QImage:
+    """Vertical elevation ramp matching the point colors (top = highest)."""
+    steps = np.linspace(1.0, 0.0, height, dtype=np.float32)
+    colors = (elevation_colors(steps) * 255.0).astype(np.uint8)
+    rgb = np.ascontiguousarray(np.repeat(colors[:, None, :], width, axis=1))
+    return QImage(
+        rgb.data, width, height, rgb.strides[0],
+        QImage.Format.Format_RGB888,
+    ).copy()
 
 
-def classification_colors(classes: np.ndarray) -> np.ndarray:
-    """Map LAS classes to stable colors without allocating per class names."""
-    values = np.asarray(classes)
-    if values.dtype == np.uint8:
-        return _CLASS_COLOR_LUT[values]
-    values = np.asarray(classes, dtype=np.int64)
-    colors = np.full((values.size, 3), (0.65, 0.65, 0.65), dtype=np.float32)
-    valid = (values >= 0) & (values < len(CLASS_COLORS))
-    colors[valid] = CLASS_COLORS[values[valid]]
-    return colors
+def class_swatch_icon(rgb, size: int = 12, dim: bool = False) -> QIcon:
+    """Solid-color swatch for a class row; dimmed when the class is off."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    color = QColor(int(rgb[0] * 255), int(rgb[1] * 255), int(rgb[2] * 255))
+    if dim:
+        color.setAlpha(90)
+    painter = QPainter(pixmap)
+    painter.fillRect(pixmap.rect(), color)
+    painter.end()
+    return QIcon(pixmap)
 
 
-INTEGRATED_AUTO_POINT_CAP = 6_000_000
+class _SectionChart(QWidget):
+    """Vertical cross-section scatter (distance vs height), class-colored.
 
-_detected_gpu_class: str | None = None
-
-
-def classify_gpu(vendor: str, renderer: str) -> str:
-    """Bucket a GL renderer: discrete/integrated/software/unknown.
-
-    Heuristic from the renderer string (documented approximation, unit
-    tested): unknown renderers are never punished (treated as discrete).
+    Presentation only: the panel feeds it points already sliced by
+    ``cross_section``; painting groups them by class so a whole section
+    costs one draw call per class instead of one per point.
     """
-    text = f"{vendor or ''} {renderer or ''}".lower()
-    if any(mark in text for mark in (
-            "llvmpipe", "swiftshader", "softpipe", "software")):
-        return "software"
-    if "arc" in text:
-        return "discrete"  # Intel Arc dGPUs report an Intel vendor
-    if any(mark in text for mark in (
-            "intel", "mali", "adreno", "videocore", "apple",
-            "radeon graphics", " vega", "vega ")):
-        return "integrated"
-    if any(mark in text for mark in ("nvidia", "geforce", "quadro",
-                                     "radeon rx", "radeon pro", "tesla")):
-        return "discrete"
-    return "unknown"
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("pointCloudSectionChart")
+        self.setFixedHeight(150)
+        self._groups: list[tuple[tuple[int, int, int], np.ndarray, np.ndarray]] = []
+        self._has_points = False
+        self._span = 0.0
 
-def note_gpu_renderer(vendor, renderer) -> None:
-    """Cache the machine GPU class from a live GL context (first wins)."""
-    global _detected_gpu_class
-    if _detected_gpu_class is not None:
-        return
-    try:
-        def text(value) -> str:
-            if isinstance(value, bytes):
-                return value.decode("utf-8", errors="replace")
-            return str(value or "")
-        _detected_gpu_class = classify_gpu(text(vendor), text(renderer))
-    except Exception:
-        pass
+    def set_section(
+        self,
+        along: np.ndarray,
+        z: np.ndarray,
+        classes: np.ndarray | None,
+    ) -> None:
+        self._groups = []
+        self._has_points = bool(along.size)
+        if not self._has_points:
+            self._span = 0.0
+            self.update()
+            return
+        count = int(along.size)
+        if count > CROSS_SECTION_DOTS_MAX:
+            stride = int(np.ceil(count / CROSS_SECTION_DOTS_MAX))
+            along = along[::stride]
+            z = z[::stride]
+            classes = classes[::stride] if classes is not None else None
+        self._span = float(along.max() - along.min()) if along.size else 0.0
+        if classes is None:
+            self._groups.append(((176, 183, 198), along, z))
+        else:
+            codes = np.asarray(classes).astype(np.int64)
+            colors = classification_colors(codes)
+            for code in np.unique(codes):
+                picked = codes == code
+                rgb = colors[picked][0]
+                self._groups.append((
+                    (int(rgb[0] * 255), int(rgb[1] * 255), int(rgb[2] * 255)),
+                    along[picked], z[picked],
+                ))
+        self.update()
 
+    def paintEvent(self, event) -> None:
+        from lynceus.ui.branding import THEME_COLORS
 
-def _auto_point_budget(available_bytes: int, gpu_class: str | None) -> int:
-    """Auto point budget: 10% of available RAM, GPU-aware (pure)."""
-    try:
-        adaptive = int(int(available_bytes) * 0.10 / POINT_MEMORY_ESTIMATE)
-    except (TypeError, ValueError, OverflowError):
-        return DISPLAY_POINT_BUDGET
-    if gpu_class in ("integrated", "software"):
-        adaptive = min(adaptive, INTEGRATED_AUTO_POINT_CAP)
-    return max(MIN_DISPLAY_POINT_BUDGET,
-               min(MAX_DISPLAY_POINT_BUDGET, adaptive))
-
-
-PREVIEW_CACHE_VERSION = 1
-PREVIEW_CACHE_KEEP = 5
-
-
-def preview_cache_dir(root=None) -> Path:
-    """Local (non-roaming) dir for decimated preview clouds."""
-    from lynceus.plugins.store import local_data_root
-
-    override = root if root is not None else os.environ.get(
-        "LYNCEUS_PREVIEW_CACHE_DIR")
-    base = Path(override) if override else local_data_root()
-    return base / "previews"
-
-
-def preview_fingerprint(path: str) -> str | None:
-    """Short identity of a source file (path, size, mtime)."""
-    try:
-        info = os.stat(path)
-    except OSError:
-        return None
-    raw = f"{path}|{info.st_size}|{info.st_mtime_ns}"
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
-
-
-def preview_cache_name(fingerprint: str, budget: int) -> str:
-    return f"preview_{fingerprint}_{int(budget)}.npz"
-
-
-def _prune_preview_cache(directory: Path, keep: int = PREVIEW_CACHE_KEEP,
-                         fingerprint: str | None = None) -> None:
-    """Keep the newest entries (optionally only one file's lineage)."""
-    try:
-        entries = sorted(directory.glob("preview_*.npz"),
-                         key=lambda p: p.stat().st_mtime, reverse=True)
-    except OSError:
-        return
-    if fingerprint is not None:
-        entries = [p for p in entries if f"_{fingerprint}_" not in p.name]
-    for stale in entries[keep:]:
-        try:
-            stale.unlink()
-        except OSError:
-            pass
-
-
-def save_preview_cache(directory: Path, fingerprint: str, budget: int,
-                       positions: np.ndarray, rgb: np.ndarray | None,
-                       classes: np.ndarray | None,
-                       origin: np.ndarray) -> Path | None:
-    """Persist a loader-result preview (atomic tmp+rename, then prune)."""
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-        target = directory / preview_cache_name(fingerprint, budget)
-        tmp = target.with_suffix(".tmp")
-        payload = {
-            "positions": np.ascontiguousarray(positions, dtype=np.float32),
-            "origin": np.ascontiguousarray(origin, dtype=np.float64),
-            "budget": np.array([int(budget),
-                                1 if rgb is not None else 0,
-                                1 if classes is not None else 0],
-                               dtype=np.int64),
-        }
-        if rgb is not None:
-            payload["rgb"] = np.ascontiguousarray(rgb, dtype=np.float32)
-        if classes is not None:
-            payload["classes"] = np.ascontiguousarray(classes, dtype=np.uint8)
-        with open(tmp, "wb") as handle:
-            np.savez(handle, **payload)
-        os.replace(tmp, target)
-        _prune_preview_cache(directory)
-        return target
-    except (OSError, ValueError):
-        return None
-
-
-def load_preview_cache(path: Path) -> tuple | None:
-    """Read a cached preview; None when missing or unreadable."""
-    try:
-        with np.load(path, allow_pickle=False) as stored:
-            positions = np.asarray(stored["positions"], dtype=np.float32)
-            origin = np.asarray(stored["origin"], dtype=np.float64)
-            budget, has_rgb, has_classes = (
-                int(v) for v in stored["budget"])
-            rgb = (np.asarray(stored["rgb"], dtype=np.float32)
-                   if has_rgb and "rgb" in stored else None)
-            classes = (np.asarray(stored["classes"], dtype=np.uint8)
-                       if has_classes and "classes" in stored else None)
-    except (OSError, ValueError, KeyError):
-        return None
-    if positions.ndim != 2 or positions.shape[1] != 3:
-        return None
-    count = positions.shape[0]
-    if ((rgb is not None and rgb.shape[0] != count)
-            or (classes is not None and classes.shape[0] != count)):
-        return None
-    return positions, rgb, classes, origin, int(budget)
-
-
-def find_cached_preview(directory: Path, fingerprint: str,
-                        budget: int) -> tuple[Path, int] | None:
-    """Smallest cached budget of this file covering the request."""
-    try:
-        options = []
-        for path in directory.glob(f"preview_{fingerprint}_*.npz"):
-            try:
-                stored = int(path.stem.rsplit("_", 1)[1])
-            except (ValueError, IndexError):
-                continue
-            if stored >= budget:
-                options.append((stored, path))
-    except OSError:
-        return None
-    if not options:
-        return None
-    options.sort()
-    return options[0][1], options[0][0]
-
-
-def reservoir_downsample(positions: np.ndarray, rgb: np.ndarray | None,
-                         classes: np.ndarray | None, cap: int,
-                         seed: int) -> tuple:
-    """Uniform subsample of resident arrays (deterministic by seed)."""
-    count = positions.shape[0]
-    if count <= cap or cap <= 0:
-        return positions, rgb, classes
-    scores = np.random.default_rng(seed).random(count)
-    pick = np.argpartition(scores, cap - 1)[:cap]
-    return (positions[pick],
-            rgb[pick] if rgb is not None else None,
-            classes[pick] if classes is not None else None)
-
-
-def _settings_point_budget() -> int | None:
-    """Preferences point budget (explicit preset) or None for auto."""
-    try:
-        from PySide6.QtCore import QSettings
-
-        from lynceus.ui.settings_keys import (
-            DISPLAY_BUDGET_DEFAULT,
-            DISPLAY_BUDGET_KEY,
-            SETTINGS_APP,
-            SETTINGS_ORG,
-        )
-
-        raw = QSettings(SETTINGS_ORG, SETTINGS_APP).value(
-            DISPLAY_BUDGET_KEY, DISPLAY_BUDGET_DEFAULT
-        )
-        if raw is None or str(raw).strip().lower() == "auto":
-            return None
-        return max(
-            MIN_DISPLAY_POINT_BUDGET,
-            min(MAX_DISPLAY_POINT_BUDGET, int(raw)),
-        )
-    except Exception:
-        return None
-
-
-def safe_display_point_budget() -> int:
-    """Choose a point budget from current system memory with hard safety bounds."""
-    try:
-        import os
-        import psutil
-
-        preset = _settings_point_budget()
-        if preset is not None:
-            return preset
-        override = os.environ.get("LYNCEUS_VIEWER_POINT_BUDGET", "").strip()
-        if override:
-            return max(
-                MIN_DISPLAY_POINT_BUDGET,
-                min(MAX_DISPLAY_POINT_BUDGET, int(override)),
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(THEME_COLORS["surface"]))
+        painter.setPen(QPen(QColor(THEME_COLORS["border"]), 1))
+        painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
+        if not self._has_points:
+            painter.setPen(QColor(THEME_COLORS["muted"]))
+            painter.drawText(
+                self.rect(), Qt.AlignmentFlag.AlignCenter,
+                t("No points in the section"),
             )
-        available = int(psutil.virtual_memory().available)
-        return _auto_point_budget(available, _detected_gpu_class)
-    except (ImportError, TypeError, ValueError, OSError):
-        return DISPLAY_POINT_BUDGET
-
-
-def _localize_coordinates(
-    x: np.ndarray,
-    y: np.ndarray,
-    z: np.ndarray,
-    origin: np.ndarray,
-) -> np.ndarray:
-    """Rebase projected coordinates before float32 conversion for OpenGL."""
-    return np.column_stack((x - origin[0], y - origin[1], z - origin[2])).astype(
-        np.float32, copy=False
-    )
-
-
-def _bounded_sample_merge(
-    current: tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None] | None,
-    scores: np.ndarray,
-    positions: np.ndarray,
-    rgb: np.ndarray | None,
-    classes: np.ndarray | None,
-    limit: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Keep only the lowest deterministic random priorities seen so far."""
-    if current is not None and current[0].size >= limit:
-        candidate_mask = scores < current[0].max()
-        if not np.any(candidate_mask):
-            return current
-        scores = scores[candidate_mask]
-        positions = positions[candidate_mask]
-        if rgb is not None:
-            rgb = rgb[candidate_mask]
-        if classes is not None:
-            classes = classes[candidate_mask]
-
-    if current is None:
-        merged = (scores, positions, rgb, classes)
-    else:
-        old_scores, old_positions, old_rgb, old_classes = current
-        merged = (
-            np.concatenate((old_scores, scores)),
-            np.concatenate((old_positions, positions)),
-            np.concatenate((old_rgb, rgb)) if old_rgb is not None else None,
-            np.concatenate((old_classes, classes)) if old_classes is not None else None,
+            painter.end()
+            return
+        left, right, top, bottom = 46, 10, 8, 16
+        width = max(1, self.width() - left - right)
+        height = max(1, self.height() - top - bottom)
+        z_min = min(float(group[2].min()) for group in self._groups)
+        z_max = max(float(group[2].max()) for group in self._groups)
+        z_span = (z_max - z_min) or 1.0
+        x_span = self._span or 1.0
+        x_origin = min(float(group[1].min()) for group in self._groups)
+        for color, along, z in self._groups:
+            xs = left + (along - x_origin) / x_span * width
+            ys = top + (z_max - z) / z_span * height
+            points = QPolygonF([QPointF(float(x), float(y))
+                                for x, y in zip(xs, ys, strict=False)])
+            pen = QPen(QColor(*color), 2.0)
+            pen.setCosmetic(True)
+            painter.setPen(pen)
+            painter.drawPoints(points)
+        metrics = QFontMetrics(self.font())
+        painter.setPen(QColor(THEME_COLORS["muted"]))
+        painter.drawText(left - 4 - metrics.horizontalAdvance(f"{z_max:.2f}"),
+                         top + metrics.ascent(), f"{z_max:.2f}")
+        painter.drawText(left - 4 - metrics.horizontalAdvance(f"{z_min:.2f}"),
+                         top + height, f"{z_min:.2f}")
+        end_text = f"{self._span:.1f}"
+        painter.drawText(
+            left + width - metrics.horizontalAdvance(end_text),
+            self.height() - 3, end_text,
         )
-
-    if merged[0].size <= limit:
-        return merged
-    selected = np.argpartition(merged[0], limit - 1)[:limit]
-    return tuple(values[selected] if values is not None else None for values in merged)
+        painter.end()
 
 
 POINT_VERTEX = """
@@ -484,467 +284,6 @@ void main() {
 """
 
 
-class _PointCloudLoader:
-    def __init__(self, tiles: list[dict], on_progress=None):
-        self._tiles = tiles
-        self._on_progress = on_progress
-        self._progress_done = 0
-        self._progress_total = 0
-
-    def _account(self, count: int) -> None:
-        """Determinate progress: decoded points vs header total."""
-        callback = self._on_progress
-        if callback is None or self._progress_total <= 0:
-            return
-        self._progress_done += max(0, int(count))
-        try:
-            callback(min(self._progress_done, self._progress_total),
-                     self._progress_total)
-        except Exception:
-            pass
-
-    def run(self, cancelled):
-        try:
-            point_budget = safe_display_point_budget()
-            tile_cap = max(1, point_budget // max(1, len(self._tiles)))
-            normalized_tiles = [
-                tile if isinstance(tile, dict) else {"file": tile}
-                for tile in self._tiles
-            ]
-            bounds = []
-            totals = []
-            for tile in normalized_tiles:
-                if cancelled.is_set():
-                    return None
-                path = tile.get("file")
-                if not path:
-                    continue
-                with laspy.open(path) as reader:
-                    bounds.append(
-                        (
-                            np.asarray(reader.header.mins, dtype=np.float64),
-                            np.asarray(reader.header.maxs, dtype=np.float64),
-                        )
-                    )
-                    totals.append(
-                        int(getattr(reader.header, "point_count", 0) or 0))
-            if not bounds:
-                return None
-            self._progress_total = sum(totals)
-            self._progress_done = 0
-            origin = (
-                np.min([item[0] for item in bounds], axis=0)
-                + np.max([item[1] for item in bounds], axis=0)
-            ) / 2.0
-            cached = self._try_preview_cache(
-                normalized_tiles, point_budget, origin, cancelled)
-            if cached is not None:
-                return cached
-
-            pos_parts: list[np.ndarray] = []
-            rgb_parts: list[np.ndarray | None] = []
-            class_parts: list[np.ndarray | None] = []
-            has_rgb = False
-            has_classes = False
-            for tile in normalized_tiles:
-                if cancelled.is_set():
-                    return None
-                tile_pos, tile_rgb, tile_classes, tile_has_rgb, tile_has_classes = (
-                    self._load_tile(tile, tile_cap, origin, cancelled)
-                )
-                if tile_pos is not None:
-                    pos_parts.append(tile_pos)
-                    rgb_parts.append(tile_rgb)
-                    class_parts.append(tile_classes)
-                    has_rgb |= tile_has_rgb
-                    has_classes |= tile_has_classes
-
-            if not pos_parts:
-                return None
-
-            positions = np.concatenate(pos_parts)
-            rgb = (
-                np.concatenate(
-                    [
-                        part
-                        if part is not None
-                        else np.tile(
-                            np.array(SINGLE_COLOR, dtype=np.float32),
-                            (pos_parts[index].shape[0], 1),
-                        )
-                        for index, part in enumerate(rgb_parts)
-                    ]
-                )
-                if has_rgb
-                else None
-            )
-            classes = (
-                np.concatenate(
-                    [
-                        part
-                        if part is not None
-                        else np.full(pos_parts[index].shape[0], 255, dtype=np.uint8)
-                        for index, part in enumerate(class_parts)
-                    ]
-                )
-                if has_classes
-                else None
-            )
-            self._save_preview_cache(
-                normalized_tiles, point_budget, origin, cancelled,
-                positions, rgb, classes)
-            return positions, rgb, classes, None
-        except MemoryError as exc:
-            raise RuntimeError("Not enough memory to load the point cloud") from exc
-        except Exception as exc:
-            raise RuntimeError(f"Error loading point cloud: {exc}") from exc
-
-    @staticmethod
-    def _cacheable_single_file(tiles) -> str | None:
-        """Source path when the payload is one plain file (else None)."""
-        if len(tiles) != 1:
-            return None
-        tile = tiles[0]
-        if not isinstance(tile, dict):
-            return None
-        if tile.get("crop_core", False):
-            return None
-        path = tile.get("file")
-        return path if path else None
-
-    def _try_preview_cache(self, tiles, budget: int, origin,
-                           cancelled):
-        """Instant uniform sample: exact hit, or downsample of a larger one.
-
-        Misses (and multi-file payloads) fall through to the full decode;
-        the winner is persisted afterwards by ``_save_preview_cache``.
-        """
-        path = self._cacheable_single_file(tiles)
-        if path is None or cancelled.is_set():
-            return None
-        fingerprint = preview_fingerprint(path)
-        if fingerprint is None:
-            return None
-        try:
-            directory = preview_cache_dir()
-        except Exception:
-            return None
-        found = find_cached_preview(directory, fingerprint, budget)
-        if found is None:
-            return None
-        cached_path, stored_budget = found
-        stored = load_preview_cache(cached_path)
-        if stored is None:
-            return None
-        positions, rgb, classes, _origin, _stored = stored
-        if positions.shape[0] > budget:
-            seed = int.from_bytes(
-                bytes.fromhex(fingerprint), "little") % (2 ** 31)
-            positions, rgb, classes = reservoir_downsample(
-                positions, rgb, classes, budget, seed)
-        self._progress_done = self._progress_total
-        if self._on_progress is not None and self._progress_total > 0:
-            try:
-                self._on_progress(self._progress_total, self._progress_total)
-            except Exception:
-                pass
-        return positions, rgb, classes, None
-
-    def _save_preview_cache(self, tiles, budget: int, origin,
-                            cancelled, positions, rgb, classes) -> None:
-        """Persist this uniform sample for instant future loads."""
-        if cancelled.is_set():
-            return
-        path = self._cacheable_single_file(tiles)
-        if path is None:
-            return
-        fingerprint = preview_fingerprint(path)
-        if fingerprint is None:
-            return
-        try:
-            directory = preview_cache_dir()
-        except Exception:
-            return
-        save_preview_cache(directory, fingerprint, budget, positions, rgb,
-                           classes, origin)
-
-    def _load_tile(
-        self, tile: dict, tile_cap: int, origin: np.ndarray, cancelled
-    ):
-        path = tile.get("file")
-        if not path:
-            return None, None, None, False, False
-        has_core = tile.get("crop_core", False) and all(
-            key in tile
-            for key in ("core_x_min", "core_y_min", "core_x_max", "core_y_max")
-        )
-        with laspy.open(
-            path, laz_backend=laspy.LazBackend.LazrsParallel
-        ) as reader:
-            header = reader.header
-            dimensions = set(header.point_format.dimension_names)
-            has_rgb = {"red", "green", "blue"}.issubset(dimensions)
-            has_classes = "classification" in dimensions
-            file_mins = np.asarray(header.mins, dtype=np.float64)
-            file_maxs = np.asarray(header.maxs, dtype=np.float64)
-            is_copc = any(
-                str(getattr(vlr, "user_id", "")).strip("\x00").lower() == "copc"
-                and getattr(vlr, "record_id", None) == 1
-                for vlr in (*(header.vlrs or ()), *(header.evlrs or ()))
-            )
-            total = int(getattr(header, "point_count", 0) or 0)
-            if is_copc:
-                return self._load_copc_tile(
-                    tile, tile_cap, origin, cancelled, header, file_mins,
-                    file_maxs, has_rgb, has_classes, has_core,
-                )
-            return self._load_plain_tile(
-                reader, tile, tile_cap, total, origin, cancelled,
-                has_rgb, has_classes, has_core,
-            )
-
-    def _load_copc_tile(
-        self, tile, tile_cap, origin, cancelled, header, file_mins,
-        file_maxs, has_rgb, has_classes, has_core,
-    ):
-        """COPC resolution query (own reader); falls back to plain scan."""
-        path = tile.get("file")
-        seed = int.from_bytes(
-            hashlib.sha1(path.encode("utf-8")).digest()[:8], "little"
-        )
-        rng = np.random.default_rng(seed)
-        sample = None
-
-        def consume(points) -> None:
-            nonlocal sample
-            if cancelled.is_set():
-                return
-            x = np.asarray(points.x)
-            y = np.asarray(points.y)
-            z = np.asarray(points.z)
-            self._account(int(x.size))
-            if has_core:
-                mask = (
-                    (x >= tile["core_x_min"])
-                    & (x < tile["core_x_max"])
-                    & (y >= tile["core_y_min"])
-                    & (y < tile["core_y_max"])
-                )
-                x, y, z = x[mask], y[mask], z[mask]
-            if not x.size:
-                return
-            positions = _localize_coordinates(x, y, z, origin)
-            rgb = None
-            if has_rgb:
-                channels = [
-                    np.asarray(getattr(points, channel), dtype=np.float32)
-                    for channel in ("red", "green", "blue")
-                ]
-                if has_core:
-                    channels = [channel[mask] for channel in channels]
-                scale = (
-                    255.0
-                    if max(float(channel.max()) for channel in channels) <= 255
-                    else 65535.0
-                )
-                rgb = np.column_stack(channels).astype(np.float32, copy=False) / scale
-            classes = (
-                np.asarray(points.classification, dtype=np.uint8)
-                if has_classes
-                else None
-            )
-            if has_core and classes is not None:
-                classes = classes[mask]
-            scores = rng.random(positions.shape[0])
-            sample = _bounded_sample_merge(
-                sample, scores, positions, rgb, classes, tile_cap
-            )
-
-        queried = False
-        try:
-            from laspy import copc
-
-            query_mins = file_mins.copy()
-            query_maxs = file_maxs.copy()
-            if has_core:
-                query_mins[:2] = (tile["core_x_min"], tile["core_y_min"])
-                query_maxs[:2] = (tile["core_x_max"], tile["core_y_max"])
-            extent = np.maximum(query_maxs - query_mins, 1e-6)
-            resolution = max(
-                float(np.cbrt(np.prod(extent) / tile_cap)), 1e-3
-            )
-            copc_reader = getattr(copc, "CopcReader", None)
-            open_reader = getattr(copc_reader, "open", None)
-            bounds_type = getattr(copc, "Bounds", None)
-            if callable(open_reader) and bounds_type is not None:
-                with open_reader(path) as copc_reader:
-                    query = getattr(copc_reader, "query", None)
-                    if callable(query):
-                        points = query(
-                            bounds=bounds_type(query_mins, query_maxs),
-                            resolution=resolution,
-                        )
-                        consume(points)
-                        queried = True
-        except MemoryError:
-            raise
-        except Exception:
-            queried = False
-
-        if not queried:
-            with laspy.open(
-                path, laz_backend=laspy.LazBackend.LazrsParallel
-            ) as reader:
-                total = int(getattr(reader.header, "point_count", 0) or 0)
-                self._consume_chunks(
-                    reader, tile, tile_cap, total,
-                    origin, cancelled, has_rgb, has_classes, has_core,
-                    consume,
-                )
-        if sample is None:
-            return None, None, None, has_rgb, has_classes
-        _, positions, rgb, classes = sample
-        return positions, rgb, classes, has_rgb, has_classes
-
-    def _load_plain_tile(
-        self, reader, tile, tile_cap, total, origin, cancelled,
-        has_rgb, has_classes, has_core,
-    ):
-        """Single-open chunk scan with a uniform reservoir past the cap."""
-        seed = int.from_bytes(
-            hashlib.sha1(tile.get("file", "").encode("utf-8")).digest()[:8],
-            "little",
-        )
-        rng = np.random.default_rng(seed)
-        sample = None
-        # Fast path: the header count fits the cap, so every point is kept
-        # and the reservoir (scores + repeated argpartition/concatenates,
-        # quadratic over chunks) is pure overhead.
-        exact = 0 < total <= tile_cap
-        pos_list: list[np.ndarray] = []
-        rgb_list: list[np.ndarray] = []
-        cls_list: list[np.ndarray] = []
-
-        def consume(points) -> None:
-            nonlocal sample
-            if cancelled.is_set():
-                return
-            x = np.asarray(points.x)
-            y = np.asarray(points.y)
-            z = np.asarray(points.z)
-            self._account(int(x.size))
-            if has_core:
-                mask = (
-                    (x >= tile["core_x_min"])
-                    & (x < tile["core_x_max"])
-                    & (y >= tile["core_y_min"])
-                    & (y < tile["core_y_max"])
-                )
-                x, y, z = x[mask], y[mask], z[mask]
-            if not x.size:
-                return
-            positions = _localize_coordinates(x, y, z, origin)
-            rgb = None
-            if has_rgb:
-                channels = [
-                    np.asarray(getattr(points, channel), dtype=np.float32)
-                    for channel in ("red", "green", "blue")
-                ]
-                if has_core:
-                    channels = [channel[mask] for channel in channels]
-                scale = (
-                    255.0
-                    if max(float(channel.max()) for channel in channels) <= 255
-                    else 65535.0
-                )
-                rgb = np.column_stack(channels).astype(np.float32, copy=False) / scale
-            classes = (
-                np.asarray(points.classification, dtype=np.uint8)
-                if has_classes
-                else None
-            )
-            if has_core and classes is not None:
-                classes = classes[mask]
-            if exact:
-                pos_list.append(positions)
-                if rgb is not None:
-                    rgb_list.append(rgb)
-                if classes is not None:
-                    cls_list.append(classes)
-                return
-            scores = rng.random(positions.shape[0])
-            sample = _bounded_sample_merge(
-                sample, scores, positions, rgb, classes, tile_cap
-            )
-
-        self._consume_chunks(
-            reader, tile, tile_cap, total, origin, cancelled, has_rgb,
-            has_classes, has_core, consume,
-        )
-        if exact:
-            if not pos_list:
-                return None, None, None, has_rgb, has_classes
-            return (
-                np.concatenate(pos_list),
-                np.concatenate(rgb_list) if has_rgb else None,
-                np.concatenate(cls_list) if has_classes else None,
-                has_rgb,
-                has_classes,
-            )
-        if sample is None:
-            return None, None, None, has_rgb, has_classes
-        _, positions, rgb, classes = sample
-        return positions, rgb, classes, has_rgb, has_classes
-
-    @staticmethod
-    def _consume_chunks(reader, tile, tile_cap, total, origin, cancelled,
-                        has_rgb, has_classes, has_core, consume) -> None:
-        """Plain sequential scan (single open, shared by all paths)."""
-        for chunk in reader.chunk_iterator(VIEWER_CHUNK):
-            if cancelled.is_set():
-                return
-            consume(chunk)
-
-# ---------------------------------------------------------------------------
-# OpenGL view
-# ---------------------------------------------------------------------------
-def _interleaved_points(
-    positions: np.ndarray,
-    rgb: np.ndarray | None,
-    classes: np.ndarray | None,
-    color_mode: str,
-) -> np.ndarray:
-    """Pack positions + colors for one VBO upload (single allocation).
-
-    Every color source is float32, so filling the halves in place is
-    value-identical to the old hstack-then-astype while skipping a full
-    extra buffer and pass (2.4 GB at 100M points).
-    """
-    count = positions.shape[0]
-    out = np.empty((count, 6), dtype=np.float32)
-    out[:, :3] = positions
-    if color_mode == "rgb" and rgb is not None:
-        out[:, 3:] = rgb
-    elif color_mode == "classification" and classes is not None:
-        out[:, 3:] = classification_colors(classes)
-    elif color_mode == "elevation":
-        out[:, 3:] = elevation_colors(positions[:, 2])
-    else:
-        out[:, 3:] = np.asarray(SINGLE_COLOR, dtype=np.float32)
-    return out
-
-
-def _shuffled_order(count: int) -> np.ndarray:
-    """Deterministic draw order for density subsampling (built lazily).
-
-    The eager arange+shuffle cost ~400 MB + seconds at 100M points, yet
-    density 100 (the default) never reads it.
-    """
-    order = np.arange(count, dtype=np.int32)
-    np.random.default_rng(0).shuffle(order)
-    return order
-
-
 class _GLView(QOpenGLWidget):
     upload_requested = Signal()
     points_uploaded = Signal(int)
@@ -978,6 +317,8 @@ class _GLView(QOpenGLWidget):
         self._distance = 10.0
         self._target = QVector3D(0.0, 0.0, 0.0)
         self._fov = 45.0
+        self._bg_rgb = BACKGROUND
+        self._show_axes = True
 
         # data
         self._source_positions: np.ndarray | None = None
@@ -994,6 +335,8 @@ class _GLView(QOpenGLWidget):
         self._upload_timer = QTimer(self)
         self._upload_timer.setInterval(1)
         self._upload_timer.timeout.connect(self._upload_next_points_chunk)
+        # Active class codes for classification-mode filtering.
+        self._active_class_codes: frozenset[int] | None = None
         self._upload_total_bytes = 0
         self._upload_done_bytes = 0
 
@@ -1057,6 +400,17 @@ class _GLView(QOpenGLWidget):
         self._color_mode = mode
         self.upload_requested.emit()
 
+    def set_active_classes(self, codes: frozenset[int] | None) -> None:
+        """Show only the given LAS class codes; None shows all (default)."""
+        if codes == self._active_class_codes:
+            return
+        self._active_class_codes = codes
+        # Force re-upload so colors reflect new filter.
+        self._refresh_display(reset_view=False)
+
+    def active_class_codes(self) -> frozenset[int] | None:
+        return self._active_class_codes
+
     def set_density(self, percent: int) -> None:
         self._density = max(10, min(100, int(percent)))
         self._refresh_display(reset_view=False)
@@ -1083,6 +437,12 @@ class _GLView(QOpenGLWidget):
 
     def point_count(self) -> int:
         return self._display_count
+
+    def source_point_count(self) -> int:
+        """Points in the loaded cloud, before any class filter or density."""
+        if self._source_positions is None:
+            return 0
+        return int(self._source_positions.shape[0])
 
     def color_mode(self) -> str:
         return self._color_mode
@@ -1165,13 +525,13 @@ class _GLView(QOpenGLWidget):
         if not program.addShaderFromSourceCode(
             QOpenGLShader.ShaderTypeBit.Vertex, vertex
         ):
-            print("GL VERTEX ERROR:", program.log(), file=sys.stderr)
+            logger.error("GL VERTEX ERROR: %s", program.log())
         if not program.addShaderFromSourceCode(
             QOpenGLShader.ShaderTypeBit.Fragment, COLOR_FRAGMENT
         ):
-            print("GL FRAGMENT ERROR:", program.log(), file=sys.stderr)
+            logger.error("GL FRAGMENT ERROR: %s", program.log())
         if not program.link():
-            print("GL LINK ERROR:", program.log(), file=sys.stderr)
+            logger.error("GL LINK ERROR: %s", program.log())
         return program
 
     @staticmethod
@@ -1317,7 +677,6 @@ class _GLView(QOpenGLWidget):
         positions = self._positions
         min_pt = positions.min(axis=0)
         max_pt = positions.max(axis=0)
-        center = (min_pt + max_pt) / 2.0
         radius = float(np.max(max_pt - min_pt)) or 1.0
         length = radius * 0.8
         origin = min_pt
@@ -1374,9 +733,6 @@ class _GLView(QOpenGLWidget):
         self._lines_vbo.allocate(interleaved.tobytes(), interleaved.nbytes)
         self._lines_vbo.release()
 
-        self._grid_center = center
-        self._grid_radius = radius
-
     def _bind_attributes(self, program: QOpenGLShaderProgram, vbo: QOpenGLBuffer) -> None:
         stride = 6 * 4
         pos_loc = program.attributeLocation("aPos")
@@ -1421,32 +777,7 @@ class _GLView(QOpenGLWidget):
         if self._vao is not None:
             self._vao.bind()
         try:
-            glClearColor(*BACKGROUND, 1.0)
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
-            mvp = self._mvp()
-
-            if (
-                self._points_vbos
-                and self._points_program is not None
-            ):
-                self._points_program.bind()
-                self._points_program.setUniformValue(self._loc_mvp_p, mvp)
-                glUniform1f(self._loc_size_p, float(self._point_size))
-                glPointSize(float(self._point_size))
-                for vbo, count in self._points_vbos:
-                    if vbo is None or not vbo.isCreated() or count <= 0:
-                        continue
-                    self._bind_attributes(self._points_program, vbo)
-                    glDrawArrays(GL_POINTS, 0, int(count))
-
-            if self._lines_count and self._lines_program is not None:
-                self._lines_program.bind()
-                self._lines_program.setUniformValue(self._loc_mvp_l, mvp)
-                self._bind_attributes(self._lines_program, self._lines_vbo)
-                glDrawArrays(GL_LINES, 0, self._lines_count)
-            pending = glGetError()
-            if pending:
-                raise RuntimeError(f"GL error {pending:#x} after frame")
+            self._render_scene()
         finally:
             if self._vao is not None:
                 self._vao.release()
@@ -1457,6 +788,79 @@ class _GLView(QOpenGLWidget):
                     sample((time.perf_counter() - started) * 1000.0)
                 except Exception:
                     pass
+
+    def _render_scene(self) -> None:
+        """Draw one frame into the current framebuffer (paint or capture)."""
+        glClearColor(*self._bg_rgb, 1.0)
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+        mvp = self._mvp()
+
+        if (
+            self._points_vbos
+            and self._points_program is not None
+        ):
+            self._points_program.bind()
+            self._points_program.setUniformValue(self._loc_mvp_p, mvp)
+            glUniform1f(self._loc_size_p, float(self._point_size))
+            glPointSize(float(self._point_size))
+            for vbo, count in self._points_vbos:
+                if vbo is None or not vbo.isCreated() or count <= 0:
+                    continue
+                self._bind_attributes(self._points_program, vbo)
+                glDrawArrays(GL_POINTS, 0, int(count))
+
+        if self._show_axes and self._lines_count and self._lines_program is not None:
+            self._lines_program.bind()
+            self._lines_program.setUniformValue(self._loc_mvp_l, mvp)
+            self._bind_attributes(self._lines_program, self._lines_vbo)
+            glDrawArrays(GL_LINES, 0, self._lines_count)
+        pending = glGetError()
+        if pending:
+            raise RuntimeError(f"GL error {pending:#x} after frame")
+
+    def render_image(self, scale: float = SNAPSHOT_SCALE) -> QImage | None:
+        """Re-render the current camera into an offscreen buffer.
+
+        The scene is resolution independent, so asking for ``scale`` x is a
+        real supersample of what the screen shows (one extra frame), never
+        a magnified grab of the widget's framebuffer.
+        """
+        if not self.isValid() or self._render_broken is not None:
+            return None
+        if not self._points_vbos and not self._lines_count:
+            return None
+        width = max(1, int(round(self.width() * scale)))
+        height = max(1, int(round(self.height() * scale)))
+        self.makeCurrent()
+        try:
+            fmt = QOpenGLFramebufferObjectFormat()
+            fmt.setAttachment(
+                QOpenGLFramebufferObject.Attachment.Depth
+            )
+            fbo = QOpenGLFramebufferObject(width, height, fmt)
+            if not fbo.bind():
+                return None
+            try:
+                glViewport(0, 0, width, height)
+                if self._vao is not None:
+                    self._vao.bind()
+                try:
+                    self._render_scene()
+                finally:
+                    if self._vao is not None:
+                        self._vao.release()
+                image = fbo.toImage()
+            finally:
+                fbo.release()
+                dpr = float(self.devicePixelRatioF() or 1.0)
+                glViewport(
+                    0, 0,
+                    int(self.width() * dpr), int(self.height() * dpr),
+                )
+        finally:
+            self.doneCurrent()
+            self.update()
+        return image
 
     # ------------------------------------------------------------------
     # Camera.
@@ -1497,6 +901,33 @@ class _GLView(QOpenGLWidget):
 
     def reset_view(self) -> None:
         self._fit_to_data()
+
+    def set_view_preset(self, preset: str) -> None:
+        presets = {
+            "iso": (-45.0, 30.0),
+            "top": (-90.0, 89.0),
+            "front": (-90.0, 0.0),
+            "side": (0.0, 0.0),
+        }
+        if preset not in presets:
+            return
+        self._yaw, self._pitch = presets[preset]
+        self.update()
+
+    def set_background_mode(self, mode: str) -> None:
+        bg_modes = {
+            "dark": BACKGROUND,
+            "slate": (0.125, 0.157, 0.216),
+            "light": (0.941, 0.929, 0.902),
+        }
+        if mode not in bg_modes:
+            return
+        self._bg_rgb = bg_modes[mode]
+        self.update()
+
+    def set_axes_visible(self, visible: bool) -> None:
+        self._show_axes = bool(visible)
+        self.update()
 
     # ------------------------------------------------------------------
     # Interaction.
@@ -1586,10 +1017,20 @@ class PointCloud3DViewer(BaseViewer):
         self.load_progress.connect(self._on_load_progress)
         control_bar = QWidget(self)
         control_bar.setObjectName("pointCloudControls")
-        control_bar.setMaximumHeight(32)
+        control_bar.setMinimumHeight(36)
+        control_bar.setMaximumHeight(38)
+        self._control_bar = control_bar
         controls = QHBoxLayout(control_bar)
-        controls.setContentsMargins(6, 2, 6, 2)
-        controls.setSpacing(4)
+        controls.setContentsMargins(10, 4, 10, 4)
+        controls.setSpacing(8)
+
+        def _add_sep() -> None:
+            sep = QFrame(control_bar)
+            sep.setObjectName("pointCloudSep")
+            sep.setFrameShape(QFrame.Shape.VLine)
+            sep.setFixedWidth(1)
+            sep.setFixedHeight(18)
+            controls.addWidget(sep)
         color_label = QLabel(t("Color"))
         color_label.setProperty("origText_en", "Color")
         controls.addWidget(color_label)
@@ -1616,6 +1057,34 @@ class PointCloud3DViewer(BaseViewer):
         self._color_combo.currentIndexChanged.connect(self._on_color_changed)
         controls.addWidget(self._color_combo)
 
+        # Classification filter: one compact popup button listing the LAS
+        # classes present in the loaded cloud as checkbox rows (color swatch
+        # + name), visible only in classification mode.
+        self._class_button = QToolButton(self)
+        self._class_button.setText(t("Classes"))
+        self._class_button.setProperty("origText_en", "Classes")
+        self._class_button.setToolTip(
+            t("Show or hide LAS classes in the classification view")
+        )
+        self._class_button.setProperty(
+            "origTip_en",
+            "Show or hide LAS classes in the classification view",
+        )
+        self._class_button.setPopupMode(
+            QToolButton.ToolButtonPopupMode.InstantPopup
+        )
+        self._class_button.setMaximumHeight(24)
+        self._class_menu = QMenu(self._class_button)
+        self._class_menu.setObjectName("classMenu")
+        self._class_button.setMenu(self._class_menu)
+        self._class_button.setVisible(False)
+        controls.addWidget(self._class_button)
+        self._class_checks: dict[int, QCheckBox] = {}
+        self._class_menu_codes: tuple[int, ...] = ()
+        self._hidden_classes: set[int] = self._read_hidden_setting()
+        language_changed.connect(self._on_language_changed)
+
+        _add_sep()
         density_label = QLabel(t("Density"))
         density_label.setProperty("origText_en", "Density")
         controls.addWidget(density_label)
@@ -1650,9 +1119,75 @@ class PointCloud3DViewer(BaseViewer):
         self._size_slider.setToolTip(t("OpenGL point size"))
         self._size_slider.valueChanged.connect(self._on_size_changed)
         controls.addWidget(self._size_slider)
+        _add_sep()
+        # Cross-section tool: a vertical band through the cloud, charted
+        # under the viewport. Toggling it only shows/hides the floating
+        # panel; the viewport and the GL upload stay untouched.
+        self._section_button = QToolButton(self)
+        self._section_button.setText(t("Cross-section"))
+        self._section_button.setProperty("origText_en", "Cross-section")
+        self._section_button.setMinimumHeight(24)
+        self._section_button.setCheckable(True)
+        self._section_button.setToolTip(
+            t("Chart a vertical slice of the visible cloud"))
+        self._section_button.setProperty(
+            "origTip_en", "Chart a vertical slice of the visible cloud")
+        self._section_button.toggled.connect(self._on_section_toggled)
+        controls.addWidget(self._section_button)
+
+        self._view_button = QToolButton(self)
+        self._view_button.setText(t("View"))
+        self._view_button.setProperty("origText_en", "View")
+        self._view_button.setMinimumHeight(24)
+        self._view_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._view_button.setToolTip(t("Camera angle presets and reset"))
+        self._view_button.setProperty("origTip_en", "Camera angle presets and reset")
+        self._view_menu = QMenu(self._view_button)
+        for preset_key, preset_label in (
+            ("iso", "Isometric"),
+            ("top", "Top"),
+            ("front", "Front"),
+            ("side", "Side"),
+        ):
+            act = self._view_menu.addAction(t(preset_label))
+            act.setProperty("origText_en", preset_label)
+            act.triggered.connect(lambda _checked=False, p=preset_key: self._gl.set_view_preset(p))
+        self._view_menu.addSeparator()
+        reset_act = self._view_menu.addAction(t("Reset view"))
+        reset_act.setProperty("origText_en", "Reset view")
+        reset_act.triggered.connect(lambda _checked=False: self._gl.reset_view())
+        self._view_button.setMenu(self._view_menu)
+        controls.addWidget(self._view_button)
+
+        self._bg_modes = ("dark", "slate", "light")
+        self._bg_index = 0
+        self._bg_button = QToolButton(self)
+        self._bg_button.setText(t("Bg"))
+        self._bg_button.setProperty("origText_en", "Bg")
+        self._bg_button.setMinimumHeight(24)
+        self._bg_button.setToolTip(t("Cycle viewport background (Dark / Slate / Light)"))
+        self._bg_button.setProperty(
+            "origTip_en", "Cycle viewport background (Dark / Slate / Light)"
+        )
+        self._bg_button.clicked.connect(self._cycle_background)
+        controls.addWidget(self._bg_button)
+
+        self._axes_button = QToolButton(self)
+        self._axes_button.setText(t("Axes"))
+        self._axes_button.setProperty("origText_en", "Axes")
+        self._axes_button.setMinimumHeight(24)
+        self._axes_button.setCheckable(True)
+        self._axes_button.setChecked(True)
+        self._axes_button.setToolTip(t("Show or hide 3D coordinate axes"))
+        self._axes_button.setProperty("origTip_en", "Show or hide 3D coordinate axes")
+        self._axes_button.toggled.connect(self._on_axes_toggled)
+        controls.addWidget(self._axes_button)
+
+        controls.addStretch(1)
         self._loaded_label = QLabel("-- pts")
         self._loaded_label.setMinimumWidth(72)
         controls.addWidget(self._loaded_label)
+        self.install_snapshot_button(controls)
         self.install_help_button(controls)
 
         self._layout.insertWidget(0, control_bar)
@@ -1681,10 +1216,135 @@ class PointCloud3DViewer(BaseViewer):
         self._class_legend = QWidget(self._gl)
         self._class_legend.setObjectName("pointCloudLegend")
         self._legend_rows = QVBoxLayout(self._class_legend)
-        self._legend_rows.setContentsMargins(6, 6, 6, 6)
-        self._legend_rows.setSpacing(2)
+        self._legend_rows.setContentsMargins(10, 8, 10, 8)
+        self._legend_rows.setSpacing(3)
         self._class_legend.hide()
         self._legend_key = None
+        self._legend_checks: dict[int, QCheckBox] = {}
+
+        # Elevation legend: the same ramp the points are colored with plus
+        # the z-range of what is on screen (max/mid/min + range). It shares
+        # the top-right corner with the class legend, never both at once.
+        self._elev_legend = QWidget(self._gl)
+        self._elev_legend.setObjectName("pointCloudLegend")
+        elev_rows = QVBoxLayout(self._elev_legend)
+        elev_rows.setContentsMargins(6, 6, 6, 6)
+        elev_rows.setSpacing(4)
+        self._elev_title = QLabel(t("Elevation (m)"))
+        self._elev_title.setProperty("origText_en", "Elevation (m)")
+        elev_rows.addWidget(self._elev_title)
+        ramp_row = QHBoxLayout()
+        ramp_row.setContentsMargins(0, 0, 0, 0)
+        ramp_row.setSpacing(6)
+        ramp = QLabel()
+        ramp.setPixmap(QPixmap.fromImage(elevation_ramp_image()))
+        ramp.setFixedSize(14, 122)
+        ramp_row.addWidget(ramp, 0, Qt.AlignmentFlag.AlignTop)
+        ticks = QVBoxLayout()
+        ticks.setContentsMargins(0, 0, 0, 0)
+        ticks.setSpacing(0)
+        self._elev_max = QLabel("--")
+        self._elev_mid = QLabel("--")
+        self._elev_min = QLabel("--")
+        for label in (self._elev_max, self._elev_mid, self._elev_min):
+            label.setAlignment(
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+            )
+        ticks.addWidget(self._elev_max)
+        ticks.addStretch(1)
+        ticks.addWidget(self._elev_mid)
+        ticks.addStretch(1)
+        ticks.addWidget(self._elev_min)
+        tick_host = QWidget(self._elev_legend)
+        tick_host.setLayout(ticks)
+        tick_host.setFixedHeight(122)
+        ramp_row.addWidget(tick_host, 1)
+        elev_rows.addLayout(ramp_row)
+        self._elev_range = QLabel("")
+        elev_rows.addWidget(self._elev_range)
+        self._elev_legend.hide()
+        self._elev_range_values: tuple[float, float] | None = None
+
+        # Floating stats chip (bottom-left): what is on screen (count, z
+        # range and dominant class). Shares the legend chrome, never the
+        # top-right corner the legends occupy.
+        self._stats_chip = QWidget(self._gl)
+        self._stats_chip.setObjectName("pointCloudLegend")
+        stats_rows = QVBoxLayout(self._stats_chip)
+        stats_rows.setContentsMargins(6, 6, 6, 6)
+        stats_rows.setSpacing(2)
+        self._stats_labels: list[QLabel] = []
+        for _ in range(4):
+            label = QLabel("")
+            label.hide()
+            stats_rows.addWidget(label)
+            self._stats_labels.append(label)
+        self._stats_chip.hide()
+        self._stats_positions: np.ndarray | None = None
+        self._stats_classes: np.ndarray | None = None
+        # Points currently drawn, after the class filter: the cross-section
+        # slices exactly what the operator sees.
+        self._visible_positions: np.ndarray | None = None
+        self._visible_classes: np.ndarray | None = None
+
+        # Cross-section panel (bottom-right): axis, plane position, band
+        # thickness and the section chart. Floating like the legends so the
+        # 3D viewport keeps its full size.
+        self._section_panel = QWidget(self._gl)
+        self._section_panel.setObjectName("pointCloudLegend")
+        section_rows = QVBoxLayout(self._section_panel)
+        section_rows.setContentsMargins(8, 5, 8, 6)
+        section_rows.setSpacing(3)
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(6)
+        self._section_title = QLabel(t("Cross-section"))
+        self._section_title.setProperty("origText_en", "Cross-section")
+        header.addWidget(self._section_title)
+        header.addStretch(1)
+        self._section_axis = QComboBox(self._section_panel)
+        for index, axis in enumerate(("X", "Y")):
+            self._section_axis.addItem(axis, axis.lower())
+            self._section_axis.setProperty(f"origItem{index}_en", axis)
+        self._section_axis.setFixedWidth(52)
+        self._section_axis.setMaximumHeight(22)
+        self._section_axis.setToolTip(t("Position of the cutting plane"))
+        self._section_axis.setProperty(
+            "origTip_en", "Position of the cutting plane")
+        self._section_axis.currentIndexChanged.connect(self._on_section_axis)
+        header.addWidget(self._section_axis)
+        section_rows.addLayout(header)
+        self._section_pos = QSlider(Qt.Orientation.Horizontal, self._section_panel)
+        self._section_pos.setRange(0, 1000)
+        self._section_pos.setValue(500)
+        # Slicing walks the whole visible cloud: apply on release, not on
+        # every mouse pixel (the density slider follows the same rule).
+        self._section_pos.setTracking(False)
+        self._section_pos.setMaximumHeight(20)
+        self._section_pos.setToolTip(t("Position of the cutting plane"))
+        self._section_pos.setProperty(
+            "origTip_en", "Position of the cutting plane")
+        self._section_pos.valueChanged.connect(lambda _v: self._refresh_section())
+        section_rows.addWidget(self._section_pos)
+        self._section_width = QSlider(
+            Qt.Orientation.Horizontal, self._section_panel
+        )
+        self._section_width.setRange(1, 100)
+        self._section_width.setValue(10)
+        self._section_width.setTracking(False)
+        self._section_width.setMaximumHeight(20)
+        self._section_width.setToolTip(t("Thickness of the cutting band"))
+        self._section_width.setProperty(
+            "origTip_en", "Thickness of the cutting band")
+        self._section_width.valueChanged.connect(
+            lambda _v: self._refresh_section())
+        section_rows.addWidget(self._section_width)
+        self._section_stats = QLabel("")
+        self._section_stats.setObjectName("viewerLegendText")
+        section_rows.addWidget(self._section_stats)
+        self._section_chart = _SectionChart(self._section_panel)
+        section_rows.addWidget(self._section_chart)
+        self._section_panel.hide()
 
     def help_text(self) -> str | None:
         return (
@@ -1693,6 +1353,9 @@ class PointCloud3DViewer(BaseViewer):
             "C cycles RGB / Classification / Elevation / Single color"
             "<br><b>Size</b><br>+ / -: point size · Density: share of "
             "loaded points drawn"
+            "<br><b>Cross-section</b><br>Toggle the panel, pick the X or Y "
+            "plane, slide its position and thickness: the section is charted "
+            "with the same class colors"
         )
 
     def set_payload(self, payload) -> None:
@@ -1703,11 +1366,48 @@ class PointCloud3DViewer(BaseViewer):
             self.show_placeholder(t("No data available"))
             self._gl.hide()
             self._class_legend.hide()
+            self._elev_legend.hide()
+            self._stats_chip.hide()
+            self._stats_positions = None
+            self._stats_classes = None
+            self._close_section()
             return
 
         self._gl.hide()
         loader = _PointCloudLoader(tiles, on_progress=self.load_progress.emit)
         self.start_async_load(loader.run, self._on_loaded, self._on_failed)
+
+    def capture_image(self, scale: float = SNAPSHOT_SCALE) -> QImage | None:
+        """Supersampled viewport plus the control bar and floating legends.
+
+        The GL scene is re-rendered offscreen (it is resolution
+        independent), so the saved image is sharper than a widget grab;
+        the chrome is rendered at the same scale so labels stay crisp.
+        """
+        try:
+            scene = self._gl.render_image(scale)
+        except Exception:
+            scene = None
+        if scene is None:
+            return super().capture_image(scale)
+        width = max(1, int(round(self.width() * scale)))
+        height = max(1, int(round(self.height() * scale)))
+        canvas = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+        canvas.fill(QColor.fromRgbF(*BACKGROUND))
+        painter = QPainter(canvas)
+        painter.scale(scale, scale)
+        painter.drawImage(QRectF(self._gl.geometry()), scene)
+        for widget in (self._control_bar, self._class_legend, self._elev_legend,
+                       self._section_panel):
+            if not widget.isVisible():
+                continue
+            part = widget_image(widget, scale)
+            origin = widget.mapTo(self, QPoint(0, 0))
+            painter.drawImage(
+                QRectF(QPointF(origin), QSizeF(widget.size())), part
+            )
+        painter.end()
+        return canvas
 
     def _on_load_progress(self, done: float, total: float) -> None:
         self._loaded_label.setText(f"{int(done):,} / {int(total):,} pts")
@@ -1728,20 +1428,192 @@ class PointCloud3DViewer(BaseViewer):
         self._loaded_label.setText(f"{base} · {ms:.0f} ms/f")
 
     def _on_color_changed(self, _index: int) -> None:
-        self._gl.set_color_mode(self._color_combo.currentData())
+        mode = self._color_combo.currentData()
+        self._gl.set_color_mode(mode)
+        self._class_button.setVisible(mode == "classification")
+        self._rebuild_class_menu(getattr(self._gl, "_source_classes", None))
+        self._apply_class_filter()
         self._refresh_class_legend()
+        self._sync_elevation_legend()
+
+    # -- classification filter -------------------------------------------
+    def _read_hidden_setting(self) -> set[int]:
+        from PySide6.QtCore import QSettings
+
+        from lynceus.ui.settings_keys import (
+            SETTINGS_APP,
+            SETTINGS_ORG,
+            VIEWER_HIDDEN_CLASSES_KEY,
+        )
+
+        raw = QSettings(SETTINGS_ORG, SETTINGS_APP).value(
+            VIEWER_HIDDEN_CLASSES_KEY, "", type=str
+        ) or ""
+        return {int(part) for part in raw.split(",") if part.strip().isdigit()}
+
+    def _hidden_codes(self) -> set[int]:
+        return set(self._hidden_classes)
+
+    def _save_hidden(self, hidden: set[int]) -> None:
+        from PySide6.QtCore import QSettings
+
+        from lynceus.ui.settings_keys import (
+            SETTINGS_APP,
+            SETTINGS_ORG,
+            VIEWER_HIDDEN_CLASSES_KEY,
+        )
+
+        self._hidden_classes = set(hidden)
+        QSettings(SETTINGS_ORG, SETTINGS_APP).setValue(
+            VIEWER_HIDDEN_CLASSES_KEY,
+            ",".join(str(c) for c in sorted(hidden)),
+        )
+
+    def _rebuild_class_menu(self, classes) -> None:
+        """One checkbox row per class present in the loaded cloud."""
+        rows = legend_entries(classes)
+        codes = tuple(code for code, _name, _rgb in rows)
+        if codes == self._class_menu_codes:
+            return
+        self._class_menu_codes = codes
+        self._class_menu.clear()
+        self._class_checks.clear()
+        hidden = self._hidden_codes()
+        for code, name, rgb in rows:
+            box = QCheckBox(t(name), self._class_menu)
+            box.setProperty("origText_en", name)
+            box.setProperty("classRgb", QColor.fromRgbF(*rgb))
+            box.setChecked(code not in hidden)
+            box.toggled.connect(
+                lambda state, c=code: self._on_class_toggled(c, state)
+            )
+            self._sync_class_row(box)
+            action = QWidgetAction(self._class_menu)
+            action.setDefaultWidget(box)
+            self._class_menu.addAction(action)
+            self._class_checks[code] = box
+        if rows:
+            self._class_menu.addSeparator()
+            show_all = QAction(t("Show all classes"), self._class_menu)
+            show_all.setProperty("origText_en", "Show all classes")
+            show_all.triggered.connect(lambda: self._set_all_classes(True))
+            self._class_menu.addAction(show_all)
+        self._sync_class_button()
+
+    def _active_codes(self) -> frozenset[int] | None:
+        checked = {
+            code for code, box in self._class_checks.items() if box.isChecked()
+        }
+        if not self._class_checks or len(checked) == len(self._class_checks):
+            return None  # nothing hidden: keep every class at full color
+        return frozenset(checked)
+
+    def _apply_class_filter(self) -> None:
+        mode = self._color_combo.currentData()
+        if mode == "classification" and self._gl._source_classes is not None:
+            codes = self._active_codes()
+            if codes is None or len(codes):
+                # There are points to draw: the empty-filter placeholder may
+                # have hidden the viewport, so bring it back before uploading.
+                self._placeholder.hide()
+                self._gl.show()
+            self._gl.set_active_classes(codes)
+        else:
+            self._gl.set_active_classes(None)
+        self._sync_class_button()
+        self._refresh_class_legend()
+        self._refresh_stats_chip()
+
+    def _sync_class_row(self, box: QCheckBox) -> None:
+        """Dim the swatch and the label of a class that is switched off."""
+        off = not box.isChecked()
+        color = box.property("classRgb")
+        rgb = (color.redF(), color.greenF(), color.blueF()) if color else (
+            0.6, 0.6, 0.6)
+        box.setIcon(class_swatch_icon(rgb, 14, dim=off))
+        if off != bool(box.property("classOff")):
+            box.setProperty("classOff", off)
+            box.style().unpolish(box)
+            box.style().polish(box)
+
+    def _sync_class_button(self) -> None:
+        """Reflect the filter state on the button (count + accent when on)."""
+        total = len(self._class_checks)
+        shown = sum(1 for box in self._class_checks.values() if box.isChecked())
+        text = t("Classes")
+        if total and shown < total:
+            text = f"{text} ({shown}/{total})"
+        self._class_button.setText(text)
+        active = bool(total) and shown < total
+        if active != bool(self._class_button.property("filterActive")):
+            self._class_button.setProperty("filterActive", active)
+            self._class_button.style().unpolish(self._class_button)
+            self._class_button.style().polish(self._class_button)
+
+    def _on_class_toggled(self, code: int, state: bool) -> None:
+        hidden = self._hidden_codes()
+        if state:
+            hidden.discard(code)
+        else:
+            hidden.add(code)
+        self._save_hidden(hidden)
+        # The same class has a row in the Classes menu and in the floating
+        # legend: whichever one the operator clicked, both must agree (with
+        # signals blocked so the mirror does not re-enter this handler).
+        for box in (self._class_checks.get(code),
+                    self._legend_checks.get(code)):
+            if box is None:
+                continue
+            if box.isChecked() != state:
+                box.blockSignals(True)
+                box.setChecked(state)
+                box.blockSignals(False)
+            self._sync_class_row(box)
+        self._apply_class_filter()
+
+    def _set_all_classes(self, checked: bool) -> None:
+        for box in self._class_checks.values():
+            box.blockSignals(True)
+            box.setChecked(checked)
+            box.blockSignals(False)
+            self._sync_class_row(box)
+        self._save_hidden(
+            set() if checked else set(self._class_checks)
+        )
+        self._apply_class_filter()
+
+    def _on_language_changed(self, _code: str = "") -> None:
+        """Re-render the dynamic class surfaces (menu, button, legend)."""
+        self._class_menu_codes = ()
+        self._legend_key = None
+        self._elev_title.setText(t("Elevation (m)"))
+        self._section_title.setText(t("Cross-section"))
+        self._section_button.setText(t("Cross-section"))
+        self._section_button.setToolTip(
+            t("Chart a vertical slice of the visible cloud"))
+        self._section_axis.setToolTip(t("Position of the cutting plane"))
+        self._section_pos.setToolTip(t("Position of the cutting plane"))
+        self._section_width.setToolTip(t("Thickness of the cutting band"))
+        self._rebuild_class_menu(getattr(self._gl, "_source_classes", None))
+        self._sync_class_button()
+        self._refresh_class_legend()
+        self._refresh_section()
+        if self._elev_range_values is not None:
+            self._update_elevation_legend(*self._elev_range_values)
 
     def _refresh_class_legend(self) -> None:
-        """Swatches for the ASPRS classes present (classification mode).
+        """Checkable swatches for every ASPRS class present (interactive).
 
-        Rebuilt only when the present-class set or the color mode changes;
-        hidden outside classification mode so RGB/elevation stay clean.
+        Unlike the Classes menu (hidden rows for off classes), the legend
+        keeps every class listed so the operator can toggle visibility right
+        there. Shown only in classification mode; RGB/elevation stay clean.
         """
         classes = getattr(self._gl, "_source_classes", None)
         mode = self._color_combo.currentData()
         entries = legend_entries(classes)
         key = (mode, tuple(code for code, _name, _rgb in entries))
         if key == self._legend_key:
+            self._sync_legend_checks()
             self._place_legend()
             self._class_legend.setVisible(
                 bool(entries) and mode == "classification")
@@ -1751,50 +1623,270 @@ class PointCloud3DViewer(BaseViewer):
         while layout.count():
             child = layout.takeAt(0)
             row = child.widget()
-            row_layout = child.layout()
-            if row_layout is not None:
-                while row_layout.count():
-                    sub = row_layout.takeAt(0).widget()
-                    if sub is not None:
-                        sub.deleteLater()
             if row is not None:
+                # Unparent before deferring the delete: a detached row stops
+                # painting immediately, so shrinking the legend (fewer
+                # classes shown) never leaves stale rows over the new ones.
+                row.setParent(None)
                 row.deleteLater()
+        self._legend_checks = {}
         if entries and mode == "classification":
-            for _code, name, rgb in entries:
-                row = QWidget(self._class_legend)
-                row_layout = QHBoxLayout(row)
-                row_layout.setContentsMargins(0, 0, 0, 0)
-                row_layout.setSpacing(4)
-                swatch = QLabel()
-                pixmap = QPixmap(14, 14)
-                pixmap.fill(QColor(int(rgb[0] * 255), int(rgb[1] * 255),
-                                   int(rgb[2] * 255)))
-                swatch.setPixmap(pixmap)
-                swatch.setFixedSize(16, 16)
-                row_layout.addWidget(swatch)
-                label = QLabel(t(name))
-                label.setObjectName("viewerLegendText")
-                row_layout.addWidget(label)
-                layout.addWidget(row)
+            active = self._active_codes()
+            counts_by_code: dict[int, int] = {}
+            total_cls = 0
+            if classes is not None and len(classes):
+                codes_arr, cnt_arr = np.unique(np.asarray(classes), return_counts=True)
+                counts_by_code = {
+                    int(c): int(n) for c, n in zip(codes_arr, cnt_arr, strict=True)
+                }
+                total_cls = int(cnt_arr.sum())
+
+            quick_bar = QWidget(self._class_legend)
+            quick_layout = QHBoxLayout(quick_bar)
+            quick_layout.setContentsMargins(0, 0, 0, 2)
+            quick_layout.setSpacing(4)
+            btn_all = QToolButton(quick_bar)
+            btn_all.setText(t("All"))
+            btn_all.setAutoRaise(True)
+            btn_all.clicked.connect(lambda _c=False: self._set_all_classes(True))
+            btn_none = QToolButton(quick_bar)
+            btn_none.setText(t("None"))
+            btn_none.setAutoRaise(True)
+            btn_none.clicked.connect(lambda _c=False: self._set_all_classes(False))
+            quick_layout.addWidget(btn_all)
+            quick_layout.addWidget(btn_none)
+            quick_layout.addStretch(1)
+            quick_bar.show()
+            layout.addWidget(quick_bar)
+
+            for code, name, rgb in entries:
+                label_text = t(name)
+                if total_cls and code in counts_by_code:
+                    pct = 100.0 * counts_by_code[code] / total_cls
+                    label_text = f"{label_text} ({pct:.1f}%)"
+                box = QCheckBox(label_text)
+                box.setObjectName("viewerLegendText")
+                box.setProperty("classRgb", QColor.fromRgbF(*rgb))
+                box.setIcon(class_swatch_icon(rgb, 14))
+                box.setChecked(active is None or code in active)
+                box.toggled.connect(
+                    lambda state, c=code: self._on_class_toggled(c, state)
+                )
+                self._sync_class_row(box)
+                self._legend_checks[code] = box
+                # Freshly built rows start hidden, and a hidden row is an
+                # "empty" layout item: without show() the legend would size
+                # itself as margins-only before the event loop shows them.
+                box.show()
+                layout.addWidget(box)
             self._class_legend.show()
             self._place_legend()
         else:
             self._class_legend.hide()
 
+    def _cycle_background(self) -> None:
+        self._bg_index = (self._bg_index + 1) % len(self._bg_modes)
+        mode = self._bg_modes[self._bg_index]
+        self._gl.set_background_mode(mode)
+
+    def _on_axes_toggled(self, checked: bool) -> None:
+        self._gl.set_axes_visible(checked)
+
+    def _set_all_classes(self, visible: bool) -> None:
+        if visible:
+            self._hidden_classes.clear()
+        else:
+            self._hidden_classes.update(self._class_menu_codes)
+        self._write_hidden_setting()
+        self._sync_class_checks()
+        self._sync_legend_checks()
+        self._sync_class_button()
+        self._apply_class_filter()
+
+    def _sync_legend_checks(self) -> None:
+        """Reflect the current filter on the legend checkboxes."""
+        active = self._active_codes()
+        for code, box in self._legend_checks.items():
+            state = active is None or code in active
+            if box.isChecked() != state:
+                box.blockSignals(True)
+                box.setChecked(state)
+                box.blockSignals(False)
+
     def _place_legend(self) -> None:
-        """Pin the floating legend top-right of the viewport."""
-        legend = self._class_legend
-        if not legend.isVisible():
+        """Pin the floating legends top-right of the viewport."""
+        for legend in (self._class_legend, self._elev_legend):
+            if not legend.isVisible():
+                continue
+            # Rows were just rebuilt: without activating the layout first,
+            # its size hint is still the deferred (empty) one and the
+            # legend would be frozen at a sliver before the event loop
+            # lays the rows out.
+            layout = legend.layout()
+            if layout is not None:
+                layout.activate()
+            legend.setFixedSize(legend.sizeHint())
+            legend.move(_legend_position(
+                self._gl.width(), legend.width(),
+            ))
+
+    def _refresh_stats_chip(self) -> None:
+        """Summarize the points currently drawn (class filter applied)."""
+        positions = self._stats_positions
+        classes = self._stats_classes
+        if positions is None:
+            self._visible_positions = None
+            self._visible_classes = None
+            self._stats_chip.hide()
+            self._refresh_section()
             return
-        legend.setFixedSize(legend.sizeHint())
-        legend.move(_legend_position(
-            self._gl.width(), self._gl.height(),
-            legend.width(), legend.height(),
-        ))
+        codes = self._active_codes() if classes is not None else None
+        if codes is not None:
+            keep = np.isin(classes, list(codes))
+            positions = positions[keep]
+            classes = classes[keep]
+        # The cross-section slices what is on screen, never hidden classes.
+        self._visible_positions = positions
+        self._visible_classes = classes
+        self._update_stats_chip(scene_stats(positions, classes))
+        self._refresh_section()
+
+    def _update_stats_chip(self, stats: dict) -> None:
+        """Paint the floating summary; hidden when there is nothing to say."""
+        lines = stats_chip_lines(stats)
+        for index, label in enumerate(self._stats_labels):
+            if index < len(lines) and lines[index]:
+                label.setText(lines[index])
+                label.show()
+            else:
+                label.clear()
+                label.hide()
+        self._stats_chip.setVisible(bool(lines))
+        self._place_stats_chip()
+
+    def _place_stats_chip(self) -> None:
+        """Pin the stats chip bottom-left of the viewport."""
+        if not self._stats_chip.isVisible():
+            return
+        layout = self._stats_chip.layout()
+        if layout is not None:
+            layout.activate()
+        self._stats_chip.setFixedSize(self._stats_chip.sizeHint())
+        margin = 8
+        self._stats_chip.move(
+            margin,
+            max(margin, self._gl.height() - self._stats_chip.height() - margin),
+        )
+
+    # -- cross-section ---------------------------------------------------
+    def _on_section_toggled(self, enabled: bool) -> None:
+        """Show/hide the slice panel (the viewport is never touched)."""
+        self._section_panel.setVisible(bool(enabled))
+        if enabled:
+            self._refresh_section()
+
+    def _on_section_axis(self, _index: int) -> None:
+        """Both axes have their own span: start the new one centered."""
+        self._section_pos.blockSignals(True)
+        self._section_pos.setValue(500)
+        self._section_pos.blockSignals(False)
+        self._refresh_section()
+
+    def _section_range(self, axis: str) -> tuple[float, float]:
+        """Along-axis extent of the visible cloud (pure helper call)."""
+        positions = self._visible_positions
+        if positions is None or len(positions) == 0:
+            return (0.0, 0.0)
+        x0, x1, y0, y1 = section_extent(positions)
+        return (x0, x1) if axis == "x" else (y0, y1)
+
+    def _refresh_section(self) -> None:
+        """Slice the visible cloud at the slider position and chart it."""
+        if not self._section_button.isChecked():
+            return
+        positions = self._visible_positions
+        classes = self._visible_classes
+        axis = self._section_axis.currentData() or "x"
+        lo, hi = self._section_range(axis)
+        if positions is None or len(positions) == 0 or hi <= lo:
+            self._section_chart.set_section(
+                np.array([]), np.array([]), None
+            )
+            self._section_stats.setText(t("No points in the section"))
+            self._place_section_panel()
+            return
+        center = lo + (hi - lo) * (self._section_pos.value() / 1000.0)
+        thickness = (hi - lo) * (self._section_width.value() / 100.0)
+        along, z, sliced = cross_section(
+            positions, classes, axis, center, thickness / 2.0
+        )
+        self._section_chart.set_section(along, z, sliced)
+        stats = cross_section_stats(along, z)
+        if not stats["count"]:
+            self._section_stats.setText(t("No points in the section"))
+        else:
+            self._section_stats.setText(
+                t("{n} pts · span {d} · z {a} – {b}").format(
+                    n=f"{stats['count']:,}",
+                    d=f"{stats['span']:.1f}",
+                    a=f"{stats['z_min']:.2f}",
+                    b=f"{stats['z_max']:.2f}",
+                )
+            )
+        self._place_section_panel()
+
+    def _place_section_panel(self) -> None:
+        """Pin the section panel bottom-right of the viewport."""
+        if not self._section_panel.isVisible():
+            return
+        margin = 8
+        width = min(460, max(260, self._gl.width() - 2 * margin))
+        self._section_panel.setFixedWidth(width)
+        layout = self._section_panel.layout()
+        if layout is not None:
+            layout.activate()
+        self._section_panel.setFixedHeight(self._section_panel.sizeHint().height())
+        self._section_panel.move(
+            max(margin, self._gl.width() - width - margin),
+            max(margin,
+                self._gl.height() - self._section_panel.height() - margin),
+        )
+
+    def _close_section(self) -> None:
+        """Reset the slice panel (new payload or a failed load)."""
+        self._visible_positions = None
+        self._visible_classes = None
+        self._section_button.blockSignals(True)
+        self._section_button.setChecked(False)
+        self._section_button.blockSignals(False)
+        self._section_panel.hide()
+        self._section_chart.set_section(np.array([]), np.array([]), None)
+        self._section_stats.clear()
+
+    def _update_elevation_legend(self, z_min: float, z_max: float) -> None:
+        """Label the ramp with the z-range of the points currently drawn."""
+        self._elev_range_values = (float(z_min), float(z_max))
+        top, mid, bottom, span = elevation_labels(float(z_min), float(z_max))
+        self._elev_max.setText(top)
+        self._elev_mid.setText(mid)
+        self._elev_min.setText(bottom)
+        self._elev_range.setText(span)
+        self._sync_elevation_legend()
+
+    def _sync_elevation_legend(self) -> None:
+        visible = (
+            self._elev_range_values is not None
+            and self._color_combo.currentData() == "elevation"
+        )
+        self._elev_legend.setVisible(visible)
+        if visible:
+            self._place_legend()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._place_legend()
+        self._place_stats_chip()
+        self._place_section_panel()
 
     def _on_density_changed(self, value: int) -> None:
         self._density_label.setText(f"{value}%")
@@ -1806,6 +1898,8 @@ class PointCloud3DViewer(BaseViewer):
     def _on_loaded(self, data) -> None:
         if data is None:
             self.show_placeholder(t("No data available"))
+            self._stats_chip.hide()
+            self._close_section()
             return
         positions, rgb, classes, display_order = data
         rgb_index = self._color_combo.findData("rgb")
@@ -1822,6 +1916,7 @@ class PointCloud3DViewer(BaseViewer):
         self._color_combo.setCurrentIndex(color_index)
         self._color_combo.blockSignals(False)
         self._placeholder.hide()
+        self.mark_content()
         self._progress.show()
         # The GL viewport shows as soon as data is decoded (never alongside
         # the placeholder: both expand, and that split the window half/half).
@@ -1830,31 +1925,55 @@ class PointCloud3DViewer(BaseViewer):
         # would wait forever with "Loading..." on screen.
         self._gl.show()
         self._gl.set_point_size(self._size_slider.value())
+        self._class_button.setVisible(mode == "classification")
+        self._rebuild_class_menu(classes)
         self._gl.set_points(positions, rgb, classes, display_order, mode)
         self._loaded_label.setText(f"{self._gl.point_count():,} pts")
-        self._refresh_class_legend()
+        self._stats_positions = positions
+        self._stats_classes = classes
+        self._refresh_stats_chip()
+        self._apply_class_filter()
 
     def _request_gl_upload(self) -> None:
-        positions = self._gl._source_positions
-        if positions is None:
+        source_positions = self._gl._source_positions
+        if source_positions is None:
             return
-        rgb = self._gl._source_rgb
-        classes = self._gl._source_classes
-        order = self._gl._display_order
         color_mode = self._gl.color_mode()
-        count = max(1, int(positions.shape[0] * self._gl.density() / 100))
-        if count < positions.shape[0] and (
-            order is None or order.shape[0] != positions.shape[0]
-        ):
-            # Built on first subsampled draw only (density < 100).
-            order = _shuffled_order(positions.shape[0])
-            self._gl._display_order = order
+        active_codes = self._gl.active_class_codes()
+        positions, rgb, classes = filter_points_by_class(
+            source_positions,
+            self._gl._source_rgb,
+            self._gl._source_classes,
+            active_codes,
+        )
         self._gl.cancel_pending_points_upload()
+        total = positions.shape[0]
+        if total == 0:
+            # Every class is switched off: say so instead of showing a stale
+            # cloud from the previous filter state.
+            self._progress.hide()
+            self._gl.hide()
+            self._loaded_label.setText(self._count_label(0))
+            self.show_placeholder(t("No classes selected"))
+            return
+        count = max(1, int(total * self._gl.density() / 100))
+        order = self._gl._display_order
+        if count < total and (
+            active_codes is not None
+            or order is None
+            or order.shape[0] != total
+        ):
+            # Built on first subsampled draw only (density < 100). A class
+            # filter changes the point set, so the cached order no longer
+            # indexes it.
+            order = _shuffled_order(total)
+            if active_codes is None:
+                self._gl._display_order = order
 
         def prepare(cancelled):
             if cancelled.is_set():
                 return None
-            indices = order[:count] if count < positions.shape[0] else None
+            indices = order[:count] if count < total else None
             selected_positions = positions if indices is None else positions[indices]
             selected_rgb = rgb if indices is None or rgb is None else rgb[indices]
             selected_classes = (
@@ -1863,12 +1982,17 @@ class PointCloud3DViewer(BaseViewer):
             data = _interleaved_points(
                 selected_positions, selected_rgb, selected_classes, color_mode
             )
-            return data, count
+            # Same subset the colors are normalized against: the legend
+            # must describe exactly the ramp on screen.
+            z_min = float(selected_positions[:, 2].min())
+            z_max = float(selected_positions[:, 2].max())
+            return data, count, z_min, z_max
 
         def prepared(result) -> None:
             if result is None:
                 return
-            data, point_count = result
+            data, point_count, z_min, z_max = result
+            self._update_elevation_legend(z_min, z_max)
             self._progress.show()
             self._gl.queue_points_upload(data, point_count)
 
@@ -1886,16 +2010,28 @@ class PointCloud3DViewer(BaseViewer):
         self._progress.hide()
         self._placeholder.hide()
         self._gl.show()
-        self._loaded_label.setText(f"{point_count:,} pts")
+        self._loaded_label.setText(self._count_label(point_count))
         self.setWindowTitle(
             f"{viewer_title(self._kind)} ({point_count:,} pts)"
             + (f" — {self._product_title}" if self._product_title else "")
         )
 
+    def _count_label(self, point_count: int) -> str:
+        """``N pts``, or ``N / M pts`` when the class filter hides points."""
+        if self._gl.active_class_codes() is None:
+            return f"{point_count:,} pts"
+        source = self._gl.source_point_count()
+        if source <= point_count:
+            return f"{point_count:,} pts"
+        return f"{point_count:,} / {source:,} pts"
+
     def _on_gl_upload_failed(self, message: str) -> None:
         self._progress.hide()
         self._gl.hide()
         self._class_legend.hide()
+        self._elev_legend.hide()
+        self._stats_chip.hide()
+        self._close_section()
         self.show_placeholder(
             t("Error uploading points to the GPU: {exc}").format(exc=message)
         )
@@ -1904,6 +2040,9 @@ class PointCloud3DViewer(BaseViewer):
         self._progress.hide()
         self._gl.hide()
         self._class_legend.hide()
+        self._elev_legend.hide()
+        self._stats_chip.hide()
+        self._close_section()
         self.show_placeholder(
             t("Error rendering points on the GPU: {exc}").format(exc=message)
         )
@@ -1911,6 +2050,9 @@ class PointCloud3DViewer(BaseViewer):
     def _on_failed(self, message: str) -> None:
         self._gl.hide()
         self._class_legend.hide()
+        self._elev_legend.hide()
+        self._stats_chip.hide()
+        self._close_section()
         self.show_placeholder(message)
 
 # Registration uses domain PortType values as the single data contract.

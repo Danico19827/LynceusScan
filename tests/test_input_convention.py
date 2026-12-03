@@ -309,7 +309,7 @@ class ValidateCommandTests(unittest.TestCase):
                 'NODE_AUTHOR = "Acme"\n'
                 'from lynceus.nodes.ports import PortType\n'
                 "INPUTS = ()\n"
-                "OUTPUTS = (PortType.TABLE_CSV,)\n"
+                "OUTPUTS = (PortType.TABLE,)\n"
                 "PROCESSING_SPECS = {\n"
                 '    "barrier_task": "run_loose",\n'
                 "}\n",

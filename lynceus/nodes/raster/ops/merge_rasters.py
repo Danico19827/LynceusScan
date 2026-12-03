@@ -1,61 +1,80 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
-"""Node -- Merge Rasters (strategy family: fuse N rasters, one scale).
+"""Node -- Merge Rasters (generic dynamic multi-input raster/imagery fuse).
 
-This is a *strategy node*: its ports/capabilities come from the product
-variant selected in its config (`strategy` key). With no product the node
-is inert (no ports). Each variant fuses up to 8 wired rasters of one
-product type (DTM, DSM, CHM, generic raster) into a single mosaic with one
-shared-scale `.qml`, so separately processed tiles of the same zone render
-without ramp seams. Chain merge instances for more than 8 inputs. Shared
-merge machinery lives in ``_merge_base``.
+Uses ``type_var="T"`` and ``dynamic=True`` slots so the node starts with two
+generic raster inputs and grows automatically as additional wires are attached,
+specializing its output port and unified `.qml` ramp to the common supertype
+of the connected inputs (including multiband ``Imagery``).
 """
 
 from __future__ import annotations
 
-from lynceus.nodes._variants import STRATEGY_FIELD
+from lynceus.nodes.ports import (
+    PortDef,
+    PortType,
+    get_display_name,
+    lowest_common_supertype,
+)
+from lynceus.nodes.raster.ops._merge_base import (
+    MAX_MERGE_INPUTS,
+    MERGE_CONFIG_SCHEMA,
+    merge_rasters,
+)
 
 NODE_ID = "lynceus.nodes.raster.ops.merge_rasters"
 NODE_NAME = "Merge Rasters"
-NODE_CATEGORY = "Raster"
-NODE_SUBCATEGORY = "Operations"
+NODE_CATEGORY = "Geospatial/Raster"
+NODE_SUBCATEGORY = "Transform"
 
 NODE_DESCRIPTION = (
-    "<b>Merge Rasters</b> -- Fuse Rasters With One Shared Scale<br><br>"
-    "Merges up to 8 wired rasters of one product into a single mosaic whose "
-    "`.qml` ramp spans the merged range, so tiles processed apart (separate "
-    "runs, separate sessions) display with one scale instead of per-file "
-    "seams. Chain merge instances for more than 8 inputs.<br><br>"
-    "<b>Process:</b> Choose the product with the button on the node (or "
-    "the Strategy dropdown in the Inspector), then connect at least two "
-    "providers. Inputs must share CRS, dtype and band count; differing "
-    "resolutions resample to the first input's grid with a warning.<br><br>"
-    "<b>Tips:</b> Feed it with <code>Input Raster</code> nodes (one per "
-    "file) to fuse products from other sessions. Changing the product "
-    "rebuilds the node's ports and cuts existing connections."
+    "<b>Merge Rasters</b> -- Combine Rasters into One Seamless Mosaic<br><br>"
+    "Stitches multiple compatible rasters or satellite images into a single "
+    "continuous raster with one shared color scale so adjacent tiles show no "
+    "color seams. Extra input ports appear automatically as you connect layers "
+    "(up to 8 per node).<br><br>"
+    "<b>How it works:</b> Combines rasters sharing the same band count and "
+    "coordinate system; inputs with different pixel sizes resample to match the "
+    "first raster, and overlapping areas follow your chosen <b>Overlap rule</b>.<br><br>"
+    "<b>Tips:</b> Chain multiple Merge Rasters nodes if you need to combine more "
+    "than 8 tiles into one mosaic."
 )
 
-INPUTS = ()
-OUTPUTS = ()
+INPUTS = (
+    PortDef(PortType.RASTER, "Raster 1", type_var="T", dynamic=True),
+    PortDef(PortType.RASTER, "Raster 2", required=False, type_var="T", dynamic=True),
+)
+OUTPUTS = (PortDef(PortType.RASTER, type_var="T"),)
 
 PROCESSING_SPECS = {
-    "config_schema": {
-        STRATEGY_FIELD: {
-            "type": "str",
-            "default": "",
-            "description": (
-                "Which product this instance merges. Selecting one "
-                "activates its input and output ports."
-            ),
-            "impact": (
-                "Changing the product rebuilds the node's ports and cuts all "
-                "existing connections to it."
-            ),
-            "group": "Product",
-        }
-    },
+    "barrier_task": "barrier_merge_rasters",
+    "output_files": {"*": "merged_raster.tif"},
+    "output_port": "raster",
+    "output_globs": ("merged_raster.tif",),
+    "qml": {"merged_raster.tif": {"self_styled": True}},
+    "merge_copies": 3.0,
+    "config_schema": MERGE_CONFIG_SCHEMA,
 }
 
 
-def get_config_defaults() -> dict:
-    return {STRATEGY_FIELD: ""}
+def barrier_merge_rasters(ctx: dict) -> dict:
+    """Fuse wired rasters or imagery into one shared-scale merged_raster.tif."""
+    in_types = [
+        str(ctx[f"in{pos}_type"]).strip()
+        for pos in range(MAX_MERGE_INPUTS)
+        if ctx.get(f"in{pos}_type")
+    ]
+    in_type = lowest_common_supertype(in_types) if in_types else "raster"
+    display = get_display_name(in_type)
+    payload = merge_rasters(
+        ctx,
+        session_file="merged_raster.tif",
+        kind_label=f"Merged {display}",
+        display_label=display,
+        module_id=NODE_ID,
+    )
+    if not any("all-NODATA" in w for w in (payload.get("warnings") or ())):
+        from lynceus.processing.qml_style import generate_qml, ramp_for_port_type
+
+        generate_qml(payload["file"], ramp_key=ramp_for_port_type(in_type))
+    return payload

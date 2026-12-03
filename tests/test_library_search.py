@@ -50,26 +50,21 @@ class FilterTests(unittest.TestCase):
         self.tree.deleteLater()
 
     def _visible_leaves(self) -> list[str]:
-        leaves = []
+        leaves: list[str] = []
+
+        def walk(item) -> None:
+            if item.isHidden():
+                return
+            if item.childCount() == 0:
+                leaves.append(
+                    str(item.data(0, Qt.ItemDataRole.UserRole) or item.text(0))
+                )
+                return
+            for idx in range(item.childCount()):
+                walk(item.child(idx))
+
         for ci in range(self.tree.topLevelItemCount()):
-            category = self.tree.topLevelItem(ci)
-            if category.isHidden():
-                continue
-            for si in range(category.childCount()):
-                child = category.child(si)
-                if child.childCount():
-                    if child.isHidden():
-                        continue
-                    for li in range(child.childCount()):
-                        leaf = child.child(li)
-                        if not leaf.isHidden():
-                            leaves.append(str(
-                                leaf.data(0, Qt.ItemDataRole.UserRole)
-                                or leaf.text(0)))
-                elif not child.isHidden():
-                    leaves.append(str(
-                        child.data(0, Qt.ItemDataRole.UserRole)
-                        or child.text(0)))
+            walk(self.tree.topLevelItem(ci))
         return leaves
 
     def test_empty_filter_shows_everything_collapsed(self) -> None:
@@ -108,6 +103,47 @@ class FilterTests(unittest.TestCase):
         populate_library(self.tree)
         second = apply_library_filter(self.tree, "DTM")
         self.assertEqual(first, second)
+
+    def test_deep_nested_hierarchy_and_search(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from lynceus.ui.node_library import parse_hierarchy_path
+
+        self.assertEqual(
+            parse_hierarchy_path("Satellite/Sentinel-2", "Indices/Veg/NIR"),
+            ("Satellite", "Sentinel-2", "Indices", "Veg", "NIR"),
+        )
+        fake_nodes = [
+            SimpleNamespace(
+                category="Satellite/Sentinel-2",
+                subcategory="Indices/Vegetation",
+                name="NDVI Deep",
+                node_id="ext.s2.ndvi_deep",
+            ),
+            SimpleNamespace(
+                category="Satellite/Landsat",
+                subcategory="Preprocess",
+                name="Surface Reflectance",
+                node_id="ext.ls.sr",
+            ),
+        ]
+        with mock.patch("lynceus.ui.node_library.manager.list_nodes", return_value=fake_nodes):
+            populate_library(self.tree)
+            self.assertEqual(self.tree.topLevelItemCount(), 1)
+            sat = self.tree.topLevelItem(0)
+            self.assertEqual(sat.text(0), "Satellite")
+            # Satellite -> Sentinel-2 -> Indices -> Vegetation -> NDVI Deep (5 levels!)
+            s2 = sat.child(1)
+            self.assertEqual(s2.text(0), "Sentinel-2")
+            leaf = s2.child(0).child(0).child(0)
+            self.assertEqual(leaf.text(0), "NDVI Deep")
+
+            count = apply_library_filter(self.tree, "NDVI Deep")
+            self.assertEqual(count, 1)
+            self.assertFalse(sat.isHidden())
+            self.assertFalse(s2.isHidden())
+            self.assertTrue(sat.child(0).isHidden())
 
 
 if __name__ == "__main__":

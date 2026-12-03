@@ -19,26 +19,48 @@ import json
 import logging
 import os
 import re
-import shutil
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Any, NamedTuple
 
-from lynceus.nodes.ports import get_display_name, port_metadata
-from lynceus.nodes._variants import effective_specs, resolved_ports
-from lynceus.plugins.locale import t as translate
+from lynceus.nodes.ports import can_connect_port, get_display_name, port_metadata
+from lynceus.nodes._variants import resolved_ports
 from lynceus.plugins.registry import manager
+from lynceus.processing import controller_batches as _batches
+from lynceus.processing.controller_batches import _DeferredPlan
+from lynceus.processing import controller_finalize as _finalize
+from lynceus.processing.controller_finalize import _FinalizeResult
+from lynceus.processing import controller_reuse as _reuse
+from lynceus.processing import controller_sources as _sources
+from lynceus.processing import controller_tiling as _tiling
+from lynceus.processing.controller_tiling import (
+    _legacy_cache_matches,
+    _tiling_param_tag,
+)
+from lynceus.processing import controller_vrt as _vrt
+from lynceus.processing.controller_vrt import (
+    _segment_raster_groups as _segment_raster_groups,
+)
+from lynceus.processing import controller_telemetry as _telemetry
+from lynceus.processing import preflight as _preflight
 from lynceus.processing.acceleration import (
     VALID_BACKENDS,
     VALID_MODES,
     resolve_acceleration,
 )
+from lynceus.processing.controller_reuse import (
+    _module_source_files as _module_source_files,
+    _noop_barrier,
+)
+from lynceus.processing.controller_telemetry import (
+    _failure_reason,
+    _tiling_message as _tiling_message,
+)
 from lynceus.processing.executor import (
-    _predictive_budget,
-    _task_est_bytes,
     create_pool,
     default_workers,
     run_dag,
@@ -46,83 +68,19 @@ from lynceus.processing.executor import (
 from lynceus.processing import provenance as prov
 from lynceus.processing.raster import RASTER_CELL_SIZE
 from lynceus.processing.steps import (
-    _port_id,
     build_ctx,
     build_dag,
     compile_pipeline,
     discover_node_capabilities,
     effective_node_caps,
-    prune_nodes,
 )
 from lynceus.processing.tiler import LiDARTiler, default_memory_budget_bytes
 
 logger = logging.getLogger(__name__)
 
 
-def _failure_reason(exc: BaseException) -> str:
-    """One-line failure reason carrying the root cause (F0).
-
-    Chained errors (rasterio's "Write failed. See previous exception")
-    state the symptom first and hide the cause in later lines; keeping
-    only the first line diagnosed nothing (Fairbanks 20261014). The
-    reason keeps the first line plus the last distinct line, capped at
-    400 chars total.
-    """
-    lines = [ln.strip() for ln in str(exc).strip().splitlines()]
-    lines = [ln for ln in lines if ln]
-    if not lines:
-        return "unknown error"
-    first = lines[0]
-    if len(lines) > 1 and lines[-1] != first:
-        reason = f"{first} | caused by: {lines[-1]}"
-    else:
-        reason = first
-    if len(reason) > 400:
-        reason = reason[:400] + "…"
-    return reason
 
 
-def _module_source_files(module_id: str, config, registry=None) -> list[str]:
-    """Short hashes of the node source file(s) for fingerprints.
-
-    Editing a `.py` changes the fingerprint, so fixed code never reuses
-    products computed by older code. Variant strategies resolve their own
-    file too. Unresolvable modules (synthetic test ids) contribute
-    nothing, preserving legacy fingerprints exactly.
-    """
-    from lynceus.plugins.registry import _module_spec_origin, manager
-
-    registry = registry if registry is not None else manager
-    paths: list[Path] = []
-    try:
-        info = registry.node_info(module_id)
-    except Exception:
-        info = None
-    if info is not None and info.file_path:
-        paths.append(Path(info.file_path))
-    else:
-        origin = _module_spec_origin(module_id)
-        if origin is not None:
-            paths.append(origin)
-    if isinstance(config, dict):
-        strategy = config.get("strategy")
-        if isinstance(strategy, str) and strategy:
-            try:
-                variant = registry.variant_info(module_id, strategy)
-            except Exception:
-                variant = None
-            variant_path = (variant or {}).get("path")
-            if variant_path:
-                paths.append(Path(variant_path))
-    digests: list[str] = []
-    for path in paths:
-        try:
-            digest = hashlib.sha1(path.read_bytes()).hexdigest()[:12]
-        except OSError:
-            continue
-        if digest not in digests:
-            digests.append(digest)
-    return sorted(digests)
 
 
 def default_output_root() -> Path:
@@ -166,19 +124,8 @@ def resolve_output_root(custom_root: str = "") -> Path:
     return default_output_root()
 
 
-def _noop_barrier(payload: dict) -> dict:
-    """Return a cached barrier payload without recomputing the node.
-
-    Cached files have already been materialized in the current session, so the
-    replaced barrier only republishes its previous payload.
-    """
-    return payload
 
 
-def _tiling_message(p: int, t: int, rate_mps: float) -> str:
-    """Rate-aware tiling progress text (motor EN, no catalog key)."""
-    pct = int(p / t * 100) if t else 0
-    return f"Tiling... {pct}% ({rate_mps:.1f} M pts/s)"
 
 
 def _safe_dir_name(name: str) -> str:
@@ -187,7 +134,7 @@ def _safe_dir_name(name: str) -> str:
     Separators and invalid characters are replaced while preserving readable
     names, for example ``My File (1).laz -> my_file_1``.
     """
-    name = os.path.splitext(name)[0]
+    name = os.path.splitext(name)[0]  # noqa: PTH122  # session slug is serialized
     cleaned = re.sub(r"[^A-Za-z0-9_.\-]+", "_", name)
     cleaned = re.sub(r"_{2,}", "_", cleaned).strip("._")
     return cleaned.lower() or "source"
@@ -206,6 +153,8 @@ class PipelineCallbacks:
     pool is still alive until cleanup joins it). ``on_barrier_outputs``
     publishes each barrier payload at completion (incremental gallery);
     ``on_barrier_started`` announces a barrier dispatch (phase chip).
+    ``on_qgis_project`` reports the session project path once the post-run
+    sweep and QGIS export finish.
     """
 
     def __init__(
@@ -222,6 +171,8 @@ class PipelineCallbacks:
         on_run_closed: Callable[[], None] | None = None,
         on_barrier_outputs: Callable[[str, dict], None] | None = None,
         on_barrier_started: Callable[[str], None] | None = None,
+        on_qgis_project: Callable[[str], None] | None = None,
+        on_download_progress: Callable[[str], None] | None = None,
     ):
         self.on_message = on_message
         self.on_node_status = on_node_status
@@ -235,49 +186,62 @@ class PipelineCallbacks:
         self.on_run_closed = on_run_closed
         self.on_barrier_outputs = on_barrier_outputs
         self.on_barrier_started = on_barrier_started
+        self.on_qgis_project = on_qgis_project
+        self.on_download_progress = on_download_progress
 
 
-def _segment_raster_groups(segment_output_payloads, seg_dirs, barrier_iids):
-    """Group per-segment barrier rasters by segment-relative path.
 
-    ``segment_output_payloads[k]`` is the ``{iid: payload}`` dict of batch
-    ``k`` and ``seg_dirs[k]`` its session directory. Only string payload
-    values of barrier/consolidate instances that point at existing
-    ``.tif``/``.tiff`` files inside the segment directory qualify — tile
-    streams live in tile results, never in barrier payloads. Returns
-    ``{relpath: [(producer_iid, abs_path), ...]}`` with multi-source groups
-    only, both levels deterministically ordered. Pure (unit-testable).
-    """
-    groups: dict[str, list] = {}
-    for payloads, seg_dir in zip(segment_output_payloads, seg_dirs):
-        if not isinstance(payloads, dict):
-            continue
-        for iid, payload in sorted(payloads.items()):
-            if iid not in barrier_iids or not isinstance(payload, dict):
-                continue
-            seen: set[str] = set()
-            for value in payload.values():
-                if not isinstance(value, str) or not value:
-                    continue
-                if Path(value).suffix.lower() not in (".tif", ".tiff"):
-                    continue
-                if value in seen or not Path(value).is_file():
-                    continue
-                seen.add(value)
-                try:
-                    rel = Path(value).relative_to(seg_dir).as_posix()
-                except ValueError:
-                    continue
-                groups.setdefault(rel, []).append((iid, value))
-    return {rel: members for rel, members in sorted(groups.items())
-            if len(members) > 1}
+class _RunPrep(NamedTuple):
+    """Return container for the run preparation and gates phase."""
+
+    iids: list[str]
+    edges: list
+    configs: dict
+    source_paths: dict
+    tiling_plan: dict[str, dict]
+    tiling_triggers: list
+
+
+class _SessionPlan(NamedTuple):
+    """Return container for the session/batch planning phase."""
+
+    session_dir: Path
+    segments: list[list[dict]] | None
+    batches: list[tuple[Path, list[dict]]]
+
+
+class _SourceTiling(NamedTuple):
+    """Return container for the P1 source-tiling phase."""
+
+    session_root: Path
+    source_fps: dict[str, str]
+    tiles_dir: Path | None
+    tiling: Any
+    tiles: list[dict]
+    session_crs: str | None
+
+
+class _BatchOutcome(NamedTuple):
+    """Return container for the P5 batch loop."""
+
+    outputs: dict
+    tile_results: list
+    failed: int
+    run_metrics: dict
+    cancelled: bool
+    segment_output_payloads: list[dict]
+    batch_verdicts: list
+    run_failed_nodes: dict
 
 
 class PipelineController:
     """Qt-free pipeline orchestrator. Construct it on the GUI thread."""
 
+    _CANCEL_POOL_JOIN_TIMEOUT = 3.0
+
     def __init__(self):
         self._pool = None
+        self._worker_thread: threading.Thread | None = None
         self._state = "idle"  # idle | running | paused | cancelling
         self._cancel = threading.Event()
         self._pause = threading.Event()
@@ -302,22 +266,19 @@ class PipelineController:
         # Metrics from the most recent run.
         self._run_start_iso: str = ""
         self.last_metrics: dict = {}
+        # QGIS project generated after the latest run's sweep (best-effort).
+        self.qgis_project: Path | None = None
 
         # Nodes reused in the active run from previous-session artifacts.
-        # Any role reused (tile and/or barrier). Role-specific sets below.
         self._reused_iids: set[str] = set()
         self._reused_outputs: dict[str, dict] = {}
         self._reused_tiles: set[str] = set()
         self._reused_barriers: set[str] = set()
         self._reused_prev: dict[str, tuple] = {}
-        # Intermediate point-cloud extension for the active run (P2a).
         self._run_intermediate_ext: str = "laz"
-        # Performance preferences for the active run (Preferences >
-        # Performance). Never part of node fingerprints (same outputs).
         self._run_max_workers: int | None = None
+        self._run_tiles_tmp: Path | None = None
         self._run_memory_budget_bytes: int | None = None
-        # Operator attribution for the active run (Preferences > Operator).
-        # Unlike perf settings this DOES salt fingerprints (output bytes).
         self._run_operator: dict | None = None
         # Public policy for the future UI toggle: auto | on | off.
         self.acceleration_mode = "auto"
@@ -402,7 +363,7 @@ class PipelineController:
         self._run_operator = operator
         self._run_keep_intermediates = bool(keep_intermediates)
         self._begin_run()
-        threading.Thread(
+        self._worker_thread = threading.Thread(
             target=self._run_worker,
             args=(
                 nodes, edges, source_paths, cb, session_root, configs,
@@ -410,7 +371,24 @@ class PipelineController:
                 dict(file_overrides or {}),
             ),
             daemon=True,
-        ).start()
+        )
+        self._worker_thread.start()
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """Cancel any active run and drain the worker pool before process exit."""
+        if self._state in ("running", "paused"):
+            self.cancel()
+        thread = self._worker_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        pool = self._pool
+        if pool is not None:
+            try:
+                pool.terminate()
+                pool.join()
+            except Exception:
+                pass
+            self._pool = None
 
     def cancel(self) -> None:
         if self._state not in ("running", "paused"):
@@ -438,18 +416,47 @@ class PipelineController:
     def _begin_run(self) -> None:
         self._state = "running"
         self._cancel.clear()
+        self.qgis_project = None
+        self._run_main_session_dir = None
         self._pause.set()
         self._run_start_iso = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
         self._tilings = {}
         self._run_flag_counts = {}
         self._run_density_counts = {}
-        self._pool = create_pool(self._run_max_workers)  # Multiprocessing pools belong on the main thread.
+
+    def _close_pool(self, pool, *, cancelling: bool) -> None:
+        if pool is None:
+            return
+        if cancelling:
+            try:
+                pool.close()
+            except Exception:
+                pass
+            joiner = threading.Thread(target=pool.join, daemon=True)
+            joiner.start()
+            joiner.join(timeout=self._CANCEL_POOL_JOIN_TIMEOUT)
+            if joiner.is_alive():
+                logger.warning(
+                    "Worker pool did not drain within %.1fs after cancel; "
+                    "terminating workers",
+                    self._CANCEL_POOL_JOIN_TIMEOUT,
+                )
+                try:
+                    pool.terminate()
+                    pool.join()
+                except Exception:
+                    logger.debug("Pool terminate/join failed", exc_info=True)
+                joiner.join(timeout=1.0)
+            return
+        pool.close()
+        pool.join()
 
     def _cleanup(self, cb: PipelineCallbacks) -> None:
-        if self._pool is not None:
-            self._pool.close()
-            self._pool.join()
-            self._pool = None
+        cancelling = self._state == "cancelling" or self._cancel.is_set()
+        pool = self._pool
+        self._pool = None
+        if pool is not None:
+            self._close_pool(pool, cancelling=cancelling)
         self._cancel.clear()
         self._pause.set()
         if self._state == "cancelling":
@@ -478,18 +485,13 @@ class PipelineController:
             info = manager.node_info(module_id)
             if info is not None and info.name:
                 return info.name
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("node_info lookup failed for %s: %s", module_id, exc)
         return self._module_label(iid)
 
-    def _fail_all(self, cb: PipelineCallbacks) -> None:
-        """Mark nodes with pending work as failed after a pipeline error."""
-        if cb.on_node_status:
-            for node_id in list(self._node_task_total):
-                if node_id not in self._node_failed:
-                    cb.on_node_status(node_id, "error")
-
-    def _record_run_abort(self, exc: BaseException) -> str:
+    def _record_run_abort(
+        self, exc: BaseException, cb: PipelineCallbacks | None = None
+    ) -> str:
         """Record an escaping run exception as node failures (F0).
 
         Per-task failures persist through the batch epilogue, but an
@@ -507,7 +509,10 @@ class PipelineController:
             if iid not in self._node_failed:
                 self._node_failed.add(iid)
                 self._node_failures.setdefault(
-                    iid, f"run aborted: {reason}")
+                    iid, f"run aborted: {reason}"
+                )
+                if cb is not None and cb.on_node_status:
+                    cb.on_node_status(iid, "error")
         if not hasattr(self, "_session_state") or not isinstance(
             self._session_state, dict
         ):
@@ -556,12 +561,7 @@ class PipelineController:
     # Tiled source data is shared through cache/tiles/<src_fp>/ while unchanged.
     # ------------------------------------------------------------------
 
-    def _source_fingerprint(self, source_path: str) -> str:
-        """Return a stable source fingerprint based on size and mtime."""
-        st = Path(source_path).stat()
-        return hashlib.sha1(
-            f"{st.st_size}:{st.st_mtime}".encode()
-        ).hexdigest()[:16]
+    _source_fingerprint = staticmethod(_reuse._source_fingerprint)
 
     def _choose_intermediate_format(self, source_paths: dict | None) -> str:
         """Resolve the intermediate point-cloud extension for this run (P2a)."""
@@ -577,7 +577,7 @@ class PipelineController:
         total_points = 0
         import laspy
 
-        for iid, path in (source_paths or {}).items():
+        for _iid, path in (source_paths or {}).items():
             if not path:
                 continue
             try:
@@ -597,7 +597,11 @@ class PipelineController:
         return base / "cache"
 
     def _run_tiles_dir_for(
-        self, session_root, source_fp: str, fmt: str = "laz"
+        self,
+        session_root,
+        source_fp: str,
+        fmt: str = "laz",
+        tiling_plan: dict | None = None,
     ) -> Path:
         """Per-source tile directory for this run.
 
@@ -607,7 +611,7 @@ class PipelineController:
         run re-tiles from the source, and no tile cache accumulates.
         """
         if getattr(self, "_run_keep_intermediates", True):
-            tiles_dir = self._tiles_dir(session_root, source_fp, fmt)
+            tiles_dir = self._tiles_dir(session_root, source_fp, fmt, tiling_plan)
         else:
             if self._run_tiles_tmp is None:
                 base = (
@@ -619,22 +623,45 @@ class PipelineController:
                 self._run_tiles_tmp = Path(
                     tempfile.mkdtemp(prefix="_tiles_tmp_", dir=str(base))
                 )
+            param_tag = _tiling_param_tag(tiling_plan)
+            base_leaf = f"{source_fp}_{param_tag}" if param_tag else source_fp
             leaf = (
-                source_fp
+                base_leaf
                 if not fmt or fmt == "laz"
-                else f"{source_fp}_{fmt}"
+                else f"{base_leaf}_{fmt}"
             )
             tiles_dir = self._run_tiles_tmp / leaf
         tiles_dir.mkdir(parents=True, exist_ok=True)
         return tiles_dir
 
-    def _tiles_dir(self, session_root, source_fp: str, fmt: str = "laz") -> Path:
-        base = self._cache_root(session_root) / "tiles" / source_fp
-        # Legacy tiled caches are LAZ under <fp>/; LAS runs get their own
-        # <fp>_las/ so both formats coexist and never cross-contaminate.
-        if fmt and fmt != "laz":
-            return self._cache_root(session_root) / "tiles" / f"{source_fp}_{fmt}"
-        return base
+    def _tiles_dir(
+        self,
+        session_root,
+        source_fp: str,
+        fmt: str = "laz",
+        tiling_plan: dict | None = None,
+    ) -> Path:
+        root = self._cache_root(session_root) / "tiles"
+        legacy = root / (
+            source_fp if not fmt or fmt == "laz" else f"{source_fp}_{fmt}"
+        )
+        param_tag = _tiling_param_tag(tiling_plan)
+        if not param_tag:
+            return legacy
+        # Non-default tiling parameters get a parameter-tagged directory so
+        # incompatible caches never cross-contaminate; reuse a matching legacy
+        # directory only when it already holds a validated manifest for this config.
+        isolated = root / (
+            f"{source_fp}_{param_tag}"
+            if not fmt or fmt == "laz"
+            else f"{source_fp}_{param_tag}_{fmt}"
+        )
+        if (
+            not (isolated / "tiling_manifest.json").is_file()
+            and _legacy_cache_matches(legacy, tiling_plan, fmt)
+        ):
+            return legacy
+        return isolated
 
     def _artifacts_root(self, session_dir: Path) -> Path:
         """Return the self-contained artifact root for one session."""
@@ -649,41 +676,10 @@ class PipelineController:
         return effective_node_caps(module_id, (configs or {}).get(iid))
 
     def _module_bundle_globs(self, module_id: str, config: dict | None = None):
-        """Return artifact-relative output globs declared by a node.
-
-        Built-ins use historical fallbacks; extensions may declare
-        ``PROCESSING_SPECS["output_globs"]`` for session reuse. Intermediate
-        point-cloud streams (``/**/*.laz``) switch to the run's format so
-        provenance reuse tracks the tiles that were actually written.
-        """
-
-        def _normalize(globs: tuple) -> tuple:
-            fmt = getattr(self, "_run_intermediate_ext", "laz")
-            if fmt != "las":
-                return globs
-            return tuple(
-                g.replace("/**/*.laz", "/**/*.las")
-                for g in globs
-            )
-
-        try:
-            specs = effective_specs(module_id, config)
-        except Exception:
-            specs = {}
-        globs = specs.get("output_globs")
-        if isinstance(globs, (list, tuple)) and globs:
-            return _normalize(tuple(globs))
-        name = module_id.rsplit(".", 1)[-1]
-        if name == "classify_ground":
-            return _normalize(("classified/**/*.laz",))
-        if name == "generate_dtm":
-            return ("dtm/**/*.tif", "dtm_mosaic.tif")
-        if name == "generate_dsm":
-            return ("dsm/**/*.tif", "dsm_mosaic.tif")
-        if name == "generate_chm":
-            return ("chm_mosaic.tif",)
-        # Forestry extensions declare their own output globs.
-        return ()
+        return _reuse._module_bundle_globs(
+            module_id, config,
+            intermediate_ext=getattr(self, "_run_intermediate_ext", "laz"),
+        )
 
     def _node_fingerprints(
         self,
@@ -694,440 +690,45 @@ class PipelineController:
         scope: str = "",
         seg_sig: str = "",
     ) -> dict[str, str]:
-        """Compute per-node fingerprints in topological order.
-
-        Each fingerprint hashes the module, instance configuration, and
-        upstream fingerprints. Direct loader inputs add their source
-        fingerprint, so upstream changes invalidate downstream reuse.
-        Module source bytes hash in too (`modsrc:`): editing a node's
-        `.py` (or its active strategy variant file) always recomputes
-        instead of reusing products from older code.
-        ``scope`` (e.g. ``seg0000:ab12cd34``) salts every fingerprint with the
-        per-batch tile content: two batches of a segmented run hash differently
-        unless their tile sets match exactly, so provenance reuse never
-        cross-links batches with different tiles.
-
-        ``seg_sig`` salts the final consolidation session: a consolidator's
-        fingerprint must change when the underlying segments change, so a
-        stale merged mosaic is never reused across runs with different batches.
-
-        A non-empty operator identity (Preferences > Operator) salts every
-        fingerprint as well: attribution lands in output bytes, so changing
-        it recomputes instead of reusing sidecars stamped by someone else.
-        """
-        order = compile_pipeline(iids, edges)
-        input_edges_by_node: dict[str, list] = {}
-        for edge in edges:
-            input_edges_by_node.setdefault(edge[1], []).append(edge)
-
-        fps: dict[str, str] = {}
-        for iid in order:
-            module_id = self._modules.get(iid, iid)
-            comp = [
-                module_id,
-                json.dumps(configs.get(iid, {}) if configs else {}, sort_keys=True),
-            ]
-            for src_file in _module_source_files(
-                module_id,
-                (configs or {}).get(iid),
-                getattr(self, "_registry", None),
-            ):
-                comp.append(f"modsrc:{src_file}")
-            for src, _dst, _out, _in in input_edges_by_node.get(iid, []):
-                if src in source_fps:
-                    comp.append(f"src:{source_fps[src]}")
-                elif src in fps:
-                    comp.append(f"{src}:{fps[src]}")
-            if scope:
-                comp.append(f"scope:{scope}")
-            if seg_sig:
-                comp.append(f"segs:{seg_sig}")
-            operator = getattr(self, "_run_operator", None) or {}
-            op_sig = f"{operator.get('name', '')}|{operator.get('org', '')}"
-            if op_sig.strip("|"):
-                comp.append(f"operator:{op_sig}")
-            raw = "\n".join(comp)
-            fps[iid] = hashlib.sha1(raw.encode()).hexdigest()[:16]
-        return fps
-
-    def _scan_prov_dir(self, entry: Path, results: list) -> None:
-        """Append ``(dir, provenance)`` for a completed mini-session dir."""
-        meta_file = entry / "session_meta.json"
-        if meta_file.exists():
-            try:
-                meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                status = meta.get("pipeline_status")
-            except Exception:
-                status = None
-            if status not in (None, "completed"):
-                return
-        prov_file = self._provenance_path(entry)
-        if not prov_file.exists():
-            return
-        try:
-            data = json.loads(prov_file.read_text(encoding="utf-8"))
-        except Exception:
-            return
-        if isinstance(data, dict) and isinstance(data.get("nodes"), dict):
-            results.append((entry, data))
-
-    def _prior_provenances(self, session_root, exclude_session: Path):
-        """Return previous-session provenance records, newest first.
-
-        Each session root holds one directory per run; a segmented run nests
-        one directory per batch under ``lotes/`` (each is an independent
-        mini-session with its own provenance). Every fully completed run or
-        batch is a reuse candidate. Sessions whose session_meta.json marks a
-        cancelled/failed/partial run are skipped so a broken run never feeds
-        the cascade cache.
-        """
-        base = Path(session_root) if session_root else default_output_root()
-        results = []
-        if not base.exists():
-            return results
-        for entry in base.iterdir():
-            if not entry.is_dir() or entry == exclude_session:
-                continue
-            if not entry.name[:1].isdigit():
-                continue
-            self._scan_prov_dir(entry, results)
-            lotes = entry / "lotes"
-            if lotes.is_dir():
-                for seg in sorted(lotes.iterdir()):
-                    if seg.is_dir():
-                        self._scan_prov_dir(seg, results)
-            final = entry / "final"
-            if final.is_dir():
-                self._scan_prov_dir(final, results)
-        results.sort(key=lambda kv: kv[0].name, reverse=True)
-        return results
-
-    def _find_reusable(
-        self,
-        candidates: list,
-        consumed: set[int],
-        module_id: str,
-        fp: str,
-    ):
-        """Find a previous node with the same module and fingerprint.
-
-        ``consumed`` prevents two same-fingerprint instances from claiming the
-        same previous entry. Completeness is NOT checked here: the reverse
-        fixpoint (``_effective_reuse``) decides per role whether missing
-        files matter. Return ``(session_dir, entry)`` or ``(None, None)``.
-        """
-        for key, (prev_dir, entry) in enumerate(candidates):
-            if key in consumed:
-                continue
-            if isinstance(entry, dict) and entry.get("module") == module_id:
-                if entry.get("fp") == fp:
-                    consumed.add(key)
-                    return prev_dir, entry
-        return None, None
-
-    @staticmethod
-    def _bundle_complete(prev_dir, entry: dict) -> bool:
-        """True when every recorded bundle file still exists upstream.
-
-        Entries with no recorded files (metadata-only) count as complete.
-        """
-        files = entry.get("files", []) if isinstance(entry, dict) else []
-        if not files:
-            return True
-        prev_arts = Path(prev_dir) / "artifacts"
-        return all((prev_arts / str(rel)).is_file() for rel in files)
-
-    @staticmethod
-    def _rebase_payload(payload: dict, prev_dir, artifacts: Path) -> dict:
-        """Rewrite republished absolute paths to the current session.
-
-        Reused payloads were recorded with the previous session's absolute
-        paths; without rebasing, the gallery, QML styling and downstream
-        readers would touch the old session (or a deleted one). Only
-        paths under the previous artifacts root are rewritten; tile-cache
-        and external paths are shared by design and stay as-is.
-        """
-        prev_root = str(Path(prev_dir) / "artifacts")
-        new_root = str(artifacts)
-
-        def _rebase(value):
-            if isinstance(value, str):
-                if value == prev_root or value.startswith(prev_root + "/") or value.startswith(prev_root + "\\"):
-                    return new_root + value[len(prev_root):]
-                return value
-            if isinstance(value, list):
-                return [_rebase(item) for item in value]
-            if isinstance(value, tuple):
-                return tuple(_rebase(item) for item in value)
-            if isinstance(value, dict):
-                return {key: _rebase(item) for key, item in value.items()}
-            return value
-
-        if not isinstance(payload, dict):
-            return payload
-        return {key: _rebase(value) for key, value in payload.items()}
-
-    # Barrier input types that read provider tile streams (not merged
-    # finals). Unknown/custom types default to merged: declared custom
-    # ports carry viewer kinds, i.e. products, in practice.
-    _STREAM_IN_TYPES = frozenset({
-        "point_cloud",
-        "classified_point_cloud",
-        "tiles",
-        "dtm_tile",
-        "dsm_tile",
-    })
-
-    @staticmethod
-    def _entry_role_files(caps: dict, files: list) -> tuple[list, list]:
-        """Split recorded bundle files into barrier-need vs tile-need.
-
-        Barrier/merge finals live at the artifacts root (depth 1);
-        tile-task streams and per-tile outputs live deeper. Pure roles
-        take the whole bundle on their side.
-        """
-        files = [str(rel) for rel in files or []]
-        has_tile = bool((caps or {}).get("tile_task"))
-        has_final = bool(
-            (caps or {}).get("barrier_task")
-            or (caps or {}).get("consolidate_task")
-            or (caps or {}).get("input_file_key")
+        source_crss = {
+            iid: str(getattr(tiling, "reproject_crs", "") or "")
+            for iid, tiling in (getattr(self, "_tilings", None) or {}).items()
+            if getattr(tiling, "reproject_crs", "")
+        }
+        return _reuse._node_fingerprints(
+            iids, edges, configs, source_fps, scope, seg_sig,
+            modules=self._modules,
+            registry=getattr(self, "_registry", None),
+            operator=getattr(self, "_run_operator", None),
+            source_crss=source_crss,
         )
-        if has_final and not has_tile:
-            return files, []
-        if has_tile and not has_final:
-            return [], files
-        if has_tile and has_final:
-            finals = set((caps.get("output_files") or {}).values())
-            if caps.get("session_file"):
-                finals.add(caps["session_file"])
-            barrier = [
-                rel for rel in files
-                if len(Path(rel).parts) <= 1
-                or (
-                    len(Path(rel).parts) == 2
-                    and Path(rel).parts[1] in finals
-                )
-            ]
-            tile = [rel for rel in files if rel not in barrier]
-            return barrier, tile
-        return [], []
+
+    _find_reusable = staticmethod(_reuse._find_reusable)
+    _bundle_complete = staticmethod(_reuse._bundle_complete)
+    _rebase_payload = staticmethod(_reuse._rebase_payload)
+    _STREAM_IN_TYPES = _reuse._STREAM_IN_TYPES
+    _entry_role_files = staticmethod(_reuse._entry_role_files)
+    _materialize_bundle = staticmethod(_reuse._materialize_bundle)
 
     def _effective_reuse(
         self, order: list, edges: list, matched: dict, configs: dict | None
     ) -> tuple[set, set]:
-        """Decide effective reuse per role, consumers-first (reverse topo).
-
-        A barrier role reuses iff its finals exist upstream (the gallery
-        needs real files). A tile role reuses iff its files exist upstream
-        or every role reading them reuses: its own barrier (merges its
-        partials), downstream tile roles (read provider streams) and
-        downstream barrier roles over stream inputs. Everything else
-        recomputes. Returns ``(tile_reuse, barrier_reuse)`` iid sets.
-        """
-        configs = configs or {}
-        has_tile: dict[str, bool] = {}
-        has_barrier: dict[str, bool] = {}
-        barrier_need: dict[str, list] = {}
-        tile_need: dict[str, list] = {}
-        prev_of: dict[str, object] = {}
-        for iid, (prev_dir, entry) in matched.items():
-            try:
-                caps = self._node_caps(iid, configs)
-            except Exception:
-                caps = {}
-            needs = self._entry_role_files(
-                caps,
-                entry.get("files", []) if isinstance(entry, dict) else [],
-            )
-            has_barrier[iid] = bool(
-                caps.get("barrier_task") or caps.get("consolidate_task")
-            )
-            has_tile[iid] = bool(caps.get("tile_task"))
-            barrier_need[iid], tile_need[iid] = needs
-            prev_of[iid] = prev_dir
-
-        def _present(iid: str, rels: list) -> bool:
-            arts = Path(prev_of[iid]) / "artifacts"
-            return all((arts / rel).is_file() for rel in rels)
-
-        def _barrier_present(iid: str) -> bool:
-            """Barrier finals exist upstream, recorded or advertised.
-
-            Recorded files must all be there; additionally, any payload
-            path advertised under the previous artifacts root must exist
-            (an unrecorded product the barrier claims still has to be
-            real, or the republish would be a ghost).
-            """
-            if not _present(iid, barrier_need[iid]):
-                return False
-            _prev_dir, entry = matched[iid]
-            output = entry.get("output") if isinstance(entry, dict) else None
-            if not isinstance(output, dict):
-                return True
-            prev_arts = Path(_prev_dir) / "artifacts"
-            for value in output.values():
-                if not isinstance(value, str) or not value:
-                    continue
-                try:
-                    rel = Path(value).relative_to(prev_arts)
-                except ValueError:
-                    continue
-                if not (prev_arts / rel).is_file():
-                    return False
-            return True
-
-        barrier_reuse = {
-            iid
-            for iid in matched
-            if has_barrier[iid] and _barrier_present(iid)
-        }
-
-        downstream: dict[str, list] = {}
-        for src, dst, _out, in_t in edges:
-            try:
-                in_id = _port_id(in_t)
-            except Exception:
-                in_id = str(in_t)
-            downstream.setdefault(src, []).append((dst, in_id))
-
-        tile_reuse: set[str] = set()
-        for iid in reversed(order):
-            if iid not in matched or not has_tile[iid]:
-                continue
-            if _present(iid, tile_need[iid]):
-                tile_reuse.add(iid)
-                continue
-            readers_ok = True
-            if has_barrier[iid] and iid not in barrier_reuse:
-                readers_ok = False
-            if readers_ok:
-                for dst, in_id in downstream.get(iid, []):
-                    if dst not in matched:
-                        readers_ok = False
-                        break
-                    if has_tile.get(dst) and dst not in tile_reuse:
-                        readers_ok = False
-                        break
-                    if (
-                        has_barrier.get(dst)
-                        and dst not in barrier_reuse
-                        and in_id in self._STREAM_IN_TYPES
-                    ):
-                        readers_ok = False
-                        break
-            if readers_ok:
-                tile_reuse.add(iid)
-        return tile_reuse, barrier_reuse
-
-    def _materialize_bundle(
-        self, prev_dir: Path, artifacts: Path, entry: dict
-    ) -> list[str]:
-        """Materialize a node's products from a previous session.
-
-        Return the relative paths materialized under ``artifacts``.
-        """
-        rel_paths = entry.get("files", [])
-        if not rel_paths:
-            return []
-        prev_arts = prev_dir / "artifacts"
-        done = []
-        for rel in rel_paths:
-            src = prev_arts / rel
-            dst = artifacts / rel
-            if not src.is_file():
-                continue
-            try:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                if dst.exists():
-                    dst.unlink()
-                os.link(str(src), str(dst))
-                done.append(rel)
-            except OSError:
-                try:
-                    if not dst.exists():
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        dst.write_bytes(src.read_bytes())
-                        done.append(rel)
-                except OSError:
-                    pass
-        return done
-
-    def _provenance_bundle_files(
-        self,
-        artifacts: Path,
-        module_id: str,
-        config: dict | None,
-        iid: str,
-        exclude_iids: set[str] | frozenset[str] = frozenset(),
-    ) -> list[str]:
-        """Artifact files recorded for a node in provenance.json.
-
-        Skipped (effectively reused) roles write nothing new, so the disk
-        glob would record an empty bundle and break future reuse chains;
-        carry over the previous entry's file list instead (future
-        completeness checks fall through correctly when files are absent
-        here too).
-        """
-        files = self._module_bundle_files(
-            artifacts, module_id, config, iid, exclude_iids
+        return _reuse._effective_reuse(
+            order, edges, matched, configs,
+            node_caps=self._node_caps,
+            entry_role_files=self._entry_role_files,
+            stream_in_types=self._STREAM_IN_TYPES,
         )
-        if not files and iid in getattr(self, "_reused_iids", set()):
-            prev = (getattr(self, "_reused_prev", None) or {}).get(iid)
-            if prev:
-                _prev_dir, prev_entry = prev
-                files = [
-                    str(rel)
-                    for rel in (prev_entry.get("files", []) or [])
-                ]
-        return files
 
     def _module_bundle_files(
         self, artifacts: Path, module_id: str, config: dict | None = None,
         iid: str | None = None,
         exclude_iids: set[str] | frozenset[str] = frozenset(),
     ) -> list[str]:
-        """List artifact files emitted by a node for the provenance manifest.
-
-        Branch-scoped instances (F4.2) write tile outputs under
-        ``<kind>/<scope>/`` and barrier finals under ``<scope>/`` with
-        ``scope`` equal to their own instance id, so the declared globs are
-        also tried with the scope inserted (after the first segment for
-        tile globs, as a prefix for bare finals). Unscoped instances never
-        create ``<iid>/`` dirs (except product inputs, excluded from reuse),
-        so the extra patterns match nothing for them.
-
-        Files attributable to a *foreign* instance scope (``exclude_iids``)
-        are dropped: materializing another instance's paths would trip the
-        writers' exists-skip and freeze stale products on recompute.
-        """
-        rels = []
-        globs = list(self._module_bundle_globs(module_id, config))
-        if iid:
-            extra = []
-            for glob in globs:
-                if "/" in glob:
-                    head, tail = glob.split("/", 1)
-                    extra.append(f"{head}/{iid}/{tail}")
-                else:
-                    extra.append(f"{iid}/{glob}")
-            globs.extend(extra)
-        for glob in globs:
-            for p in artifacts.glob(glob):
-                if p.is_file():
-                    rels.append(str(p.relative_to(artifacts)).replace("\\", "/"))
-        foreign = set(exclude_iids or ()) - ({iid} if iid else set())
-        if foreign:
-            kept = []
-            for rel in rels:
-                parts = Path(rel).parts
-                if parts[0] in foreign:
-                    continue
-                if len(parts) > 2 and parts[1] in foreign:
-                    continue
-                kept.append(rel)
-            rels = kept
-        return sorted(set(rels))
+        return _reuse._module_bundle_files(
+            artifacts, module_id, config, iid, exclude_iids,
+            bundle_globs=self._module_bundle_globs,
+        )
 
     def _save_provenance(
         self,
@@ -1141,62 +742,47 @@ class PipelineController:
         configs: dict | None = None,
     ) -> dict[str, dict]:
         """Persists provenance.json with the fingerprint and products of each node."""
-        node_outputs = node_outputs or {}
-        configs = configs or {}
-        artifacts = self._artifacts_root(session_dir)
-        nodes = {}
-        for iid in order:
-            module_id = self._modules.get(iid, iid)
-            caps = self._node_caps(iid, configs)
-            if not (
-                caps.get("tile_task")
-                or caps.get("barrier_task")
-                or caps.get("consolidate_task")
-            ):
-                continue
-            nodes[iid] = {
-                "module": module_id,
-                "fp": fps.get(iid, ""),
-                "files": self._provenance_bundle_files(
-                    artifacts, module_id, configs.get(iid), iid,
-                    set(order),
-                ),
-                "output": node_outputs.get(iid),
-            }
-            if iid in getattr(self, "_node_failures", {}):
-                nodes[iid]["error"] = self._node_failures[iid]
-            if (
-                nodes[iid]["output"] is not None
-                and not nodes[iid]["files"]
-                and caps.get("output_globs")
-                and not caps.get("tile_task")
-                and (
-                    caps.get("barrier_task")
-                    or caps.get("consolidate_task")
-                    or caps.get("input_file_key")
-                )
-            ):
-                self._warn_glob_mismatch(module_id, caps["output_globs"])
-        src_fps = source_fps if isinstance(source_fps, dict) else {"": source_fps}
-        data = {
-            "source_fp": next(iter(src_fps.values()), ""),
-            "source_fps": src_fps,
-            "tiles_dir": str(tiles_dir),
-            "tiles": [dict(t) for t in tiles],
-            "nodes": nodes,
-        }
-        session_dir.mkdir(parents=True, exist_ok=True)
-        prov_file = self._provenance_path(session_dir)
-        prov_file.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
-        return nodes
+        def _entry(
+            iid: str,
+            artifacts: Path,
+            entry_fps: dict[str, str],
+            order_set: set[str],
+            outputs_map: dict,
+            cfg_map: dict,
+        ) -> dict | None:
+            return _finalize._provenance_node_entry(
+                iid,
+                artifacts,
+                entry_fps,
+                order_set,
+                outputs_map,
+                cfg_map,
+                modules=self._modules,
+                node_caps=self._node_caps,
+                provenance_bundle_files=_reuse._provenance_bundle_files,
+                bundle_files=self._module_bundle_files,
+                reused_iids=getattr(self, "_reused_iids", set()),
+                reused_prev=getattr(self, "_reused_prev", None),
+                node_failures=getattr(self, "_node_failures", {}),
+                warn_glob_mismatch=self._warn_glob_mismatch,
+            )
+
+        return _finalize._save_provenance(
+            session_dir,
+            source_fps,
+            tiles_dir,
+            fps,
+            order,
+            tiles,
+            node_outputs,
+            configs,
+            artifacts_root=self._artifacts_root,
+            provenance_path=self._provenance_path,
+            provenance_node_entry=_entry,
+        )
 
     def _warn_glob_mismatch(self, module_id: str, globs) -> None:
-        """Warn when declared output globs matched nothing written.
-
-        A glob that matches no file silently disables reuse for the node
-        (usually a basename typo or a product saved under another name).
-        Informational only: never fails the run.
-        """
+        """Warn when declared output globs matched nothing written."""
         callback = getattr(self, "on_message", None)
         if not callable(callback):
             return
@@ -1219,214 +805,56 @@ class PipelineController:
             json.dumps(self._session_state, indent=2), encoding="utf-8"
         )
 
-    def _write_results(self, tile_results: list) -> None:
-        """Persist per-tile results ledger (work actually executed).
-
-        Skipped tile tasks (effectively reused roles) are omitted by
-        design; reuse is counted in session state and the QA report. One
-        entry per failed instance (``{"iid", "node", "error"}``, no
-        ``tile_id``) closes the ledger so barrier failures — absent from
-        the tile stream — survive on disk with their reason.
-        """
-        if not self._session_dir:
-            return
-        ledger = list(tile_results or [])
-        for iid in sorted(getattr(self, "_node_failures", {}) or ()):
-            ledger.append({
-                "iid": iid,
-                "node": (self._modules or {}).get(iid, iid),
-                "error": self._node_failures[iid],
-            })
-        output_path = self._session_dir / "results.json"
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(
-            json.dumps(ledger, indent=2), encoding="utf-8"
+    def _write_qgis_project(self, cb: PipelineCallbacks) -> None:
+        project = _finalize._write_qgis_project(
+            getattr(self, "_run_main_session_dir", None),
+            cb,
+            last_metrics=getattr(self, "last_metrics", None),
+            failure_reason=_failure_reason,
         )
+        if project is not None:
+            self.qgis_project = project
 
-    def _save_run_metrics(self, metrics: dict) -> None:
-        """Appends run_metrics to the existing session_meta.json."""
-        if not self._session_dir:
-            return
-        meta_file = self._session_dir / "session_meta.json"
-        if meta_file.exists():
-            try:
-                meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            except Exception:
-                meta = {}
-        else:
-            meta = {}
-        meta["run_metrics"] = metrics
-        meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    def _write_results(self, tile_results: list) -> None:
+        return _telemetry._write_results(
+            tile_results,
+            self._session_dir,
+            self._modules,
+            getattr(self, "_node_failures", {}),
+        )
 
     # ------------------------------------------------------------------
     # Finals-only sweep (intermediates off).
     # ------------------------------------------------------------------
 
     def _sweep_intermediates(self) -> None:
-        """Delete per-run intermediates, keeping only final products.
-
-        The temp tile dir always goes (even on cancel/error, even when
-        intermediates are kept: it is per-run by construction). With
-        intermediates kept this is all it does. Otherwise every
-        mini-session of this run (main + segments) loses its tile-task
-        files; barrier/merge products, their sidecars and the session
-        JSONs stay. Conservative: a mini-session without provenance.json
-        is left untouched, and failures only log (the session stays
-        usable, just heavier).
-        """
         tmp = getattr(self, "_run_tiles_tmp", None)
-        if tmp is not None:
-            self._run_tiles_tmp = None
-            shutil.rmtree(tmp, ignore_errors=True)
-        if getattr(self, "_run_keep_intermediates", True):
-            return
-        session_dir = getattr(self, "_run_main_session_dir", None)
-        if session_dir is None:
-            return
-        session_dir = Path(session_dir)
-        targets = [session_dir]
-        for sub in ("lotes", "final"):
-            subdir = session_dir / sub
-            if subdir.is_dir():
-                targets.extend(
-                    sorted(p for p in subdir.iterdir() if p.is_dir()))
-        for target in targets:
-            try:
-                self._sweep_session(target)
-            except Exception as exc:
-                logger.warning(
-                    "Intermediate sweep skipped %s: %s", target, exc
-                )
+        self._run_tiles_tmp = None
+        _finalize._sweep_intermediates(
+            tiles_tmp=tmp,
+            keep_intermediates=getattr(self, "_run_keep_intermediates", True),
+            main_session_dir=getattr(self, "_run_main_session_dir", None),
+            sweep_session=self._sweep_session,
+        )
 
     def _sweep_session(self, session_dir: Path) -> int:
-        """Delete intermediate files of one mini-session; return the count.
-
-        Finals rule (location + capabilities, belt and braces):
-        - barrier/merge products live at the artifacts root (depth 1):
-          mosaics, merged vectors/tables, CSV twins and their sidecars;
-        - input copies live one level down under their instance id
-          (``artifacts/<iid>/<file>``);
-        - files recorded for pure barrier/merge/input entries are kept
-          wherever they are (defensive: a barrier final nested deeper,
-          e.g. the export LAZ under ``point_cloud_exports/<iid>/``).
-        Everything else (tile-task streams, per-tile outputs, undeclared
-        intermediates in subdirectories) is deleted. Session JSONs are
-        never touched.
-        """
-        try:
-            data = json.loads(
-                (session_dir / "provenance.json").read_text(encoding="utf-8")
-            )
-            entries = data.get("nodes", {})
-        except Exception:
-            return 0
-        if not isinstance(entries, dict):
-            return 0
-        configs = getattr(self, "_run_configs", {}) or {}
-        entry_iids = set(entries)
-        keep_rel: set[str] = set()
-        for iid, entry in entries.items():
-            if not isinstance(entry, dict):
-                continue
-            try:
-                caps = effective_node_caps(
-                    entry.get("module", ""), configs.get(iid)
-                )
-            except Exception:
-                caps = {}
-            if (
-                caps.get("barrier_task")
-                or caps.get("consolidate_task")
-                or caps.get("input_file_key")
-            ) and not caps.get("tile_task"):
-                for rel in entry.get("files", []) or []:
-                    keep_rel.add(str(rel))
-        artifacts = session_dir / "artifacts"
-        removed = 0
-        if artifacts.is_dir():
-            for path in sorted(artifacts.rglob("*")):
-                if not path.is_file():
-                    continue
-                rel = path.relative_to(artifacts).as_posix()
-                if rel in keep_rel:
-                    continue  # pure barrier/merge/input product, anywhere
-                parts = Path(rel).parts
-                if len(parts) == 1:
-                    continue  # barrier finals live at the artifacts root
-                if len(parts) == 2 and parts[0] in entry_iids:
-                    continue  # input copies live under their instance id
-                try:
-                    path.unlink()
-                    removed += 1
-                except OSError:
-                    pass
-            # Drop dirs left empty by the sweep (bottom-up, best-effort).
-            for path in sorted(
-                (p for p in artifacts.rglob("*") if p.is_dir()),
-                key=lambda p: len(p.parts),
-                reverse=True,
-            ):
-                try:
-                    path.rmdir()
-                except OSError:
-                    pass
-        if removed:
-            logger.info(
-                "Intermediate sweep: %d file(s) removed in %s",
-                removed,
-                session_dir,
-            )
-        return removed
+        return _finalize._sweep_session(
+            session_dir,
+            configs=getattr(self, "_run_configs", None),
+        )
 
     def _update_session_meta(self, status: str) -> None:
-        """Record how the run ended in session_meta.json.
-
-        Reuse excludes sessions that did not complete cleanly: the status
-        written here ("completed" only when every node finished) is the gate
-        ``_prior_provenances`` checks before offering a session to the cache.
-        """
-        if not self._session_dir:
-            return
-        meta_file = self._session_dir / "session_meta.json"
-        try:
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        except Exception:
-            meta = {}
-        meta["pipeline_status"] = status
-        if getattr(self, "_node_failures", None):
-            meta["failure_reasons"] = dict(self._node_failures)
-        meta_file.write_text(json.dumps(meta, indent=2, default=str), encoding="utf-8")
+        _finalize._update_session_meta(
+            self._session_dir,
+            status,
+            getattr(self, "_node_failures", None),
+        )
 
     def _stash_tiling_telemetry(self, session_dir: Path) -> None:
-        """Copy each source's leg file next to the session (auto record).
-
-        The tiler streams ``tiling_telemetry.jsonl`` legs into its output
-        dir during the pass; the tile cache (or a cancelled run's temp dir)
-        is the wrong place to go looking for them afterwards. Best-effort:
-        a missing leg file simply means that source served from cache.
-        """
-        tilings = getattr(self, "_tilings", None) or {}
-        if not tilings or not session_dir:
-            return
-        multi = len(tilings) > 1
-        for iid, tiling in tilings.items():
-            try:
-                src = (
-                    Path(getattr(tiling, "output_dir", "")) /
-                    "tiling_telemetry.jsonl"
-                )
-            except Exception:
-                continue
-            name = (
-                f"tiling_telemetry_{iid}.jsonl"
-                if multi
-                else "tiling_telemetry.jsonl"
-            )
-            try:
-                if src.is_file():
-                    shutil.copy2(src, Path(session_dir) / name)
-            except OSError:
-                continue
+        _finalize._stash_tiling_telemetry(
+            session_dir,
+            getattr(self, "_tilings", None),
+        )
 
     # ------------------------------------------------------------------
     # Full run
@@ -1446,392 +874,46 @@ class PipelineController:
         file_overrides: dict[str, str] | None = None,
     ) -> None:
         try:
-            self._tiles_seen = 0
-            self._modules = dict(nodes)
-            self._run_max_workers = max_workers
-            self._run_memory_budget_bytes = memory_budget_bytes
-            self._run_keep_intermediates = bool(keep_intermediates)
-            self._run_configs = dict(configs or {})
-            self._run_tiles_tmp: Path | None = None
-            session_dir = None
-            self._acceleration = resolve_acceleration(
-                self.acceleration_mode,
-                self.acceleration_backend,
-                self.acceleration_device_id,
+            prep = self._prepare_run(
+                nodes, edges, source_paths, configs, cb, file_overrides,
+                max_workers, memory_budget_bytes, keep_intermediates,
             )
-            iids = list(self._modules)
-            edges = list(edges)
-            configs = dict(configs or {})
-
-            # Compatibility: legacy scripts pass source_path (str) instead of
-            # the dict. Kept (not dead): external callers/tests may use it.
-            if isinstance(source_paths, str):
-                _loader_iids = [
-                    iid
-                    for iid, mid in nodes
-                    if discover_node_capabilities(mid).get("triggers_tiling")
-                ]
-                source_paths = (
-                    {_loader_iids[0]: source_paths}
-                    if _loader_iids
-                    else {}
-                )
-
-            # Per-run file overrides (file queues): one file-backed instance
-            # uses a different file for THIS run only. Applied on copies so
-            # the caller's mappings stay untouched; the overridden file then
-            # flows through the normal gates, tiling and fingerprint seeds.
-            overrides = dict(file_overrides or {})
-            if overrides:
-                source_paths = dict(source_paths or {})
-                configs = {
-                    iid: dict(cfg) for iid, cfg in (configs or {}).items()
-                }
-                for iid, path in overrides.items():
-                    if iid not in iids:
-                        continue
-                    caps = self._node_caps(iid, configs)
-                    if caps.get("triggers_tiling"):
-                        source_paths[iid] = path
-                    else:
-                        fkey = caps.get("input_file_key")
-                        if not fkey:
-                            continue
-                        cfg = dict(configs.get(iid, {}))
-                        cfg[fkey] = path
-                        configs[iid] = cfg
-
-            # Product inputs contribute external files as seeds. Store a
-            # size+mtime fingerprint so reuse detects content changes even when
-            # the selected path remains unchanged.
-            for iid in iids:
-                caps = self._node_caps(iid, configs)
-                fkey = caps.get("input_file_key")
-                if not fkey:
-                    continue
-                cfg = dict(configs.get(iid, {}))
-                path = cfg.get(fkey) or ""
-                src_fp = ""
-                if path and os.path.isfile(path):
-                    st = os.stat(path)
-                    src_fp = hashlib.sha1(
-                        f"{st.st_size}:{st.st_mtime}".encode()
-                    ).hexdigest()[:16]
-                cfg[f"__src_fp__:{fkey}"] = src_fp
-                configs[iid] = cfg
-
-            if not self._check_consent(cb):
+            if prep is None:
                 return
-
-            if not self._check_available(cb):
+            if self._cancel.is_set():
                 return
-
-            if not self._check_required_ports(iids, edges, cb, configs):
-                return
-
-            tiling_plan = self._detect_tiling_plan(iids, edges, configs)
-            tiling_triggers = list(tiling_plan)
-
-            missing_source = [
-                iid for iid in tiling_triggers if not source_paths.get(iid)
-            ]
-            if missing_source:
-                names = ", ".join(
-                    sorted(self._node_display_name(iid) for iid in missing_source)
-                )
-                if cb.on_node_status:
-                    for iid in missing_source:
-                        cb.on_node_status(iid, "error")
-                if cb.on_message:
-                    cb.on_message(
-                        "LiDAR source file missing for: " + names + " — set "
-                        "the file in each Load node before running",
-                        "error",
-                    )
-                if cb.on_finished:
-                    cb.on_finished({}, [], 0, [], {"blocked_by_source": True})
-                self._state = "idle"
-                return
-
+            if self._pool is None:
+                self._pool = create_pool(self._run_max_workers)
+            iids = prep.iids
+            edges = prep.edges
+            configs = prep.configs
+            source_paths = prep.source_paths
+            tiling_plan = prep.tiling_plan
+            tiling_triggers = prep.tiling_triggers
             # Barrier-only runs use a stable _no_source root so reuse works
             # without a LiDAR file. Source runs use one session root per source.
             base = Path(session_root) if session_root else (
                 default_output_root() / "_default_project"
             )
 
-            if not tiling_triggers:
-                # ---- Barrier-only branch: no tiling and no LiDAR source. ----
-                session_crs = self._resolve_input_crs(configs, iids)
-                self._run_crs_set = None
-                session_root = base / "_no_source"
-                source_fps: dict[str, str] = {}
-                tiles_dir = None
-                tiling = None
-                tiles = []
-                self._prov_blueprint = prov.session_blueprint(
-                    session_root, [], self._run_operator
-                )
-                if cb.on_message:
-                    cb.on_message("Importing inputs...", "info")
-            else:
-                # ---- Source branch: one tiling domain per loader. ----
-                # Each source has its own tag, tile directory, and tile IDs;
-                # the DAG distinguishes domains through the immediate provider.
-                session_root = base / self._session_root_name(tiling_triggers, source_paths)
-
-                # Progress is reported per read chunk (millions of messages on
-                # a billion-point source); throttle it to integer-% changes so
-                # the GUI is not flooded with layout work. The rate rides
-                # along (refreshed on a trailing window) so a mid-file
-                # collapse is visible live instead of via a frozen percent.
-                last_tiling_pct: dict[str, int] = {}
-                tiling_rate_state: dict[str, list] = {}
-                for iid in tiling_triggers:
-                    if cb.on_node_status:
-                        cb.on_node_status(iid, "processing")
-                if cb.on_message:
-                    cb.on_message("Tiling in progress...", "info")
-
-                source_fps = {
-                    iid: self._source_fingerprint(source_paths[iid])
-                    for iid in tiling_triggers
-                    if source_paths.get(iid)
-                }
-                self._prov_blueprint = prov.session_blueprint(
-                    session_root,
-                    [
-                        {
-                            "iid": iid,
-                            "file": source_paths.get(iid, ""),
-                            "source_fp": source_fps.get(iid, ""),
-                            "tag": (
-                                hashlib.sha1(
-                                    source_fps[iid].encode()
-                                ).hexdigest()[:8]
-                                if iid in source_fps
-                                else ""
-                            ),
-                        }
-                        for iid in tiling_triggers
-                    ],
-                    self._run_operator,
-                )
-
-                all_tiles: list[dict] = []
-                first_crs = None
-                intermediate_fmt = self._choose_intermediate_format(
-                    {iid: source_paths.get(iid) for iid in tiling_triggers}
-                )
-                self._run_intermediate_ext = intermediate_fmt
-                for iid in tiling_triggers:
-                    source_path = source_paths.get(iid)
-                    if not source_path:
-                        if cb.on_node_status:
-                            cb.on_node_status(iid, "error")
-                        if cb.on_message:
-                            cb.on_message("No source file set for LiDAR input", "error")
-                        if cb.on_finished:
-                            cb.on_finished({}, [], 0, [],
-                                           {"blocked_by_source": True})
-                        return
-
-                    # Tile data is shared between sessions while the source
-                    # remains unchanged; LiDARTiler validates mtime metadata.
-                    # Without intermediates every run re-tiles into a temp
-                    # dir that the end-of-run sweep deletes.
-                    source_fp = source_fps[iid]
-                    source_tag = hashlib.sha1(source_fp.encode()).hexdigest()[:8]
-                    tiles_dir = self._run_tiles_dir_for(
-                        session_root, source_fp, intermediate_fmt
-                    )
-                    def tiling_progress(p: int, t: int) -> None:
-                        pct = int(p / t * 100) if t else 0
-                        now = time.monotonic()
-                        st = tiling_rate_state.get(iid)
-                        if st is None:
-                            st = tiling_rate_state[iid] = [now, p, 0.0]
-                        rate = (p - st[1]) / max(now - st[0], 1e-9) / 1e6
-                        if (
-                            last_tiling_pct.get(iid) != pct
-                            or (now - st[2]) >= 30.0
-                        ):
-                            last_tiling_pct[iid] = pct
-                            st[2] = now
-                            cb.on_message(
-                                _tiling_message(p, t, rate), "info")
-                        if (now - st[0]) >= 60.0:
-                            st[0], st[1] = now, p
-
-                    tiler = LiDARTiler(
-                        source_path,
-                        tiles_dir,
-                        tile_size=float(tiling_plan.get(iid, {}).get("tile_size_m") or 100.0),
-                        buffer_m=float(tiling_plan.get(iid, {}).get("buffer_m") or 10.0),
-                        max_points_per_tile=int(
-                            tiling_plan.get(iid, {}).get("max_points_per_tile") or 0
-                        ),
-                        merge_sparse_below=int(
-                            tiling_plan.get(iid, {}).get("merge_sparse_below") or 0
-                        ),
-                        output_format=intermediate_fmt,
-                        memory_budget_bytes=self._run_memory_budget_bytes,
-                        progress_callback=tiling_progress if cb.on_message else None,
-                        tile_callback=self._tile_seen_cb if cb.on_tile_count else None,
-                        tag=source_tag,
-                        acceleration=self._acceleration,
-                        provenance=prov.build_provenance(
-                            {
-                                "module_id": self._modules.get(iid, iid),
-                                "node_iid": iid,
-                                "node_fps": {},
-                                "provenance": self._prov_blueprint,
-                            }
-                        ),
-                    )
-                    tiling = tiler.run(
-                        cancel_flag=lambda: self._cancel.is_set()
-                    )
-                    self._tilings[iid] = tiling
-                    src_tiles = tiling.tiles_generated
-                    if not src_tiles:
-                        if self._cancel.is_set():
-                            return  # cancelled; _cleanup notifies
-                        if cb.on_node_status:
-                            cb.on_node_status(iid, "error")
-                        if cb.on_message:
-                            cb.on_message(
-                                f"No tiles generated — check the source file ({Path(source_path).name})",
-                                "error",
-                            )
-                        if cb.on_finished:
-                            cb.on_finished({}, [], 0, [],
-                                           {"blocked_by_tiles": True})
-                        return
-                    if cb.on_node_status:
-                        cb.on_node_status(iid, "done")
-                    if cb.on_tile_count:
-                        cb.on_tile_count(len(src_tiles))
-                    if first_crs is None:
-                        first_crs = tiling.crs
-                    for t in src_tiles:
-                        t["src_iid"] = iid
-                    all_tiles.extend(src_tiles)
-
-                tiles_dir = self._run_tiles_dir_for(
-                    session_root,
-                    source_fps[tiling_triggers[0]],
-                    self._run_intermediate_ext,
-                )
-                tiles = all_tiles
-                session_crs = first_crs
-
-                # Heterogeneous source CRS is a warning, not a hard failure.
-                # Each domain keeps its CRS; merged products may degrade.
-                crss = {self._tilings[i].crs for i in tiling_triggers if i in self._tilings}
-                self._run_crs_set = set(crss)
-                if len(crss) > 1 and cb.on_message:
-                    cb.on_message(
-                        "Sources have different CRS (" + ", ".join(sorted(crss)) +
-                        ") — continuing; check that products align.",
-                        "warning",
-                    )
-
-                # Vendor QA flags censused during tiling (withheld/overlap):
-                # snapshot for the quality report + actionable warnings.
-                # Cache hits from old manifests may report nothing.
-                # Density census (first returns, histograms) rides along.
-                self._run_flag_counts = {}
-                self._run_density_counts = {}
-                for iid in tiling_triggers:
-                    tiling = self._tilings.get(iid)
-                    if tiling is None:
-                        continue
-                    counts = dict(getattr(tiling, "flag_counts", None) or {})
-                    if counts:
-                        total = int(getattr(tiling, "total_points", 0) or 0)
-                        self._run_flag_counts[iid] = {
-                            "total_points": total, "flags": counts
-                        }
-                    density = dict(
-                        getattr(tiling, "density_counts", None) or {}
-                    )
-                    if density:
-                        self._run_density_counts[iid] = density
-                    if cb.on_message:
-                        name = Path(
-                            (source_paths or {}).get(iid, "")
-                        ).name or iid
-                        total = int(getattr(tiling, "total_points", 0) or 0)
-                        meta = getattr(tiling, "source_meta", None) or {}
-                        for text in self._flag_warnings(
-                            name, total, counts
-                        ):
-                            cb.on_message(text, "warning")
-                        for text in self._ingest_warnings(
-                            name, getattr(tiling, "crs", None),
-                            meta.get("point_format_id"),
-                            meta.get("version"),
-                        ):
-                            cb.on_message(text, "warning")
-                        for text in self._crs_origin_warnings(
-                            name, (source_paths or {}).get(iid, "")
-                        ):
-                            cb.on_message(text, "warning")
-                        try:
-                            from lynceus.processing.tiler import _has_copc_vlr
-
-                            is_copc = _has_copc_vlr(meta.get("vlrs"))
-                        except Exception:
-                            is_copc = False
-                        if is_copc:
-                            cb.on_message(
-                                f"{name}: COPC source tiled as plain LAZ "
-                                "(octree streaming not preserved); point "
-                                "data intact.",
-                                "warning",
-                            )
-
-            session_dir = self._new_session_dir(session_root)
-            session_dir.mkdir(parents=True, exist_ok=True)
-            self._run_main_session_dir = session_dir
-            # Auto-record: tiling leg files land next to the session even
-            # though tiling ran earlier (and into a temp dir when
-            # intermediates are off).
-            self._stash_tiling_telemetry(session_dir)
-
-            # Run context shared with every batch mini-session.
-            self._run_source_fps = source_fps
-            self._run_tiles_dir = tiles_dir
-            self._run_tiling = tiling
-            self._run_source_paths = source_paths
-            self._run_session_crs = session_crs
-            self._run_tiling_triggers = tiling_triggers
-
-            # Segmentation: run the pipeline as sequential mini-sessions over
-            # batches of whole tiles (no re-tiling, no sub-files). The cap
-            # comes from the loader config (0 = single pass). v1 limits
-            # segmentation to a single source; multi-source runs ignore it.
-            seg_cap = self._resolve_segment_cap(
-                configs, tiling_triggers[0]
-            ) if tiling_triggers and tiles else 0
-            if seg_cap > 0 and len(tiling_triggers) > 1:
-                if cb.on_message:
-                    cb.on_message(
-                        "Segmentation only applies to a single source; "
-                        "ignoring it for multi-source runs.",
-                        "warning",
-                    )
-                seg_cap = 0
-            segments = self._build_batches(tiles, seg_cap) if seg_cap > 0 else None
-
-            if segments is None:
-                batches = [(session_dir, tiles)]
-            else:
-                batches = [
-                    (session_dir / "lotes" / f"segment_{k:04d}", batch_tiles)
-                    for k, batch_tiles in enumerate(segments)
-                ]
-
+            tiled = self._tile_sources(
+                tiling_triggers, source_paths, configs, iids, base,
+                tiling_plan, cb,
+            )
+            if tiled is None:
+                return
+            session_root = tiled.session_root
+            source_fps = tiled.source_fps
+            tiles_dir = tiled.tiles_dir
+            tiling = tiled.tiling
+            tiles = tiled.tiles
+            session_crs = tiled.session_crs
+            if tiling_triggers:
+                self._qa_sources(tiling_triggers, source_paths, cb)
+            session_dir, segments, batches = self._plan_session_and_batches(
+                session_root, source_fps, tiles_dir, tiling, source_paths,
+                session_crs, tiling_triggers, tiles, configs, cb,
+            )
             outputs: dict = {}
             tile_results: list = []
             failed = 0
@@ -1843,263 +925,711 @@ class PipelineController:
             # reset on every batch, so the report accumulator merges them.
             run_failed_nodes: dict = {}
 
-            # Independent segments: drop Consolidate instances (warned, by
-            # name) and rewire their consumers to the providers, so every
-            # batch runs the full subgraph and per-segment products stay
-            # separate with no final merge. Deferred computation below then
-            # naturally empties (no consolidators left).
-            if not self._resolve_merge_segments(configs, tiling_triggers):
-                skipped = {
-                    iid for iid in iids
-                    if self._node_caps(iid, configs).get("consolidator")
-                }
-                if skipped:
-                    if cb.on_message:
-                        names = sorted(
-                            self._node_display_name(i) for i in skipped)
-                        cb.on_message(
-                            "Independent segments: skipping Consolidate "
-                            f"node(s) {', '.join(names)}; segment products "
-                            "stay separate with no final merge.",
-                            "warning",
-                        )
-                    iids, edges = prune_nodes(iids, edges, skipped)
+            (iids, edges, deferred, segment_iids_run, segment_edges_run,
+             providers_by_port, seg_sig) = self._plan_deferred(
+                iids, edges, configs, tiling_triggers, batches, cb,
+            )
+            outcome = self._run_batches(
+                batches, segments, configs, cb, session_root, session_dir,
+                segment_iids_run, segment_edges_run, outputs, tile_results,
+                failed, run_metrics, cancelled, segment_output_payloads,
+                batch_verdicts, run_failed_nodes,
+            )
+            outputs = outcome.outputs
+            tile_results = outcome.tile_results
+            failed = outcome.failed
+            run_metrics = outcome.run_metrics
+            cancelled = outcome.cancelled
+            segment_output_payloads = outcome.segment_output_payloads
+            batch_verdicts = outcome.batch_verdicts
+            run_failed_nodes = outcome.run_failed_nodes
 
-            # Consolidators merge every segment's provider product, so neither
-            # they nor anything reachable from them can run inside a segment:
-            # those nodes are deferred to a final session over all segment
-            # outputs. Segment sessions run the remaining subgraph only.
-            deferred = self._deferred_nodes(iids, edges, configs)
-            segment_iids_run = [i for i in iids if i not in deferred]
-            segment_edges_run = [
-                e for e in edges if e[0] not in deferred and e[1] not in deferred
-            ]
-            providers_of: dict[str, list[str]] = {}
-            providers_by_port: dict[str, dict[str, list[str]]] = {}
-            if deferred:
-                for s, d, out, _in in edges:
-                    if d in deferred and s not in deferred:
-                        providers_of.setdefault(d, []).append(s)
-                        port_id = _port_id(out)
-                        providers_by_port.setdefault(d, {}).setdefault(
-                            port_id, []
-                        ).append(s)
-                # Salt the final session with every segment's scope AND the
-                # fingerprint of every node that ran inside each segment: a
-                # consolidator fingerprint must change when any upstream change
-                # alters the segment products, so stale merged outputs are
-                # never reused across different runs.
-                seg_sig_parts = []
-                for batch_index, (_batch_dir, batch_tiles) in enumerate(batches):
-                    scope = self._batch_scope(batch_tiles, batch_index)
-                    seg_fps = self._node_fingerprints(
-                        segment_iids_run, segment_edges_run, configs,
-                        self._run_source_fps, scope=scope,
-                    )
-                    seg_sig_parts.append(
-                        scope + "|" + "|".join(seg_fps[i] for i in segment_iids_run)
-                    )
-                seg_sig = hashlib.sha1(
-                    "\n".join(seg_sig_parts).encode()
-                ).hexdigest()[:16]
-            else:
-                seg_sig = ""
-
-            for batch_index, (batch_dir, batch_tiles) in enumerate(batches):
-                if self._cancel.is_set():
-                    cancelled = True
-                    break
-                if segments is not None and cb.on_segment_started:
-                    cb.on_segment_started(
-                        batch_index + 1,
-                        len(batches),
-                        int(sum(t.get("point_count", 0) for t in batch_tiles)),
-                    )
-                if len(batches) > 1 and cb.on_message:
-                    cb.on_message(
-                        f"Segment {batch_index + 1}/{len(batches)} "
-                        f"({int(sum(t.get('point_count', 0) for t in batch_tiles))} "
-                        "points)...",
-                        "info",
-                    )
-                batch_out, batch_results, batch_failed, _, batch_metrics = (
-                    self._run_batch(
-                        segment_iids_run, segment_edges_run, configs, cb,
-                        session_root, session_dir,
-                        batch_dir, batch_tiles, batch_index, len(batches),
-                    )
-                )
-                run_failed_nodes.update(
-                    getattr(self, "_node_failures", {}) or {})
-                batch_verdicts.append(
-                    getattr(self, "_last_batch_verdict", None)
-                )
-                if self._session_state.get("pipeline_status") == "cancelled":
-                    cancelled = True
-                    break
-                if segments is not None:
-                    # Publish this segment's products as soon as they finish so
-                    # the gallery shows every segment incrementally.
-                    segment_output_payloads.append(dict(batch_out))
-                    if cb.on_segment_outputs:
-                        cb.on_segment_outputs(
-                            batch_index + 1, len(batches),
-                            self._publishable_outputs(dict(batch_out)),
-                        )
-                if batch_out:
-                    outputs.update(batch_out)
-                if batch_results:
-                    tile_results.extend(batch_results)
-                failed += batch_failed
-                if batch_metrics:
-                    run_metrics = batch_metrics
-
-            consolidated_outputs: dict = {}
-            if not cancelled and deferred:
-                if cb.on_message:
-                    cb.on_message(
-                        f"Consolidating {len(deferred)} deferred node(s) from "
-                        f"{len(segment_output_payloads) or 1} segment "
-                        "product(s)...",
-                        "info",
-                    )
-                final_dir = session_dir / "final"
-                final_iids = [i for i in iids if i in deferred]
-                final_edges = [
-                    e for e in edges if e[0] in deferred and e[1] in deferred
-                ]
-                final_out, final_results, final_failed, _, final_metrics = (
-                    self._run_batch(
-                        final_iids, final_edges, configs, cb, session_root,
-                        session_dir, final_dir, [],
-                        batch_index=len(batches), batch_count=len(batches),
-                        seg_sig=seg_sig,
-                        segment_outputs=segment_output_payloads
-                        or [dict(outputs)],
-                        segment_providers=providers_of,
-                        providers_by_port=providers_by_port,
-                    )
-                )
-                run_failed_nodes.update(
-                    getattr(self, "_node_failures", {}) or {})
-                failed += final_failed
-                batch_verdicts.append(
-                    getattr(self, "_last_batch_verdict", None)
-                )
-                if final_results:
-                    tile_results.extend(final_results)
-                if final_metrics:
-                    run_metrics = final_metrics
-                if final_out:
-                    consolidated_outputs = final_out
-                    outputs.update(final_out)
-                if cb.on_consolidated_outputs:
-                    cb.on_consolidated_outputs(dict(consolidated_outputs))
-            # No consolidators in the graph: nothing to merge, so the gallery
-            # must NOT show a fake "Consolidated" block built from the last
-            # segment batch (on_pipeline_finished already publishes the flat
-            # products for non-segmented runs).
-
-            if (
-                not cancelled
-                and failed == 0
-                and segments is not None
-                and len(segments) > 1
-                and not self._resolve_merge_segments(configs, tiling_triggers)
-            ):
-                # Independent segments: per-segment mosaics stay separate, so
-                # offer one virtual mosaic (VRT, no copied bytes) per product.
-                self._build_segment_vrts(
-                    session_dir, segments, segment_output_payloads, outputs,
-                    configs, cb,
-                )
-
+            finalized = self._finalize_batches(
+                outputs, tile_results, failed, run_metrics,
+                run_failed_nodes, batch_verdicts, cancelled, deferred,
+                segments, segment_output_payloads, iids, edges, configs,
+                cb, session_root, session_dir, batches, seg_sig,
+                providers_by_port, tiling_triggers,
+            )
+            outputs = finalized.outputs
+            tile_results = finalized.tile_results
+            failed = finalized.failed
+            run_metrics = finalized.run_metrics
+            run_failed_nodes = finalized.run_failed_nodes
+            batch_verdicts = finalized.batch_verdicts
             if segments is not None:
-                # Aggregate parent session_meta.json summarizing the batches.
-                parent_meta = {
-                    "pipeline_status": (
-                        "cancelled"
-                        if cancelled
-                        else ("failed" if failed else "completed")
+                _finalize._write_parent_state(
+                    session_dir, segments, batch_verdicts, outputs,
+                    finalized.consolidated_outputs, run_failed_nodes,
+                    failed, cancelled, tiles, run_metrics, tiling,
+                    session_crs, cb,
+                    modules=self._modules,
+                    acceleration=self._acceleration,
+                    write_parent_session_state=lambda *a: _finalize._write_parent_session_state(
+                        *a, modules=self._modules
                     ),
-                    "segments": [
-                        {
-                            "dir": f"lotes/segment_{k:04d}",
-                            "tiles": len(batch_tiles),
-                            "points": int(
-                                sum(t.get("point_count", 0) for t in batch_tiles)
-                            ),
-                        }
-                        for k, batch_tiles in enumerate(segments)
-                    ],
-                    "source_file": tiling.source_file if tiling else "",
-                    "crs": session_crs,
-                    "cell_size": RASTER_CELL_SIZE,
-                    "tiles": len(tiles),
-                    "nodes": list(self._modules.values()),
-                    "instances": [
-                        {"iid": iid, "module": module}
-                        for iid, module in self._modules.items()
-                    ],
-                    "acceleration": self._acceleration.as_dict(),
-                }
-                (session_dir / "session_meta.json").write_text(
-                    json.dumps(parent_meta, indent=2, default=str),
-                    encoding="utf-8",
+                    write_aggregate_quality_report=lambda *a: _telemetry._write_aggregate_quality_report(
+                        *a,
+                        modules=self._modules,
+                        operator=getattr(self, "_run_operator", None),
+                    ),
                 )
-                self._write_aggregate_quality_report(
-                    session_dir, batch_verdicts, parent_meta,
-                    tiles, run_metrics, cancelled, failed,
-                )
-
             if run_metrics:
                 # The end-of-run report is run-scoped: failures summed over
                 # every batch (last-write per iid) and the parent session
                 # folder, never the last mini-session's (item 44).
                 run_metrics["failed_nodes"] = dict(run_failed_nodes)
-                run_metrics["session_dir"] = str(session_dir)
+                run_metrics["session_dir"] = prov.normalize_path(session_dir)
 
-            if not cancelled:
-                if cb.on_finished:
-                    cb.on_finished(
-                        self._publishable_outputs(outputs),
-                        tile_results, failed, tiles, run_metrics,
-                    )
-                if cb.on_message:
-                    cb.on_message(
-                        translate("Quality report written: {name}").format(
-                            name="quality_report.json"
-                        ),
-                        "info",
-                    )
-                if cb.on_message:
-                    if tiles:
-                        seg_text = (
-                            f" in {len(batches)} segments" if segments else ""
-                        )
-                        empty_text = ""
-                        if tiling and getattr(tiling, "tiles_skipped_empty", 0):
-                            empty_text = f" — {tiling.tiles_skipped_empty} empty cells skipped"
-                        cb.on_message(
-                            f"Pipeline finished — {len(tiles)} tiles processed "
-                            f"({failed} with errors){seg_text}{empty_text}",
-                            "success" if failed == 0 else "error",
-                        )
-                    else:
-                        cb.on_message(
-                            "Pipeline finished",
-                            "success" if failed == 0 else "error",
-                        )
-
+            self._finish_run(
+                cancelled, cb, outputs, tile_results, failed, tiles,
+                run_metrics, batches, segments, tiling,
+            )
         except Exception as exc:
             logger.error("Pipeline failed: %s", exc)
-            reason = self._record_run_abort(exc)
+            reason = self._record_run_abort(exc, cb)
             if cb.on_message:
                 cb.on_message(f"Pipeline error: {reason}", "error")
-            self._fail_all(cb)
         finally:
-            self._sweep_intermediates()
+            try:
+                if cb.on_message and (
+                    not getattr(self, "_run_keep_intermediates", True)
+                    or getattr(self, "_run_tiles_tmp", None) is not None
+                ):
+                    cb.on_message("Cleaning temporary intermediates...", "info")
+                self._sweep_intermediates()
+            except Exception as exc:
+                logger.warning("Intermediate sweep failed: %s", exc, exc_info=True)
+            try:
+                self._write_qgis_project(cb)
+            except Exception as exc:
+                logger.warning("QGIS project export failed: %s", exc, exc_info=True)
             self._cleanup(cb)
+    def _finish_run(
+        self,
+        cancelled: bool,
+        cb: PipelineCallbacks,
+        outputs: dict,
+        tile_results: list,
+        failed: int,
+        tiles: list,
+        run_metrics: dict,
+        batches: list,
+        segments: list | None,
+        tiling,
+    ) -> None:
+        return _finalize._finish_run(
+            cancelled, cb, outputs, tile_results, failed, tiles, run_metrics,
+            batches, segments, tiling, self._publishable_outputs,
+        )
+
+    def _tile_sources(
+        self,
+        tiling_triggers: list,
+        source_paths: dict,
+        configs: dict,
+        iids: list,
+        base: Path,
+        tiling_plan: dict,
+        cb: PipelineCallbacks,
+    ) -> _SourceTiling | None:
+        if not tiling_triggers:
+            return self._barrier_only_sources(configs, iids, base, cb)
+        return self._source_tiling(
+            tiling_triggers, source_paths, base, tiling_plan, cb,
+        )
+
+    def _barrier_only_sources(
+        self, configs: dict, iids: list, base: Path, cb: PipelineCallbacks,
+    ) -> _SourceTiling:
+        # ---- Barrier-only branch: no tiling and no LiDAR source. ----
+        session_crs = self._resolve_input_crs(configs, iids)
+        self._run_crs_set: set[str] | None = None
+        session_root = base / "_no_source"
+        source_fps: dict[str, str] = {}
+        tiles_dir = None
+        tiling = None
+        tiles: list[dict] = []
+        self._prov_blueprint = prov.session_blueprint(
+            session_root, [], self._run_operator
+        )
+        if cb.on_message:
+            cb.on_message("Importing inputs...", "info")
+        return _SourceTiling(
+            session_root, source_fps, tiles_dir, tiling, tiles, session_crs,
+        )
+
+    def _source_tiling(
+        self,
+        tiling_triggers: list,
+        source_paths: dict,
+        base: Path,
+        tiling_plan: dict,
+        cb: PipelineCallbacks,
+    ) -> _SourceTiling | None:
+        session_root, source_fps, intermediate_fmt = (
+            self._begin_source_domain(tiling_triggers, source_paths, base, cb)
+        )
+        tiling_plan = _tiling._enrich_tiling_plan_crs(
+            tiling_triggers, source_paths, tiling_plan
+        )
+        loop_result = self._run_tiling_loop(
+            tiling_triggers, source_paths, source_fps, session_root,
+            tiling_plan, intermediate_fmt, cb,
+        )
+        if loop_result is None:
+            return None
+        all_tiles, first_crs, tiling = loop_result
+        tiles_dir, tiles, session_crs = self._finish_source_domain(
+            tiling_triggers, session_root, source_fps, all_tiles, first_crs,
+            cb, tiling_plan=tiling_plan,
+        )
+        return _SourceTiling(
+            session_root, source_fps, tiles_dir, tiling, tiles, session_crs,
+        )
+
+    def _begin_source_domain(
+        self,
+        tiling_triggers: list,
+        source_paths: dict,
+        base: Path,
+        cb: PipelineCallbacks,
+    ) -> tuple[Path, dict, str]:
+        # ---- Source branch: one tiling domain per loader. ----
+        # Each source has its own tag, tile directory, and tile IDs;
+        # the DAG distinguishes domains through the immediate provider.
+        session_root = base / self._session_root_name(
+            tiling_triggers, source_paths)
+
+        # Progress is reported per read chunk (millions of messages on
+        # a billion-point source); throttle it to integer-% changes so
+        # the GUI is not flooded with layout work. The rate rides
+        # along (refreshed on a trailing window) so a mid-file
+        # collapse is visible live instead of via a frozen percent.
+        for iid in tiling_triggers:
+            if cb.on_node_status:
+                cb.on_node_status(iid, "processing")
+        if cb.on_message:
+            cb.on_message("Tiling in progress...", "info")
+
+        source_fps = {
+            iid: self._source_fingerprint(source_paths[iid])
+            for iid in tiling_triggers
+            if source_paths.get(iid)
+        }
+        self._prov_blueprint = prov.session_blueprint(
+            session_root,
+            [
+                {
+                    "iid": iid,
+                    "file": source_paths.get(iid, ""),
+                    "source_fp": source_fps.get(iid, ""),
+                    "tag": (
+                        hashlib.sha1(
+                            source_fps[iid].encode()
+                        ).hexdigest()[:8]
+                        if iid in source_fps
+                        else ""
+                    ),
+                }
+                for iid in tiling_triggers
+            ],
+            self._run_operator,
+        )
+
+        intermediate_fmt = self._choose_intermediate_format(
+            {iid: source_paths.get(iid) for iid in tiling_triggers}
+        )
+        self._run_intermediate_ext = intermediate_fmt
+        return session_root, source_fps, intermediate_fmt
+
+    def _finish_source_domain(
+        self,
+        tiling_triggers: list,
+        session_root: Path,
+        source_fps: dict,
+        all_tiles: list,
+        first_crs,
+        cb: PipelineCallbacks,
+        tiling_plan: dict | None = None,
+    ) -> tuple[Path, list, Any]:
+        first_plan = (tiling_plan or {}).get(tiling_triggers[0], {})
+        tiles_dir = self._run_tiles_dir_for(
+            session_root,
+            source_fps[tiling_triggers[0]],
+            self._run_intermediate_ext,
+            first_plan,
+        )
+        tiles = all_tiles
+        session_crs = first_crs
+
+        # Heterogeneous source CRS is a warning, not a hard failure.
+        # Each domain keeps its CRS; merged products may degrade.
+        crss = {
+            self._tilings[i].crs
+            for i in tiling_triggers if i in self._tilings
+        }
+        self._run_crs_set = set(crss)
+        if len(crss) > 1 and cb.on_message:
+            cb.on_message(
+                "Sources have different CRS (" + ", ".join(sorted(crss)) +
+                ") — continuing; check that products align.",
+                "warning",
+            )
+        return tiles_dir, tiles, session_crs
+
+    def _run_tiling_loop(
+        self,
+        tiling_triggers: list,
+        source_paths: dict,
+        source_fps: dict,
+        session_root: Path,
+        tiling_plan: dict,
+        intermediate_fmt: str,
+        cb: PipelineCallbacks,
+    ) -> tuple[list, Any, Any] | None:
+        return _tiling._run_tiling_loop(
+            tiling_triggers, source_paths, source_fps, session_root,
+            tiling_plan, intermediate_fmt, cb,
+            tiles_dir_for=self._run_tiles_dir_for,
+            run_memory_budget_bytes=self._run_memory_budget_bytes,
+            tile_seen_cb=self._tile_seen_cb,
+            acceleration=self._acceleration,
+            modules=self._modules,
+            provenance_blueprint=self._prov_blueprint,
+            cancel_flag=self._cancel.is_set,
+            tiler_cls=LiDARTiler,
+            monotonic=time.monotonic,
+            tilings=self._tilings,
+        )
+
+    def _run_batches(
+        self,
+        batches: list,
+        segments: list | None,
+        configs: dict,
+        cb: PipelineCallbacks,
+        session_root,
+        session_dir: Path,
+        segment_iids_run: list,
+        segment_edges_run: list,
+        outputs: dict,
+        tile_results: list,
+        failed: int,
+        run_metrics: dict,
+        cancelled: bool,
+        segment_output_payloads: list[dict],
+        batch_verdicts: list,
+        run_failed_nodes: dict,
+    ) -> _BatchOutcome:
+        for batch_index, (batch_dir, batch_tiles) in enumerate(batches):
+            if self._cancel.is_set():
+                cancelled = True
+                break
+            self._announce_batch(
+                batch_index, batch_tiles, batches, segments, cb)
+            batch_out, batch_results, batch_failed, _, batch_metrics = (
+                self._run_batch(
+                    segment_iids_run, segment_edges_run, configs, cb,
+                    session_root, session_dir,
+                    batch_dir, batch_tiles, batch_index, len(batches),
+                )
+            )
+            run_failed_nodes.update(
+                getattr(self, "_node_failures", {}) or {})
+            batch_verdicts.append(
+                getattr(self, "_last_batch_verdict", None)
+            )
+            if self._session_state.get("pipeline_status") == "cancelled":
+                cancelled = True
+                break
+            self._publish_batch(
+                batch_index, batches, batch_out, segments,
+                segment_output_payloads, cb,
+            )
+            failed, run_metrics = self._accumulate_batch(
+                batch_out, batch_results, batch_failed, batch_metrics,
+                outputs, tile_results, failed, run_metrics,
+            )
+            if len(batches) > 1:
+                import gc
+
+                gc.collect()
+        return _BatchOutcome(
+            outputs, tile_results, failed, run_metrics, cancelled,
+            segment_output_payloads, batch_verdicts, run_failed_nodes,
+        )
+
+    def _announce_batch(
+        self, batch_index: int, batch_tiles: list, batches: list,
+        segments, cb,
+    ) -> None:
+        if segments is not None and cb.on_segment_started:
+            cb.on_segment_started(
+                batch_index + 1,
+                len(batches),
+                int(sum(t.get("point_count", 0) for t in batch_tiles)),
+            )
+        if len(batches) > 1 and cb.on_message:
+            cb.on_message(
+                f"Segment {batch_index + 1}/{len(batches)} "
+                f"({int(sum(t.get('point_count', 0) for t in batch_tiles))} "
+                "points)...",
+                "info",
+            )
+
+    def _publish_batch(
+        self, batch_index: int, batches: list, batch_out: dict, segments,
+        segment_output_payloads: list[dict], cb,
+    ) -> None:
+        if segments is not None:
+            segment_output_payloads.append(dict(batch_out))
+            if cb.on_segment_outputs:
+                cb.on_segment_outputs(
+                    batch_index + 1, len(batches),
+                    self._publishable_outputs(dict(batch_out)),
+                )
+
+    def _accumulate_batch(
+        self, batch_out: dict, batch_results: list, batch_failed: int,
+        batch_metrics: dict, outputs: dict, tile_results: list,
+        failed: int, run_metrics: dict,
+    ) -> tuple[int, dict]:
+        if batch_out:
+            outputs.update(batch_out)
+        if batch_results:
+            tile_results.extend(batch_results)
+        failed += batch_failed
+        if batch_metrics:
+            run_metrics = batch_metrics
+        return failed, run_metrics
+
+    def _finalize_batches(
+        self,
+        outputs: dict,
+        tile_results: list,
+        failed: int,
+        run_metrics: dict,
+        run_failed_nodes: dict,
+        batch_verdicts: list,
+        cancelled: bool,
+        deferred: set,
+        segments: list | None,
+        segment_output_payloads: list[dict],
+        iids: list,
+        edges: list,
+        configs: dict,
+        cb: PipelineCallbacks,
+        session_root,
+        session_dir: Path,
+        batches: list,
+        seg_sig: str,
+        providers_by_port: dict,
+        tiling_triggers: list,
+    ) -> _FinalizeResult:
+        return _finalize._finalize_batches(
+            outputs,
+            tile_results,
+            failed,
+            run_metrics,
+            run_failed_nodes,
+            batch_verdicts,
+            cancelled,
+            deferred,
+            segments,
+            segment_output_payloads,
+            iids,
+            edges,
+            configs,
+            cb,
+            session_root,
+            session_dir,
+            batches,
+            seg_sig,
+            providers_by_port,
+            tiling_triggers,
+            run_batch=self._run_batch,
+            get_node_failures=lambda: getattr(self, "_node_failures", {}),
+            get_last_batch_verdict=lambda: getattr(
+                self, "_last_batch_verdict", None
+            ),
+            resolve_merge_segments=self._resolve_merge_segments,
+            build_segment_vrts=self._build_segment_vrts,
+        )
+
+    def _prepare_run(
+        self,
+        nodes: list,
+        edges: list,
+        source_paths,
+        configs: dict | None,
+        cb: PipelineCallbacks,
+        file_overrides: dict[str, str] | None,
+        max_workers: int | None,
+        memory_budget_bytes: int | None,
+        keep_intermediates: bool,
+    ) -> _RunPrep | None:
+        iids, edges, configs, source_paths = self._prepare_run_inputs(
+            nodes, edges, source_paths, configs, file_overrides,
+            max_workers, memory_budget_bytes, keep_intermediates,
+        )
+
+        if not self._check_consent(cb):
+            return None
+
+        if not self._check_available(cb):
+            return None
+
+        if not self._check_required_ports(iids, edges, cb, configs):
+            return None
+
+        tiling_plan = self._detect_tiling_plan(iids, edges, configs)
+        tiling_triggers = list(tiling_plan)
+
+        missing_source = [
+            iid for iid in tiling_triggers if not source_paths.get(iid)
+        ]
+        if missing_source:
+            names = ", ".join(
+                sorted(self._node_display_name(iid) for iid in missing_source)
+            )
+            if cb.on_node_status:
+                for iid in missing_source:
+                    cb.on_node_status(iid, "error")
+            if cb.on_message:
+                cb.on_message(
+                    "LiDAR source file missing for: " + names + " — set "
+                    "the file in each Load node before running",
+                    "error",
+                )
+            if cb.on_finished:
+                cb.on_finished({}, [], 0, [], {"blocked_by_source": True})
+            self._state = "idle"
+            return None
+        return _RunPrep(
+            iids, edges, configs, source_paths,
+            tiling_plan, tiling_triggers,
+        )
+
+    def _prepare_run_inputs(
+        self,
+        nodes: list,
+        edges: list,
+        source_paths,
+        configs: dict | None,
+        file_overrides: dict[str, str] | None,
+        max_workers: int | None,
+        memory_budget_bytes: int | None,
+        keep_intermediates: bool,
+    ) -> tuple[list, list, dict, dict]:
+        self._tiles_seen = 0
+        self._execution_summary: dict | None = None
+        raw_modules = dict(nodes)
+        self._modules = {
+            iid: (manager.resolve_node_id(mid) or mid)
+            for iid, mid in raw_modules.items()
+        }
+        self._run_max_workers = max_workers
+        self._run_memory_budget_bytes = memory_budget_bytes
+        self._run_keep_intermediates = bool(keep_intermediates)
+        self._run_configs = dict(configs or {})
+        self._run_tiles_tmp = None
+        self._acceleration = resolve_acceleration(
+            self.acceleration_mode,
+            self.acceleration_backend,
+            self.acceleration_device_id,
+        )
+        iids = list(self._modules)
+        edges = list(edges)
+        configs = dict(configs or {})
+
+        # Compatibility: legacy scripts pass source_path (str) instead of
+        # the dict. Kept (not dead): external callers/tests may use it.
+        source_paths = self._normalize_source_paths(nodes, source_paths)
+
+        # Per-run file overrides (file queues): one file-backed instance
+        # uses a different file for THIS run only. Applied on copies so
+        # the caller's mappings stay untouched; the overridden file then
+        # flows through the normal gates, tiling and fingerprint seeds.
+        overrides = dict(file_overrides or {})
+        if overrides:
+            source_paths = dict(source_paths or {})
+            configs = {
+                iid: dict(cfg) for iid, cfg in (configs or {}).items()
+            }
+            for iid, path in overrides.items():
+                if iid not in iids:
+                    continue
+                caps = self._node_caps(iid, configs)
+                if caps.get("triggers_tiling"):
+                    source_paths[iid] = path
+                else:
+                    fkey = caps.get("input_file_key")
+                    if not fkey:
+                        continue
+                    cfg = dict(configs.get(iid, {}))
+                    cfg[fkey] = path
+                    configs[iid] = cfg
+
+        # Product inputs contribute external files as seeds. Store a
+        # size+mtime fingerprint so reuse detects content changes even when
+        # the selected path remains unchanged.
+        configs = self._seed_input_fingerprints(iids, configs)
+        return iids, edges, configs, source_paths
+
+    def _normalize_source_paths(self, nodes: list, source_paths) -> dict:
+        if isinstance(source_paths, str):
+            _loader_iids = [
+                iid
+                for iid, mid in nodes
+                if discover_node_capabilities(mid).get("triggers_tiling")
+            ]
+            source_paths = (
+                {_loader_iids[0]: source_paths}
+                if _loader_iids
+                else {}
+            )
+        return source_paths
+
+    def _seed_input_fingerprints(self, iids: list, configs: dict) -> dict:
+        for iid in iids:
+            caps = self._node_caps(iid, configs)
+            fkey = caps.get("input_file_key")
+            if not fkey:
+                continue
+            cfg = dict(configs.get(iid, {}))
+            path = cfg.get(fkey) or ""
+            src_fp = ""
+            if path and Path(path).is_file():
+                st = Path(path).stat()
+                src_fp = hashlib.sha1(
+                    f"{st.st_size}:{st.st_mtime}".encode()
+                ).hexdigest()[:16]
+            cfg[f"__src_fp__:{fkey}"] = src_fp
+            configs[iid] = cfg
+        return configs
+
+    def _plan_deferred(
+        self,
+        iids: list,
+        edges: list,
+        configs: dict,
+        tiling_triggers: list,
+        batches: list,
+        cb,
+    ) -> _DeferredPlan:
+        return _batches._plan_deferred(
+            iids,
+            edges,
+            configs,
+            tiling_triggers,
+            batches,
+            cb,
+            modules=self._modules,
+            node_caps=self._node_caps,
+            node_display_name=self._node_display_name,
+            node_fingerprints=self._node_fingerprints,
+            run_source_fps=self._run_source_fps,
+        )
+
+    def _plan_session_and_batches(
+        self,
+        session_root,
+        source_fps: dict[str, str],
+        tiles_dir,
+        tiling,
+        source_paths: dict,
+        session_crs,
+        tiling_triggers: list,
+        tiles: list[dict],
+        configs: dict,
+        cb,
+    ) -> _SessionPlan:
+        session_dir = self._new_session_dir(session_root)
+        session_dir.mkdir(parents=True, exist_ok=True)
+        self._run_main_session_dir = session_dir
+        # Auto-record: tiling leg files land next to the session even
+        # though tiling ran earlier (and into a temp dir when
+        # intermediates are off).
+        self._stash_tiling_telemetry(session_dir)
+
+        # Run context shared with every batch mini-session.
+        self._run_source_fps = source_fps
+        self._run_tiles_dir = tiles_dir
+        self._run_tiling = tiling
+        self._run_source_paths = source_paths
+        self._run_session_crs = session_crs
+        self._run_tiling_triggers = tiling_triggers
+
+        # Segmentation: run the pipeline as sequential mini-sessions over
+        # batches of whole tiles (no re-tiling, no sub-files). The cap
+        # comes from the loader config (0 = single pass). v1 limits
+        # segmentation to a single source; multi-source runs ignore it.
+        seg_cap = self._resolve_segment_cap(
+            configs, tiling_triggers[0]
+        ) if tiling_triggers and tiles else 0
+        if seg_cap > 0 and len(tiling_triggers) > 1:
+            if cb.on_message:
+                cb.on_message(
+                    "Segmentation only applies to a single source; "
+                    "ignoring it for multi-source runs.",
+                    "warning",
+                )
+            seg_cap = 0
+        segments = self._build_batches(tiles, seg_cap) if seg_cap > 0 else None
+        if segments:
+            oversized = self._oversized_batches(segments, seg_cap)
+            if oversized and cb.on_message:
+                tiles_over, points_over = max(
+                    oversized, key=lambda row: row[1])
+                cb.on_message(
+                    f"Segmentation cap {seg_cap:,} points not met: "
+                    f"{len(oversized)} of {len(segments)} batch(es) exceed "
+                    f"it (largest {tiles_over} tile(s), "
+                    f"{points_over:,} points). Batches group whole tiles, "
+                    "so lower Tiling > Max points per tile below the cap "
+                    "to subdivide dense tiles first.",
+                    "warning",
+                )
+
+        if segments is None:
+            batches = [(session_dir, tiles)]
+        else:
+            batches = [
+                (session_dir / "lotes" / f"segment_{k:04d}", batch_tiles)
+                for k, batch_tiles in enumerate(segments)
+            ]
+            if len(segments) > 1 and cb.on_message:
+                cb.on_message(
+                    f"Prepared {len(segments)} segments ({len(tiles):,} tiles)",
+                    "info",
+                )
+        return _SessionPlan(session_dir, segments, batches)
+
+    def _emit_source_qa_warnings(
+        self, iid, tiling, counts: dict, source_paths: dict,
+        cb: PipelineCallbacks,
+    ) -> None:
+        return _sources._emit_source_qa_warnings(
+            iid, tiling, counts, source_paths, cb,
+            flag_warnings=self._flag_warnings,
+            ingest_warnings=self._ingest_warnings,
+            crs_origin_warnings=self._crs_origin_warnings,
+        )
+
+    def _qa_sources(
+        self, tiling_triggers: list, source_paths: dict, cb
+    ) -> None:
+        self._run_flag_counts = {}
+        self._run_density_counts = {}
+        return _sources._qa_sources(
+            tiling_triggers, source_paths, cb,
+            tilings=self._tilings,
+            flag_counts=self._run_flag_counts,
+            density_counts=self._run_density_counts,
+            emit_source_qa_warnings=self._emit_source_qa_warnings,
+        )
+
 
     def _publishable_outputs(self, outputs: dict) -> dict:
         """Gallery payloads without per-tile lists (deleted intermediates).
@@ -2154,110 +1684,91 @@ class PipelineController:
             )
         return names
 
-    def _run_batch(
+    def _resolve_batch_reuse(
         self,
-        iids: list[str],
+        order: list[str],
         edges: list,
         configs: dict | None,
-        cb: PipelineCallbacks,
+        fps: dict[str, str],
         prior_root: Path,
         exclude_session: Path,
-        session_dir: Path,
-        tiles: list[dict],
-        batch_index: int,
-        batch_count: int,
-        seg_sig: str = "",
-        segment_outputs: list[dict] | None = None,
-        segment_providers: dict[str, list[str]] | None = None,
-        providers_by_port: dict[str, dict[str, list[str]]] | None = None,
-    ) -> tuple:
-        """Run the DAG over one tile batch as a self-contained mini-session.
-
-        Each batch writes its own artifacts, session files, results and
-        provenance under ``session_dir``; fingerprints are salted with the
-        batch scope so engine reuse never links batches with different tiles.
-        When this is the FINAL consolidation session (``segment_outputs`` is
-        given), per-segment provider payloads and the split provider mapping
-        are injected into the task context for the consolidators. Returns
-        ``(outputs, tile_results, failed, tiles, run_metrics)``.
-        """
-        artifacts = self._artifacts_root(session_dir)
-        artifacts.mkdir(parents=True, exist_ok=True)
-        self._session_dir = session_dir
-
-        scope = self._batch_scope(tiles, batch_index)
-        fps = self._node_fingerprints(
-            iids,
-            edges,
-            configs,
-            self._run_source_fps,
-            scope=scope,
-            seg_sig=seg_sig,
-        )
-        order = compile_pipeline(iids, edges)
+        artifacts: Path,
+        cb: PipelineCallbacks,
+    ) -> dict[str, dict]:
+        """Match and materialize reusable prior-session products for this batch."""
         reused: dict[str, dict] = {}
-        tile_reuse: set[str] = set()
-        barrier_reuse: set[str] = set()
-        if cb.on_node_status:
-            # Resolve candidates once per batch. Product inputs are excluded
-            # because they are cheap to copy and must retain their IID.
-            # Without intermediates every run is standalone: no reuse scan.
-            if getattr(self, "_run_keep_intermediates", True):
-                candidates = [
-                    (prev_dir, entry)
-                    for prev_dir, prov in self._prior_provenances(
-                        prior_root, exclude_session
-                    )
-                    for entry in prov.get("nodes", {}).values()
-                ]
-            else:
-                candidates = []
-            consumed: set[int] = set()
-            matched: dict[str, tuple] = {}
-            for iid in order:
-                module_id = self._modules.get(iid, iid)
-                caps = self._node_caps(iid, configs)
-                if not (
-                    caps.get("tile_task")
-                    or caps.get("barrier_task")
-                    or caps.get("consolidate_task")
-                ):
-                    continue
-                if caps.get("input_file_key"):
-                    # Deliberate (S11b): product inputs always re-copy so two
-                    # instances sharing a file never claim one fingerprint.
-                    # They are still recorded below, hence scanned (and never
-                    # claimed) on every batch.
-                    continue
-                prev_dir, entry = self._find_reusable(
-                    candidates, consumed, module_id, fps.get(iid, "")
+        if getattr(self, "_run_keep_intermediates", True):
+            candidates = [
+                (prev_dir, entry)
+                for prev_dir, prov in _reuse._prior_provenances(
+                    prior_root, exclude_session, default_output_root
                 )
-                if prev_dir and entry:
-                    matched[iid] = (prev_dir, entry)
-            # Reverse fixpoint: a role reuses when its files exist upstream
-            # or (tile roles only) every reader reuses. Barriers always need
-            # their finals (the gallery publishes them).
-            tile_reuse, barrier_reuse = self._effective_reuse(
-                order, edges, matched, configs
+                for entry in prov.get("nodes", {}).values()
+            ]
+        else:
+            candidates = []
+        if candidates and cb.on_message:
+            cb.on_message("Checking cached results...", "info")
+        consumed: set[int] = set()
+        matched: dict[str, tuple] = {}
+        for iid in order:
+            module_id = self._modules.get(iid, iid)
+            caps = self._node_caps(iid, configs)
+            if not (
+                caps.get("tile_task")
+                or caps.get("barrier_task")
+                or caps.get("consolidate_task")
+            ):
+                continue
+            if caps.get("input_file_key"):
+                continue
+            prev_dir, entry = self._find_reusable(
+                candidates, consumed, module_id, fps.get(iid, "")
             )
-            self._reused_prev = dict(matched)
-            reused: dict[str, dict] = {}
-            for iid in order:
-                if iid not in tile_reuse and iid not in barrier_reuse:
-                    continue
-                prev_dir, entry = matched[iid]
-                self._materialize_bundle(prev_dir, artifacts, entry)
-                if entry.get("output") is not None:
-                    reused[iid] = self._rebase_payload(
-                        entry.get("output"), prev_dir, artifacts
-                    )
-                if cb.on_node_status:
-                    cb.on_node_status(iid, "cached")
+            if prev_dir and entry:
+                matched[iid] = (prev_dir, entry)
+
+        tile_reuse, barrier_reuse = self._effective_reuse(
+            order, edges, matched, configs
+        )
+        self._reused_prev = dict(matched)
+        for iid in order:
+            if iid not in tile_reuse and iid not in barrier_reuse:
+                continue
+            prev_dir, entry = matched[iid]
+            self._materialize_bundle(prev_dir, artifacts, entry)
+            if entry.get("output") is not None:
+                reused[iid] = self._rebase_payload(
+                    entry.get("output"), prev_dir, artifacts
+                )
+            if cb.on_node_status:
+                cb.on_node_status(iid, "cached")
         self._reused_iids = set(tile_reuse) | set(barrier_reuse)
         self._reused_tiles = set(tile_reuse)
         self._reused_barriers = set(barrier_reuse)
         self._reused_outputs = dict(reused)
+        if self._reused_iids and cb.on_message:
+            cb.on_message(
+                f"Reusing cached outputs for {len(self._reused_iids)} node(s)",
+                "info",
+            )
+        return reused
 
+    def _write_batch_session_files(
+        self,
+        session_dir: Path,
+        tiles: list[dict],
+        reused: dict[str, dict],
+        scope: str,
+        batch_index: int,
+        batch_count: int,
+    ) -> None:
+        """Persist initial session_state.json and session_meta.json for a batch."""
+        exec_summary = getattr(self, "_execution_summary", None) or {}
+        reused_nodes_list = exec_summary.get("reused_nodes") or sorted(self._reused_iids)
+        execution_mode = exec_summary.get("execution_mode", "")
+        computed_nodes_list = exec_summary.get("computed_nodes", [])
+        tile_cache_hit = bool(exec_summary.get("tile_cache_hit", False))
         self._session_state = {
             "tiles": [dict(t) for t in tiles],
             "completed_nodes": [],
@@ -2265,7 +1776,8 @@ class PipelineController:
             "node_outputs": dict(reused),
             "node_modules": dict(self._modules),
             "pipeline_status": "running",
-            "reused_nodes": list(self._reused_iids),
+            "reused_nodes": list(reused_nodes_list),
+            **({"execution_mode": execution_mode} if execution_mode else {}),
         }
         self._save_session_state()
 
@@ -2279,11 +1791,17 @@ class PipelineController:
             json.dumps(
                 {
                     "pipeline_status": "running",
-                    "source_file": run_tiling.source_file if run_tiling else "",
+                    "source_file": (
+                        prov.normalize_path(run_tiling.source_file)
+                        if run_tiling
+                        else ""
+                    ),
                     "sources": [
                         {
                             "iid": iid,
-                            "file": run_source_paths.get(iid, ""),
+                            "file": prov.normalize_path(
+                                run_source_paths.get(iid, "")
+                            ),
                             "source_fp": run_source_fps.get(iid, ""),
                             "tag": (
                                 hashlib.sha1(
@@ -2319,7 +1837,16 @@ class PipelineController:
                         for iid, module in self._modules.items()
                     ],
                     "source_meta": run_tiling.source_meta if run_tiling else {},
-                    "reused_nodes": list(self._reused_iids),
+                    "reused_nodes": list(reused_nodes_list),
+                    **(
+                        {
+                            "execution_mode": execution_mode,
+                            "computed_nodes": list(computed_nodes_list),
+                            "tile_cache_hit": tile_cache_hit,
+                        }
+                        if execution_mode
+                        else {}
+                    ),
                     "acceleration": self._acceleration.as_dict(),
                     "batch": (
                         {
@@ -2336,9 +1863,20 @@ class PipelineController:
             encoding="utf-8",
         )
 
+    def _build_batch_ctx(
+        self,
+        artifacts: Path,
+        fps: dict[str, str],
+        order: list[str],
+        configs: dict | None,
+        segment_outputs: list[dict] | None,
+        providers_by_port: dict[str, dict[str, list[str]]] | None,
+    ) -> dict:
+        """Build the immutable task context dict passed to DAG workers."""
+        run_tiling = self._run_tiling
         ctx = build_ctx(
             str(artifacts),
-            run_session_crs,
+            self._run_session_crs,
             source_meta=run_tiling.source_meta if run_tiling else {},
             acceleration=self._acceleration.as_dict(),
         )
@@ -2358,35 +1896,104 @@ class PipelineController:
         ctx["node_fps"] = fps
         ctx["intermediate_ext"] = getattr(self, "_run_intermediate_ext", "laz")
         if not getattr(self, "_run_keep_intermediates", True):
-            # Finals-only: preassigned flat export names (deterministic per
-            # graph); the export node writes them at the artifacts root.
             ctx["export_filenames"] = self._export_filenames(order, configs)
         if segment_outputs is not None:
-            # Consolidators read their provider's product from every segment
-            # through these injection keys (their provider edges are trimmed
-            # from the deferred subgraph).
             ctx["segment_outputs"] = segment_outputs
-            ctx["segment_provider_iids"] = segment_providers or {}
             ctx["segment_providers_by_port"] = providers_by_port or {}
+        return ctx
+
+    def _run_batch(
+        self,
+        iids: list[str],
+        edges: list,
+        configs: dict | None,
+        cb: PipelineCallbacks,
+        prior_root: Path,
+        exclude_session: Path,
+        session_dir: Path,
+        tiles: list[dict],
+        batch_index: int,
+        batch_count: int,
+        seg_sig: str = "",
+        segment_outputs: list[dict] | None = None,
+        providers_by_port: dict[str, dict[str, list[str]]] | None = None,
+    ) -> tuple:
+        """Run the DAG over one tile batch as a self-contained mini-session."""
+        artifacts = self._artifacts_root(session_dir)
+        artifacts.mkdir(parents=True, exist_ok=True)
+        self._session_dir = session_dir
+
+        scope = self._batch_scope(tiles, batch_index)
+        fps = self._node_fingerprints(
+            iids,
+            edges,
+            configs,
+            self._run_source_fps,
+            scope=scope,
+            seg_sig=seg_sig,
+        )
+        order = compile_pipeline(iids, edges)
+        reused = self._resolve_batch_reuse(
+            order, edges, configs, fps, prior_root, exclude_session,
+            artifacts, cb,
+        )
+        tiles_from_cache = any(
+            bool(getattr(t, "cache_hit", False))
+            for t in (getattr(self, "_tilings", None) or {}).values()
+        ) or bool(getattr(getattr(self, "_run_tiling", None), "cache_hit", False))
+        exec_summary = _reuse.summarize_execution_mode(
+            order,
+            configs,
+            self._reused_tiles,
+            self._reused_barriers,
+            node_caps=self._node_caps,
+            modules=self._modules,
+            tiles_from_cache=tiles_from_cache,
+        )
+        self._execution_summary = exec_summary
+        mode = exec_summary["execution_mode"]
+        logger.info(
+            "[Controller] Execution mode: %s (reused=%d/%d, tile_cache_hit=%s)",
+            mode,
+            exec_summary["reused_count"],
+            exec_summary["computable_count"],
+            exec_summary["tile_cache_hit"],
+        )
+        if mode == "cache_only" and cb.on_message:
+            cb.on_message(
+                f"Execution mode: cache_only — all {exec_summary['computable_count']} "
+                "computable node(s) reused from cache; no recomputation performed.",
+                "info",
+            )
+        elif mode == "partial_cache" and cb.on_message:
+            cb.on_message(
+                f"Execution mode: partial_cache — reused {len(exec_summary['reused_nodes'])} "
+                f"node(s), tile_cache_hit={exec_summary['tile_cache_hit']}.",
+                "info",
+            )
+        self._write_batch_session_files(
+            session_dir, tiles, reused, scope, batch_index, batch_count,
+        )
+        ctx = self._build_batch_ctx(
+            artifacts, fps, order, configs, segment_outputs, providers_by_port,
+        )
         outputs, tile_results, failed, _, run_metrics = self._execute_dag(
             iids, edges, tiles, ctx, cb, configs
         )
         failed += self._reject_ghost_products(
             outputs, iids, configs, cb, exclude=self._reused_barriers
         )
+        if len(tiles) >= 500 and not self._cancel.is_set() and cb.on_message:
+            cb.on_message("Saving quality report & provenance...", "info")
         self._write_quality_report(
             session_dir, iids, outputs, tile_results, failed, tiles,
             run_metrics, configs,
         )
-        # Persist which node versions and products this batch used, even on
-        # failure/cancel: without provenance the sweep skips the session
-        # entirely and finals-only runs keep every intermediate. Reuse stays
-        # gated by the session status, so failed sessions never feed it.
         try:
             self._save_provenance(
                 session_dir,
-                run_source_fps,
-                self._run_tiles_dir or Path(""),
+                self._run_source_fps,
+                self._run_tiles_dir or Path(),
                 fps,
                 order,
                 tiles,
@@ -2405,174 +2012,21 @@ class PipelineController:
         cb: PipelineCallbacks,
         exclude: set | None = None,
     ) -> int:
-        """Drop barrier payloads advertising files that were never written.
+        return _finalize._reject_ghost_products(
+            outputs,
+            iids,
+            configs,
+            cb,
+            exclude=exclude,
+            node_caps=self._node_caps,
+            node_display_name=self._node_display_name,
+        )
 
-        A barrier/consolidate task that returns ``{"file": path}`` without
-        writing it (e.g. it silently read missing inputs) would otherwise
-        publish a ghost product: the gallery offers it, QML styling warns,
-        and previews fail. Ghosts become loud errors instead. Reused
-        (republished) payloads are excluded: their files were verified at
-        materialization time. Returns how many payloads were rejected.
-        """
-        excluded = exclude or set()
-        rejected = 0
-        for iid in list(outputs):
-            if iid in excluded:
-                continue
-            try:
-                caps = self._node_caps(iid, configs)
-            except Exception:
-                continue
-            if not (caps.get("barrier_task") or caps.get("consolidate_task")):
-                continue
-            payload = outputs.get(iid)
-            if not isinstance(payload, dict):
-                continue
-            advertised = payload.get("file")
-            if (
-                isinstance(advertised, str)
-                and advertised
-                and not Path(advertised).is_file()
-            ):
-                label = self._node_display_name(iid)
-                if cb.on_node_status:
-                    cb.on_node_status(iid, "error")
-                if cb.on_message:
-                    cb.on_message(
-                        f"{label} reported '{Path(advertised).name}' but the "
-                        "file was not written — check the node inputs",
-                        "error",
-                    )
-                del outputs[iid]
-                rejected += 1
-        return rejected
+    _crs_origin_warnings = staticmethod(_telemetry._crs_origin_warnings)
 
-    def _inputs_traced(self) -> bool | None:
-        """Every external input fingerprinted (None when there are none).
+    _ingest_warnings = staticmethod(_telemetry._ingest_warnings)
 
-        Loaders contribute size+mtime fingerprints; product inputs carry
-        ``__src_fp__`` seeds resolved at run start. An empty fingerprint
-        with a set path means the file vanished: untraceable.
-        """
-        found_any = False
-        paths = getattr(self, "_run_source_paths", None) or {}
-        fps = getattr(self, "_run_source_fps", None) or {}
-        for iid, path in paths.items():
-            if not path:
-                continue
-            found_any = True
-            if not fps.get(iid):
-                return False
-        configs = getattr(self, "_run_configs", None) or {}
-        for cfg in configs.values():
-            if not isinstance(cfg, dict):
-                continue
-            for key, value in cfg.items():
-                if not key.startswith("__src_fp__"):
-                    continue
-                fkey = key.split(":", 1)[1]
-                if not cfg.get(fkey):
-                    continue
-                found_any = True
-                if not value:
-                    return False
-        return True if found_any else None
-
-    @staticmethod
-    def _crs_origin_warnings(source_name: str, source_path: str) -> list[str]:
-        """Warn when the CRS resolved without strict OGC WKT (pure, tested).
-
-        USGS rejects GeoTIFF/ESRI CRS dialects for PDRF 6-10; a missing
-        WKT is already covered by the CRS ingest warning. Header reads
-        only (no point data).
-        """
-        try:
-            import laspy
-
-            from lynceus.processing.tiler import (
-                _crs_provenance,
-                _laz_backend,
-            )
-
-            with laspy.open(str(source_path), laz_backend=_laz_backend()) as reader:
-                _crs, origin = _crs_provenance(reader.header)
-        except Exception:
-            return []
-        if origin == "geokeys":
-            return [
-                f"{source_name}: CRS resolved from legacy GeoTIFF keys, "
-                "not strict OGC WKT; reproject or normalize the CRS for "
-                "USGS deliveries using PDRF 6-10."
-            ]
-        return []
-
-    @staticmethod
-    def _ingest_warnings(
-        source_name: str,
-        crs: str | None,
-        point_format_id: int | None,
-        version: str | None = None,
-    ) -> list[str]:
-        """Human-readable ingestion notices for one source (pure, tested).
-
-        Missing WKT CRS and legacy point formats do not block the run
-        (the engine handles rank angles and 5-bit classes), but the
-        operator should know the fidelity limits.
-        """
-        messages: list[str] = []
-        if crs is None or str(crs).strip() in ("", "Unknown"):
-            messages.append(
-                f"{source_name}: no CRS found (missing WKT); products "
-                "carry no projection — check alignment in GIS."
-            )
-        try:
-            pdrf = int(point_format_id) if point_format_id is not None else None
-        except (TypeError, ValueError):
-            pdrf = None
-        if pdrf is not None and pdrf < 6:
-            messages.append(
-                f"{source_name}: legacy point format (PDRF {pdrf}"
-                + (f", LAS {version}" if version else "")
-                + "): 5-bit classes and rank angles only; processing "
-                "continues with reduced fidelity."
-            )
-        return messages
-
-    @staticmethod
-    def _flag_warnings(
-        source_name: str,
-        total_points: int,
-        flag_counts: dict | None,
-        threshold: float = 0.01,
-    ) -> list[str]:
-        """Human-readable vendor-QA-flag notices for one source.
-
-        Pure helper (tested): withheld/overlap fractions at or above the
-        threshold warn. Withheld points are auto-excluded downstream;
-        overlap doubles density in overlap zones (filter those strips or
-        process them separately for area metrics). Synthetic/key-point
-        fractions are reported silently in the quality report only.
-        """
-        messages: list[str] = []
-        counts = dict(flag_counts or {})
-        if total_points <= 0:
-            return messages
-        withheld = int(counts.get("withheld", 0) or 0)
-        if withheld / total_points >= threshold:
-            messages.append(
-                f"{source_name}: {withheld:,} points "
-                f"({100 * withheld / total_points:.1f}%) carry the vendor "
-                "withheld flag and are excluded from surfaces and metrics."
-            )
-        overlap = int(counts.get("overlap", 0) or 0)
-        if overlap / total_points >= threshold:
-            messages.append(
-                f"{source_name}: {overlap:,} points "
-                f"({100 * overlap / total_points:.1f}%) carry the overlap "
-                "flag: density is doubled in overlap zones; filter those "
-                "strips or process them separately for area metrics."
-            )
-        return messages
+    _flag_warnings = staticmethod(_telemetry._flag_warnings)
 
     def _write_quality_report(
         self,
@@ -2585,244 +2039,28 @@ class PipelineController:
         run_metrics: dict | None,
         configs: dict | None,
     ) -> str:
-        """Write ``quality_report.json`` for one mini-session.
-
-        Pure evidence sidecar: versioned spec, precomputed checks, PASS/FAIL
-        verdict. Never raises (a skipped report only logs). Returns the
-        verdict; the worker aggregates segment verdicts for the parent.
-        """
-        from lynceus import __version__ as app_version
-        from lynceus.processing import quality as qual
-
-        cancelled = self._cancel.is_set()
-        status = "cancelled" if cancelled else ("failed" if failed else "completed")
-
-        expected, written, empty = [], [], []
-        for iid in iids:
-            try:
-                caps = self._node_caps(iid, configs)
-            except Exception:
-                continue
-            if not (caps.get("barrier_task") or caps.get("consolidate_task")):
-                continue
-            expected.append(iid)
-            payload = outputs.get(iid)
-            path = payload.get("file") if isinstance(payload, dict) else None
-            if isinstance(path, str) and path and Path(path).is_file():
-                written.append(iid)
-                try:
-                    if Path(path).stat().st_size == 0:
-                        empty.append(Path(path).name)
-                except OSError:
-                    pass
-        crs_set = getattr(self, "_run_crs_set", None)
-        n_warnings = 0
-        for payload in outputs.values():
-            if isinstance(payload, dict):
-                warnings = payload.get("warnings")
-                if isinstance(warnings, list):
-                    n_warnings += len(warnings)
-        checks = {
-            "failed_tasks": failed,
-            "expected_products": expected,
-            "written_products": written,
-            "crs_list": sorted(crs_set) if crs_set else None,
-            "empty_products": empty,
-            "traced_inputs": self._inputs_traced(),
-            "warnings": n_warnings,
-        }
-        evaluation, verdict = qual.evaluate(qual.DEFAULT_SPEC, checks)
-        lineage = {
-            "app_version": app_version,
-            "operator": getattr(self, "_run_operator", None),
-            "sources": [
-                {
-                    "iid": iid,
-                    "file": (getattr(self, "_run_source_paths", None) or {}).get(iid, ""),
-                    "source_fp": (getattr(self, "_run_source_fps", None) or {}).get(iid, ""),
-                }
-                for iid in sorted(getattr(self, "_run_source_paths", None) or {})
-            ],
-            "nodes": [
-                {"iid": iid, "module": self._modules.get(iid, iid)}
-                for iid in iids
-            ],
-        }
-        counts = {
-            "tiles": len(tiles),
-            "points": int(sum(t.get("point_count", 0) for t in tiles)),
-            "products_expected": len(expected),
-            "products_written": len(written),
-        }
-        by_source = getattr(self, "_run_flag_counts", None) or {}
-        if by_source:
-            flagged = {"total_points": 0}
-            for entry in by_source.values():
-                if not isinstance(entry, dict):
-                    continue
-                flagged["total_points"] += int(entry.get("total_points", 0) or 0)
-                for name, num in (entry.get("flags", {}) or {}).items():
-                    flagged[name] = int(flagged.get(name, 0)) + int(num or 0)
-            counts["point_flags"] = flagged
-        by_density = getattr(self, "_run_density_counts", None) or {}
-        if by_density:
-            import math
-
-            dens = {
-                "total_points": 0, "first_returns": 0, "area_m2": 0.0,
-                "class_histogram": {}, "return_histogram": {},
-            }
-            for iid, entry in by_density.items():
-                if not isinstance(entry, dict):
-                    continue
-                tilings = getattr(self, "_tilings", None) or {}
-                tiling = tilings.get(iid)
-                meta = getattr(tiling, "source_meta", None) or {}
-                mins = meta.get("mins") or []
-                maxs = meta.get("maxs") or []
-                area = 0.0
-                if len(mins) >= 2 and len(maxs) >= 2:
-                    try:
-                        area = max(
-                            0.0,
-                            (float(maxs[0]) - float(mins[0]))
-                            * (float(maxs[1]) - float(mins[1])),
-                        )
-                    except (TypeError, ValueError):
-                        area = 0.0
-                dens["total_points"] += int(
-                    getattr(tiling, "total_points", 0) or 0
-                )
-                dens["first_returns"] += int(entry.get("first_returns", 0) or 0)
-                dens["area_m2"] += area
-                for hist_key in ("class_histogram", "return_histogram"):
-                    for key, num in (entry.get(hist_key, {}) or {}).items():
-                        slot = dens[hist_key]
-                        slot[str(key)] = int(slot.get(str(key), 0)) + int(num or 0)
-            dens["area_m2"] = round(dens["area_m2"], 3)
-            if dens["area_m2"] > 0:
-                dens["npd_all_pts_m2"] = round(
-                    dens["total_points"] / dens["area_m2"], 4
-                )
-                if dens["first_returns"] > 0:
-                    dens["npd_first_pts_m2"] = round(
-                        dens["first_returns"] / dens["area_m2"], 4
-                    )
-                    dens["nps_first_m"] = round(
-                        1.0 / math.sqrt(
-                            dens["first_returns"] / dens["area_m2"]
-                        ),
-                        4,
-                    )
-            counts["density"] = dens
-        performance = dict(run_metrics or {})
-        try:
-            start = datetime.fromisoformat(str(performance.get("start_iso")))
-            end = datetime.fromisoformat(str(performance.get("end_iso")))
-            performance["duration_s"] = round(
-                (end - start).total_seconds(), 1
-            )
-        except Exception:
-            pass
-        report = qual.build_quality_report(
-            status=status,
-            session_name=Path(session_dir).name,
-            lineage=lineage,
-            counts=counts,
-            performance=performance,
-            evaluation=evaluation,
-            verdict=verdict,
-            warnings=n_warnings,
+        verdict, status = _telemetry._write_quality_report(
+            session_dir, iids, outputs, tile_results, failed, tiles,
+            run_metrics, configs,
+            modules=self._modules,
+            node_caps=self._node_caps,
+            inputs_traced_check=lambda: _telemetry._inputs_traced(
+                getattr(self, "_run_source_paths", None),
+                getattr(self, "_run_source_fps", None),
+                getattr(self, "_run_configs", None),
+            ),
+            is_cancelled=self._cancel.is_set,
+            crs_set=getattr(self, "_run_crs_set", None),
+            source_paths=getattr(self, "_run_source_paths", None),
+            source_fps=getattr(self, "_run_source_fps", None),
+            flag_counts=getattr(self, "_run_flag_counts", None),
+            density_counts=getattr(self, "_run_density_counts", None),
+            tilings=getattr(self, "_tilings", None),
+            operator=getattr(self, "_run_operator", None),
+            execution_summary=getattr(self, "_execution_summary", None),
         )
-        try:
-            Path(session_dir).mkdir(parents=True, exist_ok=True)
-            (Path(session_dir) / "quality_report.json").write_text(
-                json.dumps(report, indent=2, default=str), encoding="utf-8"
-            )
-        except Exception as exc:
-            logger.warning("Quality report skipped %s: %s", session_dir, exc)
         self._last_batch_verdict = (str(session_dir), verdict, status)
         return verdict
-
-    def _write_aggregate_quality_report(
-        self,
-        session_dir,
-        batch_verdicts: list,
-        parent_meta: dict,
-        tiles: list,
-        run_metrics: dict | None,
-        cancelled: bool,
-        failed: int,
-    ) -> None:
-        """Write the parent-session aggregate quality report.
-
-        Segmented runs keep one report per segment batch; the parent
-        aggregates their verdicts (FAIL propagates) with run-level counts.
-        """
-        from lynceus import __version__ as app_version
-        from lynceus.processing import quality as qual
-
-        segments = []
-        for entry in batch_verdicts:
-            if not entry:
-                continue
-            seg_dir, verdict, _status = entry
-            segments.append(
-                {
-                    "dir": Path(seg_dir).name,
-                    "verdict": verdict,
-                }
-            )
-        status = (
-            "cancelled"
-            if cancelled
-            else ("failed" if failed else "completed")
-        )
-        fails = [s for s in segments if s["verdict"] == qual.VERDICT_FAIL]
-        verdict = (
-            qual.VERDICT_FAIL
-            if (fails or status != "completed")
-            else qual.VERDICT_PASS
-        )
-        evaluation = {
-            "segments_conform": {
-                "result": "pass" if not fails else "fail",
-                "detail": (
-                    f"{len(segments) - len(fails)}/{len(segments)} "
-                    "segments conform"
-                ),
-            }
-        }
-        report = qual.build_quality_report(
-            status=status,
-            session_name=Path(session_dir).name,
-            lineage={
-                "app_version": app_version,
-                "operator": getattr(self, "_run_operator", None),
-                "nodes": [
-                    {"iid": iid, "module": module}
-                    for iid, module in self._modules.items()
-                ],
-            },
-            counts={
-                "tiles": len(tiles),
-                "points": int(sum(t.get("point_count", 0) for t in tiles)),
-                "segments": len(segments),
-            },
-            performance=dict(run_metrics or {}),
-            evaluation=evaluation,
-            verdict=verdict,
-            segments=segments,
-        )
-        try:
-            Path(session_dir).mkdir(parents=True, exist_ok=True)
-            (Path(session_dir) / "quality_report.json").write_text(
-                json.dumps(report, indent=2, default=str), encoding="utf-8"
-            )
-        except Exception as exc:
-            logger.warning(
-                "Aggregate quality report skipped %s: %s", session_dir, exc
-            )
 
     def _detect_tiling_plan(
         self, iids: list[str], edges, configs: dict | None
@@ -2846,233 +2084,39 @@ class PipelineController:
         return plan
 
     def _resolve_segment_cap(self, configs: dict | None, loader_iid: str) -> int:
-        """Resolve the loader's ``max_points_per_part`` cap.
-
-        The cap lives in the loader config (0 = single pass). A freshly
-        placed loader ships no per-instance config; the schema default (0)
-        is the engine fallback so running never flips into segmentation
-        unexpectedly.
-        """
-        cfg = configs.get(loader_iid, {}) if configs else {}
-        cap = cfg.get("max_points_per_part")
-        if cap:
-            return int(cap)
-        schema = discover_node_capabilities(
-            self._modules.get(loader_iid, loader_iid)
-        ).get("config_schema", {})
-        return int(schema.get("max_points_per_part", {}).get("default", 0))
+        return _batches._resolve_segment_cap(
+            configs, loader_iid, modules=self._modules,
+        )
 
     def _resolve_merge_segments(
         self, configs: dict | None, tiling_triggers: list
     ) -> bool:
-        """Whether segment batches merge into one final product.
-
-        Lives in the loader's Segmentation group (default True = classic
-        consolidate-final behavior). False runs every batch as a standalone
-        pipeline and skips Consolidate instances with a warning. Unset
-        config falls back to the schema default so fresh loaders behave
-        like before. Any loader opting out disables the merge.
-        """
-        flags = []
-        for lid in tiling_triggers or {}:
-            cfg = configs.get(lid, {}) if configs else {}
-            if "merge_segments" in cfg:
-                flags.append(bool(cfg["merge_segments"]))
-                continue
-            schema = discover_node_capabilities(
-                self._modules.get(lid, lid)
-            ).get("config_schema", {})
-            flags.append(True)
-            for group in schema.get("groups", ()):
-                for param in group.get("params", ()):
-                    if param.get("key") == "merge_segments":
-                        flags[-1] = bool(param.get("default", True))
-        return all(flags) if flags else True
-
-    def _build_batches(self, tiles: list[dict], max_points_per_part=0) -> list[list[dict]]:
-        """Group tiles into sequential batches not exceeding ``max_points_per_part``.
-
-        Tiles are taken in row/column/subdivision order so each batch covers a
-        spatially contiguous block. A single tile larger than the cap still
-        forms its own batch. ``max_points_per_part <= 0`` returns the whole
-        tile set as one batch.
-        """
-        cap = int(max_points_per_part or 0)
-        if cap <= 0:
-            return [list(tiles)]
-        ordered = sorted(
-            tiles,
-            key=lambda t: (
-                t.get("row", 0),
-                t.get("col", 0),
-                t.get("sub_row", 0),
-                t.get("sub_col", 0),
-            ),
+        return _batches._resolve_merge_segments(
+            configs, tiling_triggers, modules=self._modules,
         )
-        batches: list[list[dict]] = []
-        current: list[dict] = []
-        count = 0
-        for tile in ordered:
-            n = int(tile.get("point_count") or 0)
-            if current and count + n > cap:
-                batches.append(current)
-                current, count = [], 0
-            current.append(tile)
-            count += n
-        if current:
-            batches.append(current)
-        return batches
+
+    _build_batches = staticmethod(_batches._build_batches)
+    _oversized_batches = staticmethod(_batches._oversized_batches)
+    _batch_scope = staticmethod(_batches._batch_scope)
 
     def _deferred_nodes(
         self, iids: list[str], edges: list, configs: dict | None = None
     ) -> set[str]:
-        """Nodes deferred to the final consolidation session.
-
-        Consolidators merge the per-segment products of their provider, so
-        they cannot run inside any segment; neither can anything reachable
-        from them (their downstream consumers). This set is the outer reachable
-        closure seeded by every ``consolidator`` instance. The segment
-        sessions then exclude it and a single barrier-only session runs the
-        deferred subgraph against every segment output.
-        """
-        seed = {
-            iid
-            for iid in iids
-            if effective_node_caps(
-                self._modules.get(iid, iid), (configs or {}).get(iid)
-            ).get("consolidator")
-        }
-        if not seed:
-            return set()
-        deferred = set(seed)
-        pending = list(seed)
-        while pending:
-            src = pending.pop()
-            for s, dst, _out, _in in edges:
-                if s == src and dst not in deferred:
-                    deferred.add(dst)
-                    pending.append(dst)
-        return deferred
-
-    def _batch_scope(self, batch_tiles: list[dict], batch_index: int) -> str:
-        """Stable per-batch fingerprint scope (index + exact tile content)."""
-        tile_ids = "\n".join(sorted(t["tile_id"] for t in batch_tiles))
-        return f"seg{batch_index:04d}:{hashlib.sha1(tile_ids.encode()).hexdigest()[:12]}"
+        return _batches._deferred_nodes(
+            iids, edges, configs, modules=self._modules,
+        )
 
     def _build_segment_vrts(
         self, session_dir: Path, segments: list, segment_output_payloads: list,
         outputs: dict, configs: dict, cb,
     ) -> None:
-        """Write one mosaic VRT per per-segment barrier raster.
-
-        Independent segments (``merge_segments`` off) leave per-segment
-        mosaics with no single view: a ``final/`` VRT mosaics each product
-        without duplicating a byte. Heterogeneous groups are skipped with a
-        warning (the segments stay separate, which is the point of the
-        mode). VRT paths attach to their producer payloads so the gallery,
-        QML sidecars and ``session_state.json`` treat them like any product;
-        they never enter provenance bundles (rebuilt every run, ms cost).
-        """
-        from lynceus.processing import qml_style
-        from lynceus.processing.raster import build_vrt_mosaic
-
-        seg_dirs = [
-            session_dir / "lotes" / f"segment_{k:04d}"
-            for k in range(len(segments))
-        ]
-        barrier_iids = set()
-        for iid in self._modules:
-            try:
-                caps = self._node_caps(iid, configs)
-            except Exception:
-                continue
-            if caps.get("barrier_task") or caps.get("consolidate_task"):
-                # Tile+barrier instances qualify too (Generate DTM/DSM):
-                # their per-segment payload carries the barrier mosaic, and
-                # skipping them silently left those products without a VRT.
-                barrier_iids.add(iid)
-        groups = _segment_raster_groups(
-            segment_output_payloads, seg_dirs, barrier_iids)
-        if not groups:
-            return
-        final_dir = session_dir / "final"
-        counters: dict[str, int] = {}
-        for rel, members in groups.items():
-            producers = sorted({iid for iid, _ in members})
-            producer = producers[0]
-            out = final_dir / Path(rel).parent / (Path(rel).stem + ".vrt")
-            try:
-                res = build_vrt_mosaic([p for _, p in members], out)
-            except Exception as exc:
-                res = {"skipped": str(exc)}
-            if "skipped" in res:
-                if cb.on_message:
-                    cb.on_message(
-                        f"Independent segments: no VRT for {rel} "
-                        f"({res['skipped']}); segment products stay separate.",
-                        "warning",
-                    )
-                continue
-            try:
-                out.with_suffix(".meta.json").write_text(
-                    json.dumps(
-                        {
-                            "vrt_sources": [
-                                Path(p).relative_to(session_dir).as_posix()
-                                for _, p in members
-                            ],
-                            "generator": "lynceus independent-segments VRT",
-                        },
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-            except (OSError, ValueError):
-                pass
-            src_qmls = [
-                str(Path(p).with_suffix(".qml"))
-                for _, p in members
-                if Path(p).with_suffix(".qml").is_file()
-            ]
-            qml_style.generate_vrt_qml(str(out), src_qmls)
-            slot = counters.get(producer, 0)
-            counters[producer] = slot + 1
-            key = "vrt_mosaic" if slot == 0 else f"vrt_mosaic_{slot + 1}"
-            payload = outputs.get(producer)
-            if not isinstance(payload, dict):
-                payload = {}
-                outputs[producer] = payload
-            payload[key] = str(out)
-            if cb.on_message:
-                cb.on_message(
-                    f"Independent segments: virtual mosaic {out.name} "
-                    f"over {len(members)} segment product(s).",
-                    "info",
-                )
+        return _vrt._build_segment_vrts(
+            session_dir, segments, segment_output_payloads, outputs, configs,
+            cb, modules=self._modules, node_caps=self._node_caps,
+        )
 
     def _resolve_input_crs(self, configs: dict, iids: list[str]) -> str:
-        """Resolve CRS for a barrier-only run from the first raster input.
-
-        Barrier-only graphs have no tiling CRS. If no input CRS is available,
-        consumers read CRS and transforms from their own input files.
-        """
-        for iid in iids:
-            caps = self._node_caps(iid, configs)
-            fkey = caps.get("input_file_key")
-            if not fkey:
-                continue
-            path = (configs.get(iid) or {}).get(fkey) or ""
-            if not path or not os.path.isfile(path):
-                continue
-            try:
-                import rasterio
-
-                with rasterio.open(path) as ds:
-                    if ds.crs is not None:
-                        return ds.crs.to_string()
-            except Exception:
-                continue
-        return ""
+        return _sources._resolve_input_crs(configs, iids, self._node_caps)
 
     def _check_consent(self, cb: PipelineCallbacks) -> bool:
         """Rejects the run if any extension node has an EULA pending.
@@ -3127,6 +2171,54 @@ class PipelineController:
                 return False
         return True
 
+    @staticmethod
+    def _connected_port_keys(edges: list) -> dict[str, set[str]]:
+        connected: dict[str, set[str]] = {}
+        for _src, dst, out_type, in_type in edges:
+            k_in = in_type.value if hasattr(in_type, "value") else str(in_type)
+            k_out = out_type.value if hasattr(out_type, "value") else str(out_type)
+            bucket = connected.setdefault(dst, set())
+            bucket.add(k_in)
+            bucket.add(k_out)
+        return connected
+
+    def _node_missing_required_ports(
+        self,
+        iid: str,
+        connected_keys: set[str],
+        configs: dict,
+    ) -> list[str]:
+        module_id = self._modules.get(iid, iid)
+        try:
+            inputs, _outputs = resolved_ports(module_id, configs.get(iid))
+        except Exception as exc:  # not importable -> skip the port gate
+            logger.debug("resolved_ports(%s) skipped: %s", module_id, exc)
+            return []
+        if not inputs:  # non-variant static fallback
+            # NOTE: an inert strategy base (INPUTS=()) also lands here
+            # with no block. Strategy selection is enforced upstream by
+            # the canvas wired-strategy gate, not by this port gate.
+            try:
+                inputs, _outputs = manager.load_ports(module_id)
+            except Exception as exc:
+                logger.debug("load_ports(%s) skipped: %s", module_id, exc)
+                return []
+        missing: list[str] = []
+        for item in inputs:
+            meta = port_metadata(item)
+            if not meta.required:
+                continue
+            pt = meta.port_type
+            key = pt.value if hasattr(pt, "value") else str(pt)
+            if not any(
+                k == key or can_connect_port(k, meta) for k in connected_keys
+            ):
+                missing.append(
+                    f"{self._node_display_name(iid)} ← "
+                    f"{get_display_name(meta.port_type)}"
+                )
+        return missing
+
     def _check_required_ports(
         self,
         iids: list[str],
@@ -3143,38 +2235,14 @@ class PipelineController:
         module ports.
         """
         configs = configs or {}
-        connected: dict[str, set[str]] = {}
-        for _src, dst, _out, in_type in edges:
-            key = in_type.value if hasattr(in_type, "value") else str(in_type)
-            connected.setdefault(dst, set()).add(key)
+        connected = self._connected_port_keys(edges)
         missing: list[str] = []
         for iid in iids:
-            module_id = self._modules.get(iid, iid)
-            try:
-                inputs, _outputs = resolved_ports(module_id, configs.get(iid))
-            except Exception as exc:  # not importable -> skip the port gate
-                logger.debug("resolved_ports(%s) skipped: %s", module_id, exc)
-                continue
-            if not inputs:  # non-variant static fallback
-                # NOTE: an inert strategy base (INPUTS=()) also lands here
-                # with no block. Strategy selection is enforced upstream by
-                # the canvas wired-strategy gate, not by this port gate.
-                try:
-                    inputs, _outputs = manager.load_ports(module_id)
-                except Exception as exc:
-                    logger.debug("load_ports(%s) skipped: %s", module_id, exc)
-                    continue
-            for item in inputs:
-                meta = port_metadata(item)
-                if not meta.required:
-                    continue
-                pt = meta.port_type
-                key = pt.value if hasattr(pt, "value") else str(pt)
-                if key not in connected.get(iid, ()):
-                    missing.append(
-                        f"{self._node_display_name(iid)} ← "
-                        f"{get_display_name(meta.port_type)}"
-                    )
+            missing.extend(
+                self._node_missing_required_ports(
+                    iid, connected.get(iid, set()), configs
+                )
+            )
         if not missing:
             return True
         if cb.on_node_status:
@@ -3235,12 +2303,59 @@ class PipelineController:
         ``on_finished`` callback: mini-sessions suppress it per batch so the
         UI receives one aggregated completion at the end.
         """
+        if len(tiles) >= 1_000 and cb.on_message:
+            cb.on_message(
+                f"Building task graph ({len(tiles):,} tiles)...", "info"
+            )
         order = compile_pipeline(iids, edges)
+        reused_tiles = getattr(self, "_reused_tiles", set()) or set()
+        reused_barriers = getattr(self, "_reused_barriers", set()) or set()
+        if tiles:
+            worst_tile_m = max(
+                max(
+                    float(t.get("core_x_max", 0.0) - t.get("core_x_min", 0.0)),
+                    float(t.get("core_y_max", 0.0) - t.get("core_y_min", 0.0)),
+                )
+                for t in tiles
+            )
+            if worst_tile_m > 0.0:
+                active_nodes = [
+                    (iid, self._modules.get(iid, iid))
+                    for iid in order
+                    if iid not in reused_tiles
+                ]
+                worker_count = max(
+                    1, int(self._run_max_workers or default_workers())
+                )
+                configured_memory = (
+                    int(self._run_memory_budget_bytes)
+                    if self._run_memory_budget_bytes is not None
+                    and int(self._run_memory_budget_bytes) > 0
+                    else default_memory_budget_bytes()
+                )
+                grid_findings = _preflight.check_tile_grid_budgets(
+                    active_nodes,
+                    configs,
+                    tile_size_m=worst_tile_m,
+                    workers=worker_count,
+                    budget_bytes=configured_memory,
+                )
+                for item in grid_findings:
+                    if item["windowed_supported"]:
+                        note = f"[Preflight] {item['message']}"
+                        logger.info(note)
+                        if cb.on_message:
+                            cb.on_message(note, "info")
+                        continue
+                    logger.error(item["message"])
+                    if cb.on_message:
+                        cb.on_message(item["message"], "error")
+                    if cb.on_node_status:
+                        cb.on_node_status(item["iid"], "error")
+                    raise ValueError(item["message"])
         tasks = build_dag(
             order, edges, tiles, ctx, modules=self._modules, configs=configs
         )
-        reused_tiles = getattr(self, "_reused_tiles", set()) or set()
-        reused_barriers = getattr(self, "_reused_barriers", set()) or set()
         # Replace reused barriers with a no-op that republishes the cached
         # payload; files were already materialized in the current session.
         # Skip tile tasks of effectively reused nodes outright: every role
@@ -3277,16 +2392,61 @@ class PipelineController:
             else:
                 cb.on_message("Processing inputs...", "info")
 
-        outputs, tile_results, failed, exec_stats = run_dag(
-            self._pool,
-            tasks,
-            progress_callback=self._make_dag_progress(cb),
-            cancel_flag=lambda: self._cancel.is_set(),
-            pause_flag=lambda: not self._pause.is_set(),
-            memory_budget_bytes=self._run_memory_budget_bytes,
-            on_task_start=self._make_barrier_start(cb),
-            on_barrier_done=self._make_barrier_done(cb),
-        )
+        _dl_stop = threading.Event()
+        _dl_thread: threading.Thread | None = None
+        if cb.on_download_progress is not None and self._session_dir is not None:
+            from lynceus.processing.download_progress import (
+                format_download_summary,
+                read_active_downloads,
+            )
+
+            _dl_sess = self._session_dir
+            _dl_art = self._artifacts_root(_dl_sess)
+
+            def _poll_downloads() -> None:
+                last_txt = ""
+                while not _dl_stop.wait(0.4):
+                    active = read_active_downloads(_dl_art) or read_active_downloads(
+                        _dl_sess
+                    )
+                    txt = (
+                        "  |  ".join(format_download_summary(e) for e in active[:2])
+                        if active
+                        else ""
+                    )
+                    if txt != last_txt:
+                        last_txt = txt
+                        try:
+                            cb.on_download_progress(txt)
+                        except Exception:
+                            pass
+                if last_txt:
+                    try:
+                        cb.on_download_progress("")
+                    except Exception:
+                        pass
+
+            _dl_thread = threading.Thread(
+                target=_poll_downloads, name="lynceus-dl-poll", daemon=True
+            )
+            _dl_thread.start()
+
+        try:
+            outputs, tile_results, failed, exec_stats = run_dag(
+                self._pool,
+                tasks,
+                progress_callback=self._make_dag_progress(cb),
+                cancel_flag=lambda: self._cancel.is_set(),
+                pause_flag=lambda: not self._pause.is_set(),
+                memory_budget_bytes=self._run_memory_budget_bytes,
+                on_task_start=self._make_barrier_start(cb),
+                on_barrier_done=self._make_barrier_done(cb),
+                on_heartbeat=self._make_dag_heartbeat(cb),
+            )
+        finally:
+            if _dl_thread is not None:
+                _dl_stop.set()
+                _dl_thread.join(timeout=1.0)
 
         self._emit_warnings(cb, outputs, tile_results)
 
@@ -3295,12 +2455,17 @@ class PipelineController:
             **exec_stats,
             "start_iso": self._run_start_iso,
             "end_iso": run_end_iso,
-            "session_dir": str(self._session_dir)
+            "session_dir": prov.normalize_path(self._session_dir)
             if self._session_dir is not None
             else "",
         }
+        exec_summary = getattr(self, "_execution_summary", None)
+        if exec_summary:
+            run_metrics["execution_mode"] = exec_summary["execution_mode"]
+            run_metrics["reused_nodes"] = list(exec_summary["reused_nodes"])
+            run_metrics["tile_cache_hit"] = bool(exec_summary["tile_cache_hit"])
         self.last_metrics = run_metrics
-        self._save_run_metrics(run_metrics)
+        _telemetry._save_run_metrics(run_metrics, self._session_dir)
         self._last_outputs = dict(outputs)
 
         result = (outputs, tile_results, failed, tiles, run_metrics)
@@ -3354,7 +2519,9 @@ class PipelineController:
         # Apply node-declared QGIS styles in the worker; reused products are
         # included because their files are already materialized.
         if failed == 0:
-            self._apply_qml(outputs, cb, configs)
+            _finalize._apply_qml(
+                outputs, cb, configs, node_caps=self._node_caps
+            )
 
         return result
 
@@ -3377,26 +2544,6 @@ class PipelineController:
         # on-disk record (provenance/session_meta/results). Last reason wins
         # per iid across segment batches.
         self._node_failures = {}
-
-    def _oom_hint(self, task) -> str:
-        """Actionable suffix for out-of-memory task failures (EN, engine)."""
-        try:
-            import psutil
-
-            total = psutil.virtual_memory().total
-        except Exception:
-            return ""
-        try:
-            est_mb = _task_est_bytes(task) / (1024 * 1024)
-        except Exception:
-            est_mb = 0.0
-        budget_mb = _predictive_budget(total, self._run_memory_budget_bytes)
-        budget_mb = budget_mb / (1024 * 1024)
-        return (
-            f" (est. working set {est_mb:.0f} MB vs {budget_mb:.0f} MB "
-            "dispatch budget; run fewer products at once, lower the worker "
-            "count, or raise the memory limit in Preferences > Performance)"
-        )
 
     def _make_barrier_start(self, cb: PipelineCallbacks):
         """Announce barrier dispatches (phase indicator, not per-tile spam)."""
@@ -3423,7 +2570,64 @@ class PipelineController:
 
         return done
 
+    def _format_stage_progress(self) -> str:
+        """Compact stage completion summary for live DAG progress and heartbeats."""
+        parts = []
+        for node_iid, total_n in self._stage_total.items():
+            label = self._module_label(node_iid)
+            parts.append(
+                f"{label} {self._stage_done.get(node_iid, 0)}/{total_n}"
+            )
+        return "  |  ".join(parts)
+
+    def _make_dag_heartbeat(self, cb: PipelineCallbacks):
+        """Emit periodic activity updates while a slow tile or barrier runs."""
+        from lynceus.processing.download_progress import (
+            format_download_summary,
+            read_active_downloads,
+        )
+
+        had_dl = [False]
+
+        def heartbeat(
+            done: int, total: int, in_flight: int, active_barriers: list[str]
+        ) -> None:
+            active_dl = []
+            if self._session_dir is not None:
+                active_dl = read_active_downloads(
+                    self._artifacts_root(self._session_dir)
+                )
+                if not active_dl:
+                    active_dl = read_active_downloads(self._session_dir)
+            if active_dl:
+                had_dl[0] = True
+                dl_text = "  |  ".join(
+                    format_download_summary(entry) for entry in active_dl[:2]
+                )
+                if cb.on_download_progress:
+                    cb.on_download_progress(dl_text)
+                elif cb.on_message:
+                    cb.on_message(dl_text, "info")
+            else:
+                if had_dl[0] and cb.on_download_progress:
+                    had_dl[0] = False
+                    cb.on_download_progress("")
+                if cb.on_message:
+                    if active_barriers:
+                        label = self._module_label(active_barriers[0])
+                        cb.on_message(f"Merging {label}...", "info")
+                    else:
+                        summary = self._format_stage_progress()
+                        if summary:
+                            cb.on_message(f"{summary} ({in_flight} active)", "info")
+            if cb.on_progress:
+                cb.on_progress(done, total)
+
+        return heartbeat
+
     def _make_dag_progress(self, cb: PipelineCallbacks):
+        last_emit = [0.0]
+
         def progress(done: int, total: int, task, ok: bool, exc=None) -> None:
             iid = task.iid
             if ok:
@@ -3451,7 +2655,9 @@ class PipelineController:
                     # for the on-disk record.
                     reason = _failure_reason(exc)
                     if isinstance(exc, MemoryError):
-                        reason += self._oom_hint(task)
+                        reason += _telemetry._oom_hint(
+                            task, self._run_memory_budget_bytes
+                        )
                     self._node_failures[iid] = reason
                     if cb.on_message:
                         cb.on_message(
@@ -3460,16 +2666,26 @@ class PipelineController:
                         )
                 else:
                     self._node_failures[iid] = "blocked by failed dependency"
+            stage_finished = False
             if task.kind == "tile":
-                self._stage_done[iid] = self._stage_done.get(iid, 0) + 1
+                done_stage = self._stage_done.get(iid, 0) + 1
+                self._stage_done[iid] = done_stage
+                stage_finished = done_stage >= self._stage_total.get(iid, 0)
+            now = time.monotonic()
+            should_emit = (
+                task.kind != "tile"
+                or not ok
+                or done <= 1
+                or done >= total
+                or stage_finished
+                or (now - last_emit[0]) >= 0.15
+            )
+            if not should_emit:
+                return
+            last_emit[0] = now
+            if task.kind == "tile":
                 if cb.on_message:
-                    parts = []
-                    for node_iid, total_n in self._stage_total.items():
-                        label = self._module_label(node_iid)
-                        parts.append(
-                            f"{label} {self._stage_done.get(node_iid, 0)}/{total_n}"
-                        )
-                    cb.on_message("  |  ".join(parts), "info")
+                    cb.on_message(self._format_stage_progress(), "info")
             elif cb.on_message:
                 cb.on_message(f"Merged {self._module_label(iid)}", "info")
 
@@ -3478,45 +2694,4 @@ class PipelineController:
 
         return progress
 
-    def _apply_qml(
-        self, outputs: dict, cb: PipelineCallbacks, configs: dict | None = None
-    ) -> None:
-        """Generate QGIS sidecar styles for run products.
-
-        Nodes declare basename-to-ramp/field mappings. Missing styles use
-        filename conventions and generic vector styling. Failures are logged
-        because styling must never fail the pipeline.
-        """
-        try:
-            from lynceus.processing.qml_style import style_outputs
-
-            qml_specs: dict[str, dict] = {}
-            for iid in outputs:
-                caps = self._node_caps(iid, configs)
-                qml_specs[iid] = caps.get("qml") or {}
-            n = style_outputs(outputs, qml_specs)
-            if n and cb.on_message:
-                cb.on_message(f"QGIS styles generated ({n} .qml)", "info")
-        except Exception as exc:
-            logger.warning("QML generation skipped: %s", exc)
-
-    @staticmethod
-    def _emit_warnings(
-        cb: PipelineCallbacks,
-        outputs: dict,
-        tile_results: list,
-    ) -> None:
-        """Forward warning lists from barriers and tile results.
-
-        Warnings are deduplicated in stable order and emitted to the UI as
-        ``on_message(kind="warning")``.
-        """
-        if not cb.on_message:
-            return
-        seen: set[str] = set()
-        for source in (*outputs.values(), *tile_results):
-            for warning in source.get("warnings", []) or []:
-                if not isinstance(warning, str) or warning in seen:
-                    continue
-                seen.add(warning)
-                cb.on_message(warning, "warning")
+    _emit_warnings = staticmethod(_finalize._emit_warnings)

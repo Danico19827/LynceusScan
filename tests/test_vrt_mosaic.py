@@ -7,6 +7,7 @@ skips, union-scale QML without pixel reads, segment grouping and gallery.
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -254,6 +255,25 @@ class GroupsTests(unittest.TestCase):
             _segment_raster_groups(payloads, [seg], {"tile"}), {})
 
 
+    def test_non_raster_and_non_barrier_values_are_ignored(self) -> None:
+        seg_dirs = [self.tmp / f"segment_{k:04d}" for k in range(2)]
+        payloads = []
+        for seg in seg_dirs:
+            seg.mkdir(parents=True)
+            notes = seg / "notes.txt"
+            notes.write_text("x", encoding="utf-8")
+            payloads.append({"dtm": {"notes": str(notes)}})
+        self.assertEqual(
+            _segment_raster_groups(payloads, seg_dirs, {"dtm"}), {})
+        rasters = [
+            _mosaic(seg / "other.tif", float(k), 0.0)
+            for k, seg in enumerate(seg_dirs)
+        ]
+        payloads = [{"other": {"file": str(path)}} for path in rasters]
+        self.assertEqual(
+            _segment_raster_groups(payloads, seg_dirs, {"dtm"}), {})
+
+
 class BuildSegmentVrtsTests(unittest.TestCase):
     """End-to-end ``_build_segment_vrts``: which instances get a VRT.
 
@@ -279,10 +299,13 @@ class BuildSegmentVrtsTests(unittest.TestCase):
             (seg / "artifacts").mkdir(parents=True)
             dtm = _mosaic(
                 seg / "artifacts" / "dtm_mosaic.tif", float(k), 10.0 * k)
+            slope = _mosaic(
+                seg / "artifacts" / "slope.tif", float(k), 10.0 * k)
             chm = _mosaic(
                 seg / "artifacts" / "chm_mosaic.tif", 1.0 + k, 10.0 * k)
+            self.assertTrue(generate_qml(str(dtm), ramp_key="dtm"))
             payloads.append({
-                "dtm1": {"file": str(dtm)},
+                "dtm1": {"file": str(dtm), "slope": str(slope)},
                 "chm1": {"file": str(chm)},
             })
         controller = PipelineController()
@@ -301,7 +324,15 @@ class BuildSegmentVrtsTests(unittest.TestCase):
             vrt = session / "final" / "artifacts" / f"{name}.vrt"
             self.assertTrue(vrt.is_file(), name)
             self.assertEqual(outputs[iid]["vrt_mosaic"], str(vrt))
-            self.assertTrue(vrt.with_suffix(".meta.json").is_file())
+            sidecar = vrt.with_suffix(".meta.json")
+            self.assertTrue(sidecar.is_file())
+            payload = json.loads(
+                sidecar.read_text(encoding="utf-8"))
+            self.assertEqual(len(payload["vrt_sources"]), 2)
+        self.assertTrue(
+            (session / "final" / "artifacts" / "dtm_mosaic.qml").is_file())
+        slope_vrt = session / "final" / "artifacts" / "slope.vrt"
+        self.assertEqual(outputs["dtm1"]["vrt_mosaic_2"], str(slope_vrt))
 
 
 class GalleryTests(unittest.TestCase):

@@ -72,11 +72,46 @@ def _str(node) -> str | None:
 def _dict_str(node) -> dict:
     out = {}
     if isinstance(node, ast.Dict):
-        for key, value in zip(node.keys, node.values):
+        # AST keys/values have equal length.
+        for key, value in zip(node.keys, node.values, strict=True):
             name = _str(key)
+            if name is None and isinstance(key, ast.Name) and key.id == "STRATEGY_FIELD":
+                name = "strategy"
             if name is not None:
                 out[name] = value
     return out
+
+
+def _extract_schema_dict(schema, out: set[str]) -> None:
+    """Extract user-visible strings from one AST schema dict."""
+    for param, pspec in _dict_str(schema).items():
+        fields = _dict_str(pspec)
+        if not fields:
+            continue
+        explicit_label = _str(fields.get("label"))
+        if explicit_label:
+            out.add(explicit_label)
+        else:
+            out.add(param.replace("_", " "))
+        for field in ("description", "impact", "group"):
+            value = _str(fields.get(field))
+            if value:
+                out.add(value)
+        hints = _dict_str(fields.get("option_hints"))
+        for h_val in hints.values():
+            h_text = _str(h_val)
+            if h_text:
+                out.add(h_text)
+        for options_key in ("options", "enum"):
+            options = fields.get(options_key)
+            if isinstance(options, ast.List):
+                for elt in options.elts:
+                    if isinstance(elt, (ast.Tuple, ast.List)) and elt.elts:
+                        value = _str(elt.elts[0])
+                    else:
+                        value = _str(elt)
+                    if value and not _is_number(value):
+                        out.add(value)
 
 
 def node_file_strings(path: Path) -> set[str]:
@@ -95,36 +130,32 @@ def node_file_strings(path: Path) -> set[str]:
             assigns[node.targets[0].id] = node.value
     out = set()
     for key in (
-        "NODE_NAME",
         "NODE_CATEGORY",
         "NODE_SUBCATEGORY",
+    ):
+        value = _str(assigns.get(key)) if assigns.get(key) is not None else None
+        if value:
+            for seg in value.split("/"):
+                seg = seg.strip()
+                if seg:
+                    out.add(seg)
+    for key in (
+        "NODE_NAME",
         "NODE_DESCRIPTION",
         "VARIANT_LABEL",
     ):
         value = _str(assigns.get(key)) if assigns.get(key) is not None else None
         if value:
             out.add(value)
+    if path.name.startswith("_"):
+        for name, val in assigns.items():
+            if name.endswith("_SCHEMA") and isinstance(val, ast.Dict):
+                _extract_schema_dict(val, out)
     specs = assigns.get("PROCESSING_SPECS")
     if specs is not None:
         schema = _dict_str(specs).get("config_schema")
         if schema is not None:
-            for param, pspec in _dict_str(schema).items():
-                out.add(param.replace("_", " "))
-                fields = _dict_str(pspec)
-                for field in ("description", "impact", "group"):
-                    value = _str(fields.get(field))
-                    if value:
-                        out.add(value)
-                for options_key in ("options", "enum"):
-                    options = fields.get(options_key)
-                    if isinstance(options, ast.List):
-                        for elt in options.elts:
-                            if isinstance(elt, (ast.Tuple, ast.List)) and elt.elts:
-                                value = _str(elt.elts[0])
-                            else:
-                                value = _str(elt)
-                            if value and not _is_number(value):
-                                out.add(value)
+            _extract_schema_dict(schema, out)
     for ports_key in ("INPUTS", "OUTPUTS"):
         ports = assigns.get(ports_key)
         if isinstance(ports, ast.Tuple):

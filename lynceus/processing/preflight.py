@@ -16,8 +16,16 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from lynceus.processing.crs_metric import (
+    CRS_MODE_AUTO_UTM,
+    CRS_MODE_CUSTOM,
+    CRS_MODE_SOURCE,
+    normalize_reproject_mode,
+    plan_metric_crs,
+    resolve_source_reproject_plan,
+)
 from lynceus.processing.executor import _BYTES_PER_POINT_EST
-from lynceus.processing.point_counts import union_area_m2
+from lynceus.processing.point_counts import read_header
 
 #: Default tile side when the run does not override it (matches the engine).
 DEFAULT_TILE_SIZE_M = 100.0
@@ -108,13 +116,146 @@ class Preflight:
     ram_budget_suggest: float = 0.0
     segments_cap_suggest: int = 0
     segments_count_est: int = 0
+    reproject_from_crs: str = ""
+    reproject_to_crs: str = ""
+    reproject_reason: str = ""
+    reproject_linear_scale: float = 1.0
+    reproject_area_scale: float = 1.0
+    raw_area_m2: float | None = None
+    ask_reproject: bool = False
+    reproject_warning: str = ""
 
     @property
     def has_advice(self) -> bool:
         return (
             self.ask_cache or self.ask_ram or self.merge_floor_suggest > 0
             or self.ask_mosaic or self.segments_cap_suggest > 0
+            or self.ask_reproject or bool(self.reproject_warning)
         )
+
+
+def _bbox_area(bounds: tuple[float, float, float, float] | None) -> float:
+    if bounds is None:
+        return 0.0
+    return max(0.0, float(bounds[2]) - float(bounds[0])) * max(
+        0.0, float(bounds[3]) - float(bounds[1])
+    )
+
+
+def _summarize_sources(
+    source_files: list[str],
+    *,
+    reproject_mode: str = CRS_MODE_AUTO_UTM,
+    target_crs: str = "",
+) -> dict:
+    """Summarize total points, true metric area, and reprojection advice."""
+    norm_mode = normalize_reproject_mode(reproject_mode)
+    custom = str(target_crs or "").strip()
+    total_points = 0
+    metric_boxes: list[tuple[str, tuple[float, float, float, float]]] = []
+    raw_min_x = raw_min_y = float("inf")
+    raw_max_x = raw_max_y = float("-inf")
+    any_raw = False
+    reproj_from = ""
+    reproj_to = ""
+    reproj_reason = ""
+    reproj_lin = 1.0
+    reproj_area = 1.0
+    ask_reproject = False
+    reproj_warn = ""
+
+    for path in source_files:
+        header = read_header(path)
+        if header is None:
+            continue
+        total_points += int(header["point_count"])
+        raw_linear_bounds = header.get("bounds")
+        if raw_linear_bounds is not None:
+            any_raw = True
+            raw_min_x = min(raw_min_x, float(raw_linear_bounds[0]))
+            raw_min_y = min(raw_min_y, float(raw_linear_bounds[1]))
+            raw_max_x = max(raw_max_x, float(raw_linear_bounds[2]))
+            raw_max_y = max(raw_max_y, float(raw_linear_bounds[3]))
+
+        crs_wkt = str(header.get("crs_wkt") or "").strip()
+        crs_epsg = header.get("crs_epsg")
+        crs_text = crs_wkt or (f"EPSG:{int(crs_epsg)}" if crs_epsg is not None else "")
+
+        plan = None
+        if norm_mode != CRS_MODE_SOURCE and (
+            crs_text or norm_mode == CRS_MODE_CUSTOM or int(header.get("vlr_count") or 0) > 0
+        ):
+            if crs_text:
+                plan = plan_metric_crs(
+                    crs_text,
+                    header.get("raw_bounds"),
+                    mode=norm_mode,
+                    custom_crs=custom,
+                    strict=False,
+                )
+            else:
+                plan = resolve_source_reproject_plan(
+                    path, mode=norm_mode, custom_crs=custom, strict=False
+                )
+
+        if plan is not None and plan.active and plan.target_bounds is not None:
+            metric_boxes.append((plan.target_crs, plan.target_bounds))
+            if not reproj_to:
+                reproj_from = plan.source_crs
+                reproj_to = plan.target_crs
+                reproj_reason = plan.reason
+                reproj_lin = float(plan.linear_scale)
+                reproj_area = float(plan.area_scale)
+                if norm_mode == CRS_MODE_AUTO_UTM:
+                    ask_reproject = True
+        else:
+            if raw_linear_bounds is not None:
+                metric_boxes.append(("", raw_linear_bounds))
+            if (
+                plan is not None
+                and norm_mode == CRS_MODE_AUTO_UTM
+                and plan.reason in ("multi_zone", "polar")
+                and not reproj_to
+                and not reproj_warn
+            ):
+                reproj_from = plan.source_crs
+                reproj_reason = plan.reason
+                reproj_lin = float(plan.linear_scale)
+                reproj_area = float(plan.area_scale)
+                reproj_warn = plan.reason
+
+    raw_area_m2 = (
+        float((raw_max_x - raw_min_x) * (raw_max_y - raw_min_y))
+        if (any_raw and raw_max_x > raw_min_x and raw_max_y > raw_min_y)
+        else None
+    )
+    area_m2: float | None = None
+    if metric_boxes:
+        distinct_crss = {crs for crs, _ in metric_boxes}
+        if len(distinct_crss) <= 1:
+            mx0 = min(b[0] for _, b in metric_boxes)
+            my0 = min(b[1] for _, b in metric_boxes)
+            mx1 = max(b[2] for _, b in metric_boxes)
+            my1 = max(b[3] for _, b in metric_boxes)
+            if mx1 > mx0 and my1 > my0:
+                area_m2 = float((mx1 - mx0) * (my1 - my0))
+        else:
+            summed = sum(_bbox_area(b) for _, b in metric_boxes)
+            if summed > 0.0:
+                area_m2 = float(summed)
+
+    return {
+        "total_points": total_points,
+        "area_m2": area_m2,
+        "raw_area_m2": raw_area_m2,
+        "reproject_from_crs": reproj_from,
+        "reproject_to_crs": reproj_to,
+        "reproject_reason": reproj_reason,
+        "reproject_linear_scale": reproj_lin,
+        "reproject_area_scale": reproj_area,
+        "ask_reproject": ask_reproject,
+        "reproject_warning": reproj_warn,
+    }
 
 
 def build_preflight(
@@ -130,6 +271,9 @@ def build_preflight(
     total_ram_bytes: float | None = None,
     seg_cap: int = 0,
     segment_independent: bool = False,
+    adaptive: bool = False,
+    reproject_mode: str = CRS_MODE_AUTO_UTM,
+    target_crs: str = "",
 ) -> Preflight | None:
     """Size a run from header data; ``None`` when nothing is readable.
 
@@ -151,7 +295,11 @@ def build_preflight(
     """
     if not source_files:
         return None
-    total_points, area = union_area_m2(source_files)
+    summary = _summarize_sources(
+        source_files, reproject_mode=reproject_mode, target_crs=target_crs
+    )
+    total_points = summary["total_points"]
+    area = summary["area_m2"]
     if total_points <= 0:
         return None
     tile_size = max(1.0, float(tile_size_m))
@@ -187,14 +335,19 @@ def build_preflight(
         budget = float(budget_bytes) if budget_bytes is not None else 0.0
     except (TypeError, ValueError):
         budget = 0.0
-    ask_ram = bool(budget > 0.0 and est_peak >= RAM_ADVICE_RATIO * budget)
-    workers_suggest = 0
-    if ask_ram and budget > 0.0:
-        per_worker = max(
-            1, int(per_tile_eff * _BYTES_PER_POINT_EST * heaviest))
-        workers_suggest = max(1, int(budget * RAM_ADVICE_RATIO // per_worker))
-        if workers_suggest >= max(1, int(workers or 1)):
-            workers_suggest = 0
+    per_worker = max(1, int(per_tile_eff * _BYTES_PER_POINT_EST * heaviest))
+    if adaptive:
+        # Adaptive AIMD scales workers dynamically: only warn when a single tile
+        # already approaches the effective RAM budget.
+        ask_ram = bool(budget > 0.0 and per_worker >= RAM_ADVICE_RATIO * budget)
+        workers_suggest = 0
+    else:
+        ask_ram = bool(budget > 0.0 and est_peak >= RAM_ADVICE_RATIO * budget)
+        workers_suggest = 0
+        if ask_ram and budget > 0.0:
+            workers_suggest = max(1, int(budget * RAM_ADVICE_RATIO // per_worker))
+            if workers_suggest >= max(1, int(workers or 1)):
+                workers_suggest = 0
     ask_mosaic = False
     mosaic_bytes_est = 0.0
     resolution_suggest = 0.0
@@ -285,4 +438,182 @@ def build_preflight(
         segments_cap_suggest=segments_cap_suggest,
         segments_count_est=(
             segments_count if segments_cap_suggest > 0 else 0),
+        reproject_from_crs=summary["reproject_from_crs"],
+        reproject_to_crs=summary["reproject_to_crs"],
+        reproject_reason=summary["reproject_reason"],
+        reproject_linear_scale=summary["reproject_linear_scale"],
+        reproject_area_scale=summary["reproject_area_scale"],
+        raw_area_m2=summary["raw_area_m2"],
+        ask_reproject=summary["ask_reproject"],
+        reproject_warning=summary["reproject_warning"],
     )
+
+
+_WINDOWED_GRID_NODES = frozenset({
+    "lynceus.nodes.lidar.analysis.canopy_penetration",
+    "lynceus.nodes.lidar.analysis.flightline_coverage",
+    "lynceus.nodes.lidar.analysis.intensity_ortho",
+    "lynceus.nodes.lidar.analysis.point_density",
+    "lynceus.nodes.lidar.terrain.generate_dsm",
+    "lynceus.nodes.lidar.terrain.generate_dtm",
+    "lynceus.nodes.lidar.terrain.classify_ground_atin",
+    "lynceus.nodes.lidar.terrain.classify_ground_csf",
+    "lynceus.nodes.lidar.terrain.classify_ground_mcc",
+    "lynceus.nodes.lidar.terrain.classify_ground_pmf",
+    "lynceus.nodes.lidar.terrain.classify_ground_smrf",
+})
+
+
+def _schema_param_defaults(schema: dict | None) -> dict[str, object]:
+    """Flatten config_schema param defaults into a plain {key: default} map."""
+    defaults: dict[str, object] = {}
+    if not isinstance(schema, dict):
+        return defaults
+    for key, spec in schema.items():
+        if key == "groups" and isinstance(spec, (list, tuple)):
+            for group in spec:
+                if not isinstance(group, dict):
+                    continue
+                for param in group.get("params") or ():
+                    if isinstance(param, dict) and param.get("key"):
+                        defaults[str(param["key"])] = param.get("default")
+        elif isinstance(spec, dict) and "default" in spec:
+            defaults[str(key)] = spec.get("default")
+    return defaults
+
+
+def _resolve_grid_param(caps: dict, cfg: dict | None) -> tuple[str, float]:
+    """Return active (param_name, resolution_m) for a grid-allocating node."""
+    keys = tuple(caps.get("grid_resolution_keys") or ("resolution", "cell_size"))
+    cfg_map = cfg if isinstance(cfg, dict) else {}
+    defaults = _schema_param_defaults(caps.get("config_schema"))
+    for source in (cfg_map, defaults):
+        for key in keys:
+            raw = source.get(key)
+            if raw is None:
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val) and val > 0.0:
+                return str(key), val
+    fallback = str(keys[0]) if keys else "resolution"
+    return fallback, 1.0
+
+
+def check_tile_grid_budgets(
+    nodes,
+    configs: dict[str, dict] | None = None,
+    *,
+    tile_size_m: float = DEFAULT_TILE_SIZE_M,
+    workers: int = 1,
+    budget_bytes: int | None = None,
+    node_caps_fn=None,
+) -> list[dict]:
+    """Inspect graph nodes before dispatch for per-worker tile grid RAM overruns.
+
+    Returns a list of finding dicts for every node whose worst-case single-tile
+    grid allocation (at the resolved resolution and ``tile_size_m``) exceeds the
+    configured per-worker grid budget. Each finding identifies the culprit node,
+    offending resolution parameter, computed sizing, actionable suggestions, and
+    whether the node has windowed/sub-block execution support.
+    """
+    from lynceus.processing.raster.budget import (
+        DEFAULT_RASTER_GRID_BUDGET_BYTES,
+        _format_grid_budget_suggestions,
+    )
+
+    try:
+        tile_side = float(tile_size_m or 0.0)
+    except (TypeError, ValueError):
+        tile_side = 0.0
+    if not math.isfinite(tile_side) or tile_side <= 0.0:
+        return []
+
+    worker_count = max(1, int(workers or 1))
+    effective_budget = (
+        max(1, int(budget_bytes) // worker_count)
+        if budget_bytes is not None and int(budget_bytes) > 0
+        else DEFAULT_RASTER_GRID_BUDGET_BYTES
+    )
+    cfgs = configs or {}
+
+    if isinstance(nodes, dict):
+        items = list(nodes.items())
+    else:
+        items = [
+            (n[0], n[1]) if isinstance(n, (tuple, list)) and len(n) >= 2 else (n, n)
+            for n in (nodes or ())
+        ]
+
+    if node_caps_fn is None:
+        from lynceus.plugins.registry import manager
+        from lynceus.processing.steps import effective_node_caps
+    else:
+        manager = None
+        effective_node_caps = None
+
+    findings: list[dict] = []
+    for iid, raw_mid in items:
+        mid = (
+            (manager.resolve_node_id(raw_mid) or raw_mid)
+            if manager is not None
+            else str(raw_mid)
+        )
+        cfg = cfgs.get(iid) or {}
+        if node_caps_fn is not None:
+            caps = node_caps_fn(iid, mid, cfg) or {}
+        else:
+            caps = effective_node_caps(mid, cfg) or {}
+
+        try:
+            grid_bpc = float(caps.get("grid_bytes_per_cell") or 0.0)
+        except (TypeError, ValueError):
+            grid_bpc = 0.0
+        if grid_bpc <= 0.0:
+            continue
+
+        param_name, resolution_m = _resolve_grid_param(caps, cfg)
+        cells = max(1, math.ceil(tile_side / resolution_m) + 1)
+        estimated_bytes = int(cells * cells * grid_bpc)
+        if estimated_bytes <= effective_budget:
+            continue
+
+        windowed_supported = bool(caps.get("windowed_tile_grid")) or (
+            mid in _WINDOWED_GRID_NODES
+        )
+        suggestions = _format_grid_budget_suggestions(
+            estimated_bytes,
+            effective_budget,
+            resolution_m=resolution_m,
+            param_name=param_name,
+            tile_size_m=tile_side,
+            workers=worker_count,
+        )
+        mode_note = (
+            "Windowed execution supported (will strip-split at runtime)."
+            if windowed_supported
+            else "No windowed fallback available for this node."
+        )
+        findings.append({
+            "iid": iid,
+            "node_id": mid,
+            "param_name": param_name,
+            "resolution_m": resolution_m,
+            "tile_size_m": tile_side,
+            "rows": cells,
+            "cols": cells,
+            "estimated_bytes": estimated_bytes,
+            "budget_bytes": effective_budget,
+            "windowed_supported": windowed_supported,
+            "suggestions": suggestions,
+            "message": (
+                f"Node {mid} ({iid}): tile grid at {param_name}={resolution_m:g} m "
+                f"({cells:,} x {cells:,} cells, tile_size_m={tile_side:g} m) "
+                f"would require {estimated_bytes // (1024 ** 2):,} MiB, above the "
+                f"per-worker grid budget ({effective_budget // (1024 ** 2):,} MiB). "
+                f"{mode_note} {suggestions}"
+            ),
+        })
+    return findings

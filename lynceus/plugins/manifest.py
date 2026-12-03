@@ -173,7 +173,7 @@ class ExtensionManifest:
         return path
 
     @classmethod
-    def load(cls, path: str | Path) -> "ExtensionManifest":
+    def load(cls, path: str | Path) -> ExtensionManifest:
         path = Path(path)
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -184,7 +184,7 @@ class ExtensionManifest:
         return cls.from_dict(data, root=path.parent)
 
     @classmethod
-    def from_dict(cls, data: dict, root: str | Path) -> "ExtensionManifest":
+    def from_dict(cls, data: dict, root: str | Path) -> ExtensionManifest:
         if not isinstance(data, dict):
             raise ManifestError("Manifest must be a JSON object")
 

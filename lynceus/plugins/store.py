@@ -22,7 +22,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 
 from lynceus.plugins.manifest import ExtensionManifest
@@ -162,7 +162,7 @@ class ConsentStore:
         data = self._load_terms()
         data[version] = {
             _EULA_HASH: _text_fingerprint(text),
-            "accepted_at": datetime.now(timezone.utc).isoformat(
+            "accepted_at": datetime.now(UTC).isoformat(
                 timespec="seconds"
             ),
         }

@@ -8,353 +8,207 @@ fit-to-view, and world-coordinate value inspection are supported.
 """
 
 import numpy as np
-import rasterio
-from affine import Affine
+import rasterio as rasterio
+from affine import Affine as Affine
 from pathlib import Path
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
+from PySide6.QtCore import (
+    QPoint,
+    QPointF,
+    QRectF,
+    QSize,
+    QStandardPaths,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QFontMetrics,
+    QIcon,
+    QImage,
+    QPainter,
+    QPen,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
-    QGraphicsPixmapItem,
-    QGraphicsScene,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QGraphicsLineItem,
     QGraphicsView,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QWidget,
 )
 
 from lynceus.plugins.locale import t
 from lynceus.processing.qml_style import (
-    RAMPS,
-    read_palette_entries,
-    read_ramp_stops,
+    RAMPS as RAMPS,
+    read_palette_entries as read_palette_entries,
+    read_ramp_stops as read_ramp_stops,
 )
-from lynceus.ui.viewers.base import BaseViewer
-from lynceus.ui.viewers.palette import elevation_colors
+from lynceus.ui.viewers.base import SNAPSHOT_SCALE, BaseViewer
+from lynceus.ui.viewers.palette import elevation_colors as elevation_colors
+from lynceus.ui.viewers.raster_loader import (
+    CHECKER_A as CHECKER_A,
+    CHECKER_B as CHECKER_B,
+    DISPLAY_MAX_CELLS as DISPLAY_MAX_CELLS,
+    NODATA_FALLBACK as NODATA_FALLBACK,
+    PROFILE_CHART_HEIGHT as PROFILE_CHART_HEIGHT,
+    PROFILE_MAX_SAMPLES as PROFILE_MAX_SAMPLES,
+    RASTER_STATS_SAMPLE_MAX as RASTER_STATS_SAMPLE_MAX,
+    SNAPSHOT_MAX_CELLS as SNAPSHOT_MAX_CELLS,
+    _REFINE_DEBOUNCE_MS as _REFINE_DEBOUNCE_MS,
+    _REFINE_MARGIN as _REFINE_MARGIN,
+    _REFINE_RATIO as _REFINE_RATIO,
+    _ZOOM_EASE as _ZOOM_EASE,
+    _ZOOM_MAX_ABS as _ZOOM_MAX_ABS,
+    _ZOOM_MIN_REL as _ZOOM_MIN_REL,
+    _ZOOM_TICK_MS as _ZOOM_TICK_MS,
+    _affine_coeffs as _affine_coeffs,
+    _checker_image as _checker_image,
+    _continuous_ramp as _continuous_ramp,
+    _crop_valid as _crop_valid,
+    _decimate_average as _decimate_average,
+    _discrete_style as _discrete_style,
+    _hex_rgb as _hex_rgb,
+    _invalid_mask as _invalid_mask,
+    _load_window as _load_window,
+    _ramp_colors as _ramp_colors,
+    _raster_to_image as _raster_to_image,
+    _render_products as _render_products,
+    _sig_moved as _sig_moved,
+    _valid_bounds as _valid_bounds,
+    _window_for_pixels as _window_for_pixels,
+    _zoom_factor as _zoom_factor,
+    display_max_cells as display_max_cells,
+    load_overview as load_overview,
+    profile_csv_rows as profile_csv_rows,
+    profile_samples as profile_samples,
+    profile_summary as profile_summary,
+    raster_stats as raster_stats,
+)
 from lynceus.ui.viewers.registry import register
 
-NODATA_FALLBACK = -9999.0
-DISPLAY_MAX_CELLS = 4_000_000
-RASTER_STATS_SAMPLE_MAX = 250_000
-CHECKER_A = (26, 34, 51)
-CHECKER_B = (19, 26, 40)
-# Zoom refine: reload the viewport at native resolution once magnified past
-# this ratio over the current image (debounced, async, superseding).
-_REFINE_DEBOUNCE_MS = 300
-_REFINE_RATIO = 1.5
-_REFINE_MARGIN = 0.5
-# Smooth zoom: per-tick easing toward the wheel target (QGIS-like glide).
-_ZOOM_TICK_MS = 15
-_ZOOM_EASE = 0.25
-_ZOOM_MIN_REL = 0.01
-_ZOOM_MAX_ABS = 500.0
 
+class _ProfileChart(QWidget):
+    """Cross-section chart painted under the image (theme-aware).
 
-def _zoom_factor(delta: float) -> float:
-    """Zoom step for a wheel delta: a 120-unit notch is ~x1.2, smooth
-    trackpad deltas land in between (gradual, never jumps)."""
-    try:
-        step = float(delta)
-    except (TypeError, ValueError):
-        return 1.0
-    if step == 0.0:
-        return 1.0
-    return pow(1.0015, step)
+    Pure presentation: the elevation polyline plus the z extremes and the
+    line length as numbers (no units: the CRS decides, and the viewer never
+    guesses). Voids break the line instead of being bridged.
+    """
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("profileChart")
+        self.setFixedHeight(PROFILE_CHART_HEIGHT)
+        self._distances = np.array([])
+        self._values = np.array([])
+        self.hide()
 
-def _affine_coeffs(transform) -> tuple | None:
-    """A 2D affine as ``(a, b, c, d, e, f)``; None when unreadable."""
-    try:
-        return (float(transform.a), float(transform.b), float(transform.c),
-                float(transform.d), float(transform.e), float(transform.f))
-    except (AttributeError, TypeError, ValueError):
-        return None
+    def set_profile(self, distances: np.ndarray, values: np.ndarray) -> None:
+        self._distances = np.asarray(distances, dtype=np.float64)
+        self._values = np.asarray(values, dtype=np.float64)
+        self.update()
 
+    def clear(self) -> None:
+        self._distances = np.array([])
+        self._values = np.array([])
+        self.hide()
 
-def _sig_moved(requested: tuple, current: tuple, tol: float = 1e-6) -> bool:
-    """Whether a viewport scene-rect drifted past float noise (pure)."""
-    scale = max(1.0, abs(current[2] - current[0])
-                + abs(current[3] - current[1]))
-    return any(abs(a - b) > tol * scale for a, b in zip(requested, current))
+    def sizeHint(self) -> QSize:
+        return QSize(240, PROFILE_CHART_HEIGHT)
 
+    def paintEvent(self, event) -> None:
+        from lynceus.ui.branding import THEME_COLORS
 
-def display_max_cells() -> int:
-    """Raster cells drawn in 2D previews (Preferences > Display)."""
-    try:
-        from PySide6.QtCore import QSettings
-
-        from lynceus.ui.settings_keys import (
-            DISPLAY_RASTER_CELLS_KEY,
-            SETTINGS_APP,
-            SETTINGS_ORG,
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(THEME_COLORS["surface"]))
+        painter.setPen(QPen(QColor(THEME_COLORS["border"]), 1))
+        painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
+        if self._distances.size < 2:
+            painter.end()
+            return
+        finite = np.isfinite(self._values)
+        if not finite.any():
+            painter.end()
+            return
+        left, right, top, bottom = 46, 12, 8, 16
+        width = max(1, self.width() - left - right)
+        height = max(1, self.height() - top - bottom)
+        d_max = float(self._distances[-1]) or 1.0
+        z_min = float(np.nanmin(self._values))
+        z_max = float(np.nanmax(self._values))
+        span = z_max - z_min or 1.0
+        xs = left + self._distances / d_max * width
+        ys = top + (z_max - self._values) / span * height
+        pen = QPen(QColor(THEME_COLORS["accent"]), 1.6)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        run_x: list[float] = []
+        run_y: list[float] = []
+        for index in range(self._distances.size):
+            if finite[index]:
+                run_x.append(float(xs[index]))
+                run_y.append(float(ys[index]))
+            elif run_x:
+                self._draw_run(painter, run_x, run_y)
+                run_x, run_y = [], []
+        if run_x:
+            self._draw_run(painter, run_x, run_y)
+        metrics = QFontMetrics(self.font())
+        painter.setPen(QColor(THEME_COLORS["muted"]))
+        painter.drawText(left - 4 - metrics.horizontalAdvance(f"{z_max:.2f}"),
+                         top + metrics.ascent(), f"{z_max:.2f}")
+        painter.drawText(left - 4 - metrics.horizontalAdvance(f"{z_min:.2f}"),
+                         top + height, f"{z_min:.2f}")
+        end_text = f"{d_max:.1f}"
+        painter.drawText(
+            left + width - metrics.horizontalAdvance(end_text),
+            self.height() - 3, end_text,
         )
+        painter.end()
 
-        value = int(
-            QSettings(SETTINGS_ORG, SETTINGS_APP).value(
-                DISPLAY_RASTER_CELLS_KEY, DISPLAY_MAX_CELLS
-            )
-        )
-        return value if value > 0 else DISPLAY_MAX_CELLS
-    except Exception:
-        return DISPLAY_MAX_CELLS
+    @staticmethod
+    def _draw_run(painter, xs: list[float], ys: list[float]) -> None:
+        if len(xs) < 2:
+            return
+        from PySide6.QtGui import QPolygonF
 
-
-def _hex_rgb(hex_color: str) -> tuple[int, int, int]:
-    return (int(hex_color[1:3], 16), int(hex_color[3:5], 16), int(hex_color[5:7], 16))
+        painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in zip(xs, ys, strict=False)]))
 
 
-def _ramp_colors(
-    array: np.ndarray,
-    minimum: float,
-    maximum: float,
-    stops: list[tuple[float, tuple[int, int, int]]],
-) -> np.ndarray:
-    """Map values through QML ramp stops (QGIS formula).
-
-    Linear interpolation between item values over [minimum, maximum];
-    outside values clip to the edge colors (QGIS ``clip="0"``).
-    """
-    positions = np.array([pos for pos, _ in stops], dtype=np.float64)
-    flat = array.astype(np.float64).ravel()
-    if maximum <= minimum:
-        flat = np.zeros_like(flat)
-    rgb = np.empty(array.shape + (3,), dtype=np.float64)
-    for channel in range(3):
-        channel_vals = np.array([color[channel] for _, color in stops], dtype=np.float64)
-        rgb[..., channel] = np.interp(flat, positions, channel_vals).reshape(array.shape)
-    return np.clip(rgb, 0.0, 255.0).astype(np.uint8)
+from lynceus.ui.viewers._pan_zoom_view import PanZoomGraphicsView
 
 
-def _invalid_mask(array: np.ndarray, nodata: float) -> np.ndarray:
-    """Invalid-cell mask: the file tag plus NaN, always.
-
-    A raster without a tag (or with NaN voids beside a tag) must never read
-    its voids as data, whatever the fallback says.
-    """
-    mask = array == nodata
-    try:
-        mask = mask | ~np.isfinite(array)
-    except TypeError:
-        pass
-    return mask
-
-
-def _continuous_ramp(
-    sidecar_qml: str | None,
-) -> tuple[float, float, list] | None:
-    """QML ramp as ``(minimum, maximum, [(value, rgb), ...])`` or None.
-
-    The same mapping QGIS renders from the product sidecar; without a
-    continuous sidecar the legacy elevation ramp applies (foreign files).
-    """
-    if not sidecar_qml:
-        return None
-    parsed = read_ramp_stops(sidecar_qml)
-    if parsed is None:
-        return None
-    minimum, maximum, stops = parsed
-    return minimum, maximum, [
-        (value, _hex_rgb(color)) for value, color, _ in stops
-    ]
-
-
-def _discrete_style(
-    array: np.ndarray,
-    nodata: float,
-    sidecar_qml: str | None = None,
-) -> tuple[dict[int, tuple[int, int, int]], list[tuple[int, str]]] | None:
-    """Return a categorical LUT when the raster represents discrete classes.
-
-    Prefer the pipeline's paletted ``.qml`` sidecar so the preview matches
-    QGIS. Without a sidecar, use the generic class palette only for small
-    integer class sets; otherwise return None and use the continuous ramp.
-    """
-    if sidecar_qml:
-        entries = read_palette_entries(sidecar_qml)
-        if entries is not None:
-            lut = {value: _hex_rgb(color) for value, color, _ in entries}
-            labels = [(value, label) for value, _, label in entries]
-            return lut, labels
-    mask = _invalid_mask(array, nodata)
-    valid_count = int((~mask).sum())
-    if valid_count == 0:
-        return None
-
-    stride = max(1, int(np.ceil(array.size / RASTER_STATS_SAMPLE_MAX)))
-    sample = array.ravel()[::stride]
-    sample = sample[~_invalid_mask(sample, nodata)]
-    values = np.unique(sample)
-    if values.size == 0 or not np.all(np.isfinite(values)):
-        return None
-    # Range first: huge finite strays (e.g. an untagged foreign tag) are
-    # integral after rint and would overflow the int cast with a warning.
-    if float(values.min()) < 0 or float(values.max()) >= 10:
-        return None
-    if not np.all(np.isclose(values, np.rint(values))):
-        return None
-    classes = values.astype(int)
-    if not (2 <= classes.size <= 8 and classes.min() >= 0 and classes.max() < 10):
-        return None
-    stops = RAMPS["classes"]["stops"]
-    lut = {int(value): _hex_rgb(color) for value, color, _ in stops}
-    labels = [(int(value), label) for value, _, label in stops]
-    return lut, labels
-
-
-def _raster_to_image(
-    array: np.ndarray,
-    nodata: float,
-    ramp: tuple[float, float, list] | None = None,
-    lut: dict[int, tuple[int, int, int]] | None = None,
-) -> tuple[QImage | None, tuple[float, float]]:
-    """Convert an array to an RGB QImage and return its value range.
-
-    NODATA uses a subtle checkerboard. ``ramp`` is the pipeline ``.qml``
-    mapping ``(minimum, maximum, [(value, rgb), ...])`` — the same ramp
-    and stretch QGIS renders, so previews stop looking like a different
-    product. Without it (foreign files) the legacy elevation ramp with a
-    2-98 percentile stretch applies. ``lut`` is the discrete path.
-    """
-    mask = _invalid_mask(array, nodata)
-    valid_count = int((~mask).sum())
-    if valid_count == 0:
-        return None, (0.0, 0.0)
-    flat = array.ravel()
-    stride = max(1, int(np.ceil(flat.size / RASTER_STATS_SAMPLE_MAX)))
-    stats = flat[::stride]
-    stats = stats[~_invalid_mask(stats, nodata)]
-    if stats.size == 0:
-        stats = array[~mask]
-    vmin, vmax = np.percentile(stats, (2, 98))
-    if vmax <= vmin:
-        vmin, vmax = float(stats.min()), float(stats.max())
-
-    h, w = array.shape
-    if lut is not None:
-        rgb = np.zeros((h, w, 3), dtype=np.uint8)
-        for cls, (r, g, b) in lut.items():
-            rgb[array == cls] = (r, g, b)
-    elif ramp is not None:
-        minimum, maximum, stops = ramp
-        rgb = _ramp_colors(array, minimum, maximum, stops)
-        vmin, vmax = float(minimum), float(maximum)
-    else:
-        if vmax == vmin:
-            norm = np.zeros_like(array, dtype=float)
-        else:
-            norm = np.clip((array - vmin) / (vmax - vmin), 0.0, 1.0)
-        rgb = (elevation_colors(norm) * 255.0).astype(np.uint8)
-
-    checker = np.bitwise_xor(
-        np.arange(h, dtype=np.uint8)[:, None] & 1,
-        np.arange(w, dtype=np.uint8)[None, :] & 1,
-    )
-    image = rgb.copy()
-    image[mask] = CHECKER_A
-    image[mask & (checker == 1)] = CHECKER_B
-    img = QImage(
-        image.data, w, h, image.strides[0], QImage.Format.Format_RGB888
-    ).copy()
-    return img, (float(vmin), float(vmax))
-
-
-def _checker_image(h: int, w: int) -> QImage:
-    """NODATA checkerboard tile (zoomed into a void keeps showing the cut)."""
-    checker = np.bitwise_xor(
-        np.arange(h, dtype=np.uint8)[:, None] & 1,
-        np.arange(w, dtype=np.uint8)[None, :] & 1,
-    )
-    image = np.empty((h, w, 3), dtype=np.uint8)
-    image[...] = CHECKER_A
-    image[checker == 1] = CHECKER_B
-    return QImage(
-        image.data, w, h, image.strides[0], QImage.Format.Format_RGB888
-    ).copy()
-
-
-def _valid_bounds(array: np.ndarray, nodata: float) -> tuple | None:
-    """Valid-data bounding box as ``(r0, r1, c0, c1)`` (inclusive)."""
-    valid = ~_invalid_mask(array, nodata)
-    rows_ok = np.any(valid, axis=1)
-    cols_ok = np.any(valid, axis=0)
-    if not rows_ok.any():
-        return None
-    r0, r1 = np.flatnonzero(rows_ok)[[0, -1]]
-    c0, c1 = np.flatnonzero(cols_ok)[[0, -1]]
-    return (int(r0), int(r1), int(c0), int(c1))
-
-
-def _render_products(array, transform, nodata, path, origin=(0, 0),
-                     step=(1.0, 1.0)):
-    """Shared render step (overview and viewport windows alike).
-
-    ``origin``/``step`` locate ``array`` in the full pixel grid; both
-    survive cropping/decimation by exact grid arithmetic, so scene
-    placement is origin-times-step with no inverse composition. Returns
-    ``(image, vrange, discrete, ramp, origin_full, scale, array, nodata)``
-    with the sidecar-driven styles, or all-None when not visualizable.
-    """
-    bounds = _valid_bounds(array, nodata)
-    if bounds is None:
-        return None, None, None, None, None, None, None, None
-    r0, r1, c0, c1 = bounds
-    array = array[r0 : r1 + 1, c0 : c1 + 1]
-    ox, oy = origin
-    sx, sy = step
-    origin_full = (ox + c0 * sx, oy + r0 * sy)
-    h, w = array.shape
-    budget = display_max_cells()
-    if h * w > budget:
-        s = int(np.ceil((h * w / budget) ** 0.5))
-        array, _ = Raster2DViewer._decimate_average(array, transform, s,
-                                                   nodata)
-        sx, sy = sx * s, sy * s
-    discrete = _discrete_style(
-        array, nodata, sidecar_qml=str(Path(path).with_suffix(".qml")))
-    lut = discrete[0] if discrete is not None else None
-    ramp = None
-    if lut is None:
-        ramp = _continuous_ramp(
-            str(Path(path).with_suffix(".qml")))
-    image, vrange = _raster_to_image(array, nodata, ramp=ramp, lut=lut)
-    if image is None:
-        return None, None, None, None, None, None, None, None
-    h, w = array.shape
-    return (image, vrange, discrete, ramp, origin_full, (sx, sy),
-            array, nodata)
-
-
-class _ImageView(QGraphicsView):
+class _ImageView(PanZoomGraphicsView):
     """Zoom/pan view over the raster image."""
 
     mouse_moved = Signal(float, float, float)
     refine_requested = Signal()  # viewport settled after zoom/pan
     reset_requested = Signal()  # double-click: back to the full overview
+    profile_requested = Signal(float, float, float, float)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._scene = QGraphicsScene(self)
-        self.setScene(self._scene)
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        # Zoom stays where the cursor points (never recenters on its own).
-        self.setTransformationAnchor(
-            QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self._item: QGraphicsPixmapItem | None = None
         self._array: np.ndarray | None = None
         self._transform = None
         self._nodata = NODATA_FALLBACK
         # Single image on screen (origin in full pixels, uniform scale to
         # scene units); swaps are atomic, so nothing can ever misalign.
-        self._item: QGraphicsPixmapItem | None = None
-        self._array: np.ndarray | None = None
         self._origin: tuple[float, float] = (0.0, 0.0)
         self._image_scale: tuple[float, float] = (1.0, 1.0)
         # Fixed full-resolution transform (scene→world); set by the viewer.
         self._full_transform = None
-        # Pending fit: when embedded in a tab, the payload arrives
-        # before the view has a real size (fitInView against a phantom
-        # viewport leaves the content mis-framed).
-        self._pending_fit = False
+        # Cross-section tool: a left-drag draws the line instead of panning.
+        # The drawn segment survives image swaps (window reloads) so the
+        # chart and the line stay in sync.
+        self._profile_mode = False
+        self._profile_start: QPointF | None = None
+        self._profile_coords: tuple[float, float, float, float] | None = None
+        self._profile_line: QGraphicsLineItem | None = None
         # Smooth zoom: the wheel sets a target, a ticker eases toward it.
         self._zoom_target: float | None = None
         self._fit_scale = 0.0
@@ -394,29 +248,30 @@ class _ImageView(QGraphicsView):
         self._image_scale = (float(sx), float(sy))
         self._nodata = nodata
         self._zoom_target = None
+        # scene.clear() dropped the overlay: put the profile line back over
+        # the new pixmap (same full-pixel coords, so it never drifts).
+        self._profile_line = None
+        self._redraw_profile_line()
         if fit:
             self.fit_to_view()
         self._pending_fit = fit
 
+    def restyle(self, image: QImage) -> None:
+        """Swap the pixmap of the current image, keeping its placement.
+
+        Only the colors change (interactive legend toggles a class off): the
+        item transform, the view and the fit are untouched, so no reflow,
+        no re-fit and no scrollbar churn.
+        """
+        if self._item is None:
+            return
+        self._item.setPixmap(QPixmap.fromImage(image))
+
     def fit_to_view(self) -> None:
         if self._item is not None:
             self._zoom_target = None
-            self.fitInView(self._item, Qt.AspectRatioMode.KeepAspectRatio)
+            super().fit_to_view()
             self._fit_scale = self.transform().m11()
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self._maybe_fit()
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._maybe_fit()
-
-    def _maybe_fit(self) -> None:
-        """Fit the payload once the viewport has a usable size."""
-        if self._pending_fit and self.isVisible():
-            self._pending_fit = False
-            self.fit_to_view()
 
     def wheelEvent(self, event) -> None:
         delta = event.angleDelta().y()
@@ -454,11 +309,83 @@ class _ImageView(QGraphicsView):
             self._refine_timer.start()
         self.scale(step, step)
 
+    def set_profile_mode(self, enabled: bool) -> None:
+        """Trade panning for line drawing (cross-section tool)."""
+        self._profile_mode = bool(enabled)
+        self._profile_start = None
+        self.setDragMode(
+            QGraphicsView.DragMode.NoDrag
+            if enabled
+            else QGraphicsView.DragMode.ScrollHandDrag
+        )
+        self.viewport().setCursor(
+            Qt.CursorShape.CrossCursor if enabled
+            else Qt.CursorShape.ArrowCursor
+        )
+
+    def clear_profile(self) -> None:
+        """Remove the drawn line (new product loaded)."""
+        self._profile_coords = None
+        self._profile_start = None
+        self._redraw_profile_line()
+
+    def _redraw_profile_line(self) -> None:
+        """Keep the drawn segment painted over the current pixmap."""
+        from lynceus.ui.branding import THEME_COLORS
+
+        if self._profile_line is not None:
+            self._scene.removeItem(self._profile_line)
+            self._profile_line = None
+        if self._profile_coords is None or self._item is None:
+            return
+        x0, y0, x1, y1 = self._profile_coords
+        pen = QPen(QColor(THEME_COLORS["accent"]), 2.0)
+        # Cosmetic: 2 px on screen at any zoom, so the trace never swells.
+        pen.setCosmetic(True)
+        self._profile_line = self._scene.addLine(x0, y0, x1, y1, pen)
+        self._profile_line.setZValue(10)
+
+    def mousePressEvent(self, event) -> None:
+        if self._profile_mode and event.button() == Qt.MouseButton.LeftButton:
+            point = self.mapToScene(event.position().toPoint())
+            self._profile_start = point
+            self._profile_coords = (point.x(), point.y(), point.x(), point.y())
+            self._redraw_profile_line()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._profile_start is not None and (
+            event.button() == Qt.MouseButton.LeftButton
+        ):
+            start = self._profile_start
+            self._profile_start = None
+            end = self.mapToScene(event.position().toPoint())
+            self._profile_coords = (start.x(), start.y(), end.x(), end.y())
+            self._redraw_profile_line()
+            event.accept()
+            # A click without drag is not a section: keep the last one.
+            if (abs(end.x() - start.x()) > 0.5
+                    or abs(end.y() - start.y()) > 0.5):
+                self.profile_requested.emit(
+                    start.x(), start.y(), end.x(), end.y()
+                )
+            return
+        super().mouseReleaseEvent(event)
+
     def mouseDoubleClickEvent(self, event) -> None:
         self.reset_requested.emit()
         event.accept()
 
     def mouseMoveEvent(self, event) -> None:
+        if self._profile_start is not None:
+            start = self._profile_start
+            end = self.mapToScene(event.position().toPoint())
+            self._profile_coords = (start.x(), start.y(), end.x(), end.y())
+            self._redraw_profile_line()
+            event.accept()
+            return
         super().mouseMoveEvent(event)
         item, array = self._item, self._array
         full = self._full_transform
@@ -488,19 +415,39 @@ class _ImageView(QGraphicsView):
 class Raster2DViewer(BaseViewer):
     """2D view of a GeoTIFF with elevation colormap."""
 
+    layer_image_ready = Signal(object, object, object, object)
+    profile_mode_changed = Signal(bool)
+
     def help_text(self) -> str | None:
         return (
             "<b>Navigate</b><br>Wheel: smooth zoom (native detail loads "
             "past 1.5x) · Drag: pan · Double-click: back to overview"
             "<br><b>Inspect</b><br>Hover the image: world coordinates "
             "and cell value"
+            "<br><b>Cross-section</b><br>Profile, then drag a line over the "
+            "image: the elevation along that line is charted below and can "
+            "be saved as CSV"
         )
+
+    def set_embedded(self, enabled: bool) -> None:
+        """Hide internal viewport when hosted inside the unified 2D map."""
+        self._embedded = bool(enabled)
+        if self._embedded:
+            self._image_view.hide()
+            if hasattr(self, "_fit_button"):
+                self._fit_button.hide()
+            if hasattr(self, "_snapshot_button"):
+                self._snapshot_button.hide()
+            if hasattr(self, "_help_button"):
+                self._help_button.hide()
 
     def __init__(self, kind: str, parent=None):
         super().__init__(kind, parent)
+        self._embedded = False
         self._image_view = _ImageView(self)
         self._image_view.hide()
         self._legend = QWidget(self)
+        self._legend.setObjectName("rasterLegend")
         self._legend_layout = QHBoxLayout(self._legend)
         self._legend_layout.setContentsMargins(0, 0, 0, 0)
         self._legend_layout.setSpacing(6)
@@ -508,6 +455,15 @@ class Raster2DViewer(BaseViewer):
         # Rebuilding the legend reflows the layout (viewport resize =
         # visible tremor), so identical legends are kept as-is.
         self._legend_key = None
+        # Categorical legend state: classes seen for this payload (grown
+        # monotonically, so zooming never drops a toggle) and the classes
+        # switched off right from the legend. Both reset per payload.
+        self._legend_entries: dict[int, tuple[str, tuple[int, int, int]]] = {}
+        self._legend_checks: dict[int, QCheckBox] = {}
+        self._hidden_classes: set[int] = set()
+        # Source of the image on screen: restyling (legend toggles) re-renders
+        # from it instead of re-reading the file.
+        self._render_source: tuple | None = None
         self._info = QLabel("")
         self._info.setObjectName("viewerInfo")
         info_bar = QWidget(self)
@@ -515,55 +471,167 @@ class Raster2DViewer(BaseViewer):
         info_layout.setContentsMargins(0, 0, 0, 0)
         info_layout.setSpacing(4)
         info_layout.addWidget(self._info, 1)
+        self._composite_options: list[tuple[str, str, tuple[int, int, int] | None]] = []
+        self._rgb_bands: tuple[int, int, int] | None = None
+        self._band_combo = QComboBox(self)
+        self._band_combo.setObjectName("viewerCompositeCombo")
+        self._band_combo.setFixedHeight(24)
+        self._band_combo.setToolTip(t("Select band combination for multiband imagery"))
+        self._band_combo.setProperty(
+            "origTip_en", "Select band combination for multiband imagery"
+        )
+        self._band_combo.currentIndexChanged.connect(self._on_composite_changed)
+        self._band_combo.hide()
+        info_layout.addWidget(self._band_combo)
+        self._profile_button = QPushButton(t("Profile"), self)
+        self._profile_button.setObjectName("viewerProfileButton")
+        self._profile_button.setProperty("origText_en", "Profile")
+        self._profile_button.setCheckable(True)
+        self._profile_button.setFixedHeight(24)
+        self._profile_button.setToolTip(
+            t("Draw a line on the image to read its elevation profile"))
+        self._profile_button.setProperty(
+            "origTip_en", "Draw a line on the image to read its elevation profile")
+        self._profile_button.toggled.connect(self._on_profile_mode)
+        info_layout.addWidget(self._profile_button)
+        self._profile_export = QPushButton(t("Save profile CSV..."), self)
+        self._profile_export.setObjectName("viewerSnapshotButton")
+        self._profile_export.setProperty("origText_en", "Save profile CSV...")
+        self._profile_export.setFixedHeight(24)
+        self._profile_export.setEnabled(False)
+        self._profile_export.clicked.connect(self._save_profile_csv)
+        info_layout.addWidget(self._profile_export)
+        self._fit_button = QPushButton(t("Fit"), self)
+        self._fit_button.setObjectName("viewerSnapshotButton")
+        self._fit_button.setProperty("origText_en", "Fit")
+        self._fit_button.setFixedHeight(24)
+        self._fit_button.setToolTip(t("Reset zoom to fit the full raster"))
+        self._fit_button.setProperty("origTip_en", "Reset zoom to fit the full raster")
+        self._fit_button.clicked.connect(self._on_reset_request)
+        info_layout.addWidget(self._fit_button)
+        self._profile_chart = _ProfileChart(self)
+        self._profile_values: tuple[np.ndarray, np.ndarray] | None = None
         self._layout.addWidget(self._image_view)
         self._layout.addWidget(self._legend)
+        self._layout.addWidget(self._profile_chart)
         self._layout.addWidget(info_bar)
+        self.install_snapshot_button(info_layout)
         self.install_help_button(info_layout)
         self._image_view.mouse_moved.connect(self._on_mouse_moved)
         self._image_view.refine_requested.connect(self._on_refine_request)
         self._image_view.reset_requested.connect(self._on_reset_request)
+        self._image_view.profile_requested.connect(self._on_profile_drawn)
         # Single on-screen image: full-pixel extent + cells per world unit
         # (None until the first load lands).
         self._image = None
         # Full-resolution raster bounds for viewport windows: (w, h, transform).
         self._raster_meta: tuple | None = None
+        self.layer_crs: str | None = None
         # First overview load shows the placeholder; reloads over a visible
         # image stay silent (placeholder + old image split the view).
         self._expecting_first_load = False
 
     def _set_legend(self, labels: list[tuple[int, str]], colors: dict[int, tuple[int, int, int]]) -> None:
-        """Legend with swatches and names for categorical rasters."""
-        key = ("discrete", tuple(labels), tuple(sorted(colors.items())))
-        if key == self._legend_key:
-            return
-        self._legend_key = key
-        while self._legend_layout.count():
-            item = self._legend_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
+        """Checkable legend for categorical rasters (classes toggle on/off).
+
+        The entry set only grows within a payload: a zoomed window may show a
+        subset of the classes, and dropping toggles there would strand a
+        hidden class with no way to bring it back.
+        """
+        added = False
         for value, name in labels:
-            r, g, b = colors[value]
-            pm = QPixmap(14, 14)
+            if value not in self._legend_entries:
+                self._legend_entries[value] = (name, colors[value])
+                added = True
+        if not added and self._legend_key == "discrete":
+            self._sync_legend_checks()
+            self._legend.show()
+            return
+        self._legend_key = "discrete"
+        self._clear_legend()
+        self._legend_checks = {}
+        for value, (name, (r, g, b)) in self._legend_entries.items():
+            pm = QPixmap(12, 12)
             pm.fill(QColor(r, g, b))
-            swatch = QLabel()
-            swatch.setPixmap(pm)
-            swatch.setFixedSize(18, 18)
-            swatch.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            text = QLabel(name)
-            text.setObjectName("viewerLegendText")
-            self._legend_layout.addWidget(swatch)
-            self._legend_layout.addWidget(text)
+            box = QCheckBox(name)
+            box.setObjectName("viewerLegendText")
+            box.setIcon(QIcon(pm))
+            box.setChecked(value not in self._hidden_classes)
+            box.toggled.connect(
+                lambda state, v=value: self._on_legend_toggled(v, state)
+            )
+            self._sync_legend_row(value, box)
+            self._legend_checks[value] = box
+            box.show()
+            self._legend_layout.addWidget(box)
             self._legend_layout.addSpacing(8)
         self._legend.show()
 
-    def _hide_legend(self) -> None:
-        self._legend_key = None
+    def _sync_legend_checks(self) -> None:
+        """Reflect the hidden-class set on the legend checkboxes."""
+        for value, box in self._legend_checks.items():
+            state = value not in self._hidden_classes
+            if box.isChecked() != state:
+                box.blockSignals(True)
+                box.setChecked(state)
+                box.blockSignals(False)
+            self._sync_legend_row(value, box)
+
+    def _sync_legend_row(self, value: int, box: QCheckBox) -> None:
+        """Dim the label of a category switched off in the legend."""
+        off = value in self._hidden_classes
+        if off != bool(box.property("classOff")):
+            box.setProperty("classOff", off)
+            box.style().unpolish(box)
+            box.style().polish(box)
+
+    def _on_legend_toggled(self, value: int, state: bool) -> None:
+        """Hide/show one class and re-render the current image in place."""
+        if state:
+            self._hidden_classes.discard(value)
+        else:
+            self._hidden_classes.add(value)
+        box = self._legend_checks.get(value)
+        if box is not None:
+            self._sync_legend_row(value, box)
+        self._restyle()
+
+    def _restyle(self) -> None:
+        """Re-color the on-screen image from the stored array (no re-read)."""
+        source = self._render_source
+        if not source:
+            return
+        array, nodata, lut, ramp = source
+        if lut is None:
+            return  # the continuous ramp has no categories to toggle
+        image, _vrange = _raster_to_image(
+            array, nodata, ramp=ramp, lut=lut,
+            hidden=frozenset(self._hidden_classes),
+            transparent_nodata=self._embedded,
+        )
+        if image is not None:
+            self._image_view.restyle(image)
+            if self._embedded and self._raster_meta is not None:
+                self.layer_image_ready.emit(
+                    image,
+                    self._image_view._origin,
+                    self._image_view._image_scale,
+                    self._raster_meta[2],
+                )
+
+    def _clear_legend(self) -> None:
         while self._legend_layout.count():
             item = self._legend_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.setParent(None)
                 widget.deleteLater()
+
+    def _hide_legend(self) -> None:
+        self._legend_key = None
+        self._legend_entries = {}
+        self._legend_checks = {}
+        self._clear_legend()
         self._legend.hide()
 
     def _set_gradient_legend(
@@ -576,11 +644,9 @@ class Raster2DViewer(BaseViewer):
         if key == self._legend_key:
             return
         self._legend_key = key
-        while self._legend_layout.count():
-            item = self._legend_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.deleteLater()
+        self._legend_entries = {}
+        self._legend_checks = {}
+        self._clear_legend()
         minimum, maximum, stops = ramp
         width = 160
         strip = np.empty((14, width, 3), dtype=np.uint8)
@@ -607,6 +673,23 @@ class Raster2DViewer(BaseViewer):
     def set_payload(self, payload) -> None:
         path = payload.get("file") if isinstance(payload, dict) else None
         self._source_path = str(path) if path else ""
+        self.layer_crs = None
+        # A new product starts with a clean legend: no toggles carried over
+        # from the previous file (class codes mean different things).
+        self._hidden_classes = set()
+        self._legend_checks = {}
+        self._legend_entries = {}
+        self._render_source = None
+        self._composite_options = []
+        self._rgb_bands = None
+        self._band_combo.blockSignals(True)
+        self._band_combo.clear()
+        self._band_combo.hide()
+        self._band_combo.blockSignals(False)
+        self._image_view.clear_profile()
+        self._profile_values = None
+        self._profile_chart.clear()
+        self._profile_export.setEnabled(False)
         if not path:
             self.show_placeholder(t("No data available"))
             self._image_view.hide()
@@ -615,11 +698,33 @@ class Raster2DViewer(BaseViewer):
             return
 
         path = str(path)
+        self._configure_composites(path)
         self._image = None
         self._raster_meta = None
         self._expecting_first_load = True
         self._image_view.hide()
         self._start_overview()
+
+    def _configure_composites(self, path: str) -> None:
+        from lynceus.processing.imagery import detect_rgb_composites
+        from lynceus.ui.translate import set_combo_items
+
+        options = detect_rgb_composites(path)
+        if not options:
+            return
+        self._composite_options = options
+        set_combo_items(
+            self._band_combo,
+            [(label, key) for key, label, _bands in options],
+        )
+        self._rgb_bands = options[0][2]
+        self._band_combo.show()
+
+    def _on_composite_changed(self, index: int) -> None:
+        if 0 <= index < len(self._composite_options):
+            self._rgb_bands = self._composite_options[index][2]
+            self._expecting_first_load = False
+            self._start_overview()
 
     def _track_image(self, origin, scale, array, full) -> None:
         """Coverage snapshot of the image currently on screen."""
@@ -652,34 +757,24 @@ class Raster2DViewer(BaseViewer):
         first = self._expecting_first_load
         self._expecting_first_load = False
 
+        transparent = self._embedded
+        rgb_bands = self._rgb_bands
+
         def load(cancelled):
-            if cancelled.is_set():
-                return None
-            with rasterio.open(str(path)) as src:
-                nodata = src.nodata if src.nodata is not None else NODATA_FALLBACK
-                full = (src.width, src.height, src.transform)
-                scale = max(1.0, np.sqrt(src.width * src.height / max_cells))
-                out_width = max(1, int(np.ceil(src.width / scale)))
-                out_height = max(1, int(np.ceil(src.height / scale)))
-                array = src.read(
-                    1,
-                    out_shape=(out_height, out_width),
-                    resampling=rasterio.enums.Resampling.nearest,
-                ).astype(np.float32, copy=False)
-                step = (src.width / out_width, src.height / out_height)
-                transform = src.transform * Affine.scale(
-                    src.width / out_width, src.height / out_height
+            from lynceus.ui.viewers.basemap import read_layer_crs
+
+            self.layer_crs = read_layer_crs(path) if path else None
+            if rgb_bands is not None:
+                return load_overview(
+                    path,
+                    max_cells,
+                    cancelled,
+                    transparent_nodata=transparent,
+                    rgb_bands=rgb_bands,
                 )
-            if cancelled.is_set():
-                return None
-            rendered = _render_products(array, transform, nodata, path,
-                                        origin=(0, 0), step=step)
-            if rendered[0] is None:
-                return None
-            (image, vrange, discrete, ramp, origin_full, out_step,
-             array, nodata) = rendered
-            return (image, origin_full, out_step, array, nodata, vrange,
-                    discrete, ramp, full)
+            return load_overview(
+                path, max_cells, cancelled, transparent_nodata=transparent
+            )
 
         def loaded(result) -> None:
             if result is None:
@@ -698,18 +793,40 @@ class Raster2DViewer(BaseViewer):
             self._layout.activate()
             self._image_view.set_image(image, origin, scale, array, nodata)
             self._image_view._full_transform = full[2]
-            self._image_view.show()
+            if self._embedded:
+                self._image_view.hide()
+                self.layer_image_ready.emit(image, origin, scale, full[2])
+            else:
+                self._image_view.show()
+            self.mark_content()
             self.setWindowTitle(self._compose_title())
             self._raster_meta = full
             self._track_image(origin, scale, array, full[2])
-            valid_count = int((~_invalid_mask(array, nodata)).sum())
-            self._info.setText(
-                t("min {a}  max {b}  cells {c}").format(
-                    a=f"{vrange[0]:.2f}",
-                    b=f"{vrange[1]:.2f}",
-                    c=f"{valid_count:,}",
-                )
+            self._render_source = (
+                array, nodata,
+                discrete[0] if discrete is not None else None,
+                ramp,
             )
+            stats = raster_stats(array, nodata)
+            full_w, full_h, full_tr = full
+            px_size = abs(float(full_tr.a)) if full_tr is not None else 0.0
+            info = t("min {a}  max {b}  cells {c}").format(
+                a=f"{vrange[0]:.2f}",
+                b=f"{vrange[1]:.2f}",
+                c=f"{stats['valid']:,}",
+            )
+            if stats["mean"] is not None:
+                info += "   " + t("mean {m}  med {med}  no data {p}%").format(
+                    m=f"{stats['mean']:.2f}",
+                    med=f"{stats['median']:.2f}",
+                    p=f"{stats['nodata_pct']:.1f}",
+                )
+            if full_w and full_h:
+                size_part = f"{full_w:,}×{full_h:,} px"
+                if px_size > 0.0:
+                    size_part += f" · px {px_size:.2f}"
+                info += f"   [{size_part}]"
+            self._info.setText(info)
             if discrete is not None:
                 self._set_legend(discrete[1], discrete[0])
             elif ramp is not None:
@@ -734,31 +851,81 @@ class Raster2DViewer(BaseViewer):
         self._image_view.fit_to_view()
         self._start_overview()
 
-    @staticmethod
-    def _window_for_pixels(x0, y0, x1, y1, raster_w, raster_h,
-                           budget) -> tuple | None:
-        """Pixel window for a full-grid rect: ``(Window, out_shape)``.
+    def capture_image(self, scale: float = SNAPSHOT_SCALE) -> QImage | None:
+        """Chrome at high resolution plus the visible window re-read.
 
-        Pure helper: clamps to the raster (floor/ceil outward), refuses
-        empty rects, and decimates straight to the budget instead of
-        refusing over-budget windows — every viewport gets exactly one
-        image. ``out_shape`` None means native resolution.
+        The widget render keeps the legend and info bar crisp; the map area
+        is replaced by the same window read at ``scale`` x the viewport, so
+        a saved image is genuinely sharper than the screen instead of a
+        magnified screenshot.
         """
-        from rasterio.windows import Window
-
-        c0 = max(0, int(np.floor(min(x0, x1))))
-        c1 = min(int(raster_w), int(np.ceil(max(x0, x1))))
-        r0 = max(0, int(np.floor(min(y0, y1))))
-        r1 = min(int(raster_h), int(np.ceil(max(y0, y1))))
-        if c1 <= c0 or r1 <= r0 or budget <= 0:
+        image = super().capture_image(scale)
+        if image is None:
             return None
-        w, h = c1 - c0, r1 - r0
-        if w * h <= budget:
-            return Window(c0, r0, w, h), None
-        scale = max(1.0, np.sqrt(w * h / budget))
-        out_w = max(1, int(w / scale))
-        out_h = max(1, int(h / scale))
-        return Window(c0, r0, w, h), (out_h, out_w)
+        try:
+            detail = self._snapshot_window(scale)
+        except Exception:
+            detail = None
+        if detail is not None:
+            target, rendered = detail
+            painter = QPainter(image)
+            painter.scale(scale, scale)
+            painter.drawImage(target, rendered)
+            painter.end()
+        return image
+
+    def _snapshot_window(self, scale: float):
+        """``(target rect in viewer coords, rendered QImage)`` for a capture."""
+        view = self._image_view
+        meta = self._raster_meta
+        if meta is None or view._item is None or not self._source_path:
+            return None
+        viewport = view.viewport()
+        width, height = viewport.width(), viewport.height()
+        if width <= 0 or height <= 0:
+            return None
+        raster_w, raster_h, _transform = meta
+        scene_rect = view.mapToScene(viewport.rect()).boundingRect()
+        budget = min(
+            SNAPSHOT_MAX_CELLS,
+            max(1, int(width * scale)) * max(1, int(height * scale)),
+        )
+        windowed = self._window_for_pixels(
+            scene_rect.left(), scene_rect.top(),
+            scene_rect.right(), scene_rect.bottom(),
+            raster_w, raster_h, budget,
+        )
+        if windowed is None:
+            return None
+        rgb_bands = self._rgb_bands
+        if rgb_bands is not None:
+            result = self._load_window(
+                self._source_path, windowed, budget=budget, rgb_bands=rgb_bands
+            )
+        else:
+            result = self._load_window(self._source_path, windowed, budget=budget)
+        if result is None:
+            return None
+        rendered, origin, step = result[0], result[1], result[2]
+        if self._hidden_classes and result[6] is not None:
+            # Legend toggles must show up in captures too: re-render the
+            # windowed array with the hidden classes masked out.
+            re_image, _vrange = _raster_to_image(
+                result[3], result[4], ramp=result[7], lut=result[6][0],
+                hidden=frozenset(self._hidden_classes),
+            )
+            if re_image is not None:
+                rendered = re_image
+        scene_window = QRectF(
+            origin[0], origin[1],
+            rendered.width() * step[0], rendered.height() * step[1],
+        )
+        target = QRectF(view.mapFromScene(scene_window).boundingRect())
+        target.translate(QPointF(viewport.mapTo(self, QPoint(0, 0))))
+        return target, rendered
+
+    _window_for_pixels = staticmethod(_window_for_pixels)
+    _load_window = staticmethod(_load_window)
 
     def _viewport_covered(self, req) -> bool:
         """Whether the current image covers a full-pixel rect (exact)."""
@@ -856,40 +1023,14 @@ class Raster2DViewer(BaseViewer):
         can misalign; the view transform is never touched.
         """
         path = self._source_path
-        window, out_shape = windowed
+        rgb_bands = self._rgb_bands
 
         def load(cancelled):
             if cancelled.is_set():
                 return None
-            with rasterio.open(str(path)) as src:
-                nodata = src.nodata if src.nodata is not None else NODATA_FALLBACK
-                if out_shape is None:
-                    array = src.read(1, window=window).astype(np.float32)
-                    step = (1.0, 1.0)
-                else:
-                    array = src.read(
-                        1, window=window, out_shape=out_shape,
-                        resampling=rasterio.enums.Resampling.nearest,
-                    ).astype(np.float32, copy=False)
-                    step = (window.width / out_shape[1],
-                            window.height / out_shape[0])
-                transform = src.window_transform(window)
-            if cancelled.is_set():
-                return None
-            origin = (window.col_off, window.row_off)
-            rendered = _render_products(array, transform, nodata, path,
-                                        origin=origin, step=step)
-            if rendered[0] is None:
-                # Zoomed into a void: checkerboard tile (same cut QGIS
-                # shows) instead of a blank swap.
-                h, w = array.shape
-                void = np.full((h, w), nodata, dtype=np.float32)
-                return (_checker_image(h, w), origin, step, void, nodata,
-                        (0.0, 0.0), None, None, True)
-            (image, vrange, discrete, ramp, origin_full, out_step,
-             array, nodata) = rendered
-            return (image, origin_full, out_step, array, nodata, vrange,
-                    discrete, ramp, False)
+            if rgb_bands is not None:
+                return self._load_window(path, windowed, rgb_bands=rgb_bands)
+            return self._load_window(path, windowed)
 
         def loaded(result) -> None:
             if result is None:
@@ -906,11 +1047,19 @@ class Raster2DViewer(BaseViewer):
             self._image_view.set_image(image, origin, scale, array, nodata,
                                        fit=False)
             self._image_view._full_transform = self._raster_meta[2]
+            self.mark_content()
             self._track_image(origin, scale, array, self._raster_meta[2])
             if is_void:
                 return
+            self._render_source = (
+                array, nodata,
+                discrete[0] if discrete is not None else None,
+                ramp,
+            )
             if discrete is not None:
                 self._set_legend(discrete[1], discrete[0])
+                if self._hidden_classes:
+                    self._restyle()
             elif ramp is not None:
                 self._set_gradient_legend(ramp)
             else:
@@ -923,55 +1072,94 @@ class Raster2DViewer(BaseViewer):
 
         self.start_async_load(load, loaded, failed, show_loading=False)
 
-    @staticmethod
-    def _crop_valid(array, transform, nodata):
-        """Crop to valid-data bounds; the transform update is exact for
-        any affine (rotation terms survive, unlike a scale-only shift)."""
-        bounds = _valid_bounds(array, nodata)
-        if bounds is None:
-            return None, transform
-        r0, r1, c0, c1 = bounds
-        array = array[r0 : r1 + 1, c0 : c1 + 1]
-        coeffs = _affine_coeffs(transform)
-        if coeffs is None:
-            return array, transform
-        a, b, c, d, e, f = coeffs
-        return array, Affine(
-            a, b, c + a * c0 + b * r0, d, e, f + d * c0 + e * r0
+    _crop_valid = staticmethod(_crop_valid)
+    _decimate_average = staticmethod(_decimate_average)
+
+    def _on_profile_mode(self, enabled: bool) -> None:
+        """Toggle the cross-section tool on the image view (or host map)."""
+        if self._embedded:
+            self.profile_mode_changed.emit(bool(enabled))
+            return
+        self._image_view.set_profile_mode(enabled)
+
+    def sample_profile_from_image(
+        self, ix0: float, iy0: float, ix1: float, iy1: float
+    ) -> None:
+        """Compute a cross-section from overview image pixel coords (embedded host)."""
+        ox, oy = self._image_view._origin
+        sx, sy = self._image_view._image_scale
+        self._on_profile_drawn(
+            ox + ix0 * sx, oy + iy0 * sy,
+            ox + ix1 * sx, oy + iy1 * sy,
         )
 
-    @staticmethod
-    def _decimate_average(array, transform, step, nodata):
-        """Downsample by integer nodata-aware block averaging (display).
-
-        NODATA cells never dilute valid neighbours (QGIS-pyramid manners);
-        fully-void blocks stay NODATA. The extent is preserved exactly by
-        padding the tail with NODATA; the transform scales exactly,
-        rotation included. Display-only: never feeds fingerprints.
-        """
-        step = max(2, int(step))
-        h, w = array.shape
-        pad_h = (-h) % step
-        pad_w = (-w) % step
-        if pad_h or pad_w:
-            array = np.pad(
-                array, ((0, pad_h), (0, pad_w)),
-                mode="constant", constant_values=nodata,
+    def _on_profile_drawn(self, x0, y0, x1, y1) -> None:
+        """Sample the loaded raster along the drawn line and chart it."""
+        source = self._render_source
+        if not source:
+            return
+        array, nodata, _lut, _ramp = source
+        origin = self._image_view._origin
+        scale = self._image_view._image_scale
+        coeffs = _affine_coeffs(self._image_view._full_transform)
+        distances, values = profile_samples(
+            array, origin, scale, (x0, y0), (x1, y1), nodata, coeffs=coeffs
+        )
+        if distances.size == 0:
+            return
+        self._profile_values = (distances, values)
+        self._profile_chart.set_profile(distances, values)
+        self._profile_chart.show()
+        summary = profile_summary(distances, values)
+        if summary["z_min"] is None:
+            self._info.setText(t("No valid data along the line"))
+            self._profile_export.setEnabled(False)
+            return
+        self._profile_export.setEnabled(True)
+        self._info.setText(
+            t("{n} samples · distance {d} · z {a} – {b}").format(
+                n=f"{summary['valid']:,}",
+                d=f"{summary['length']:.1f}",
+                a=f"{summary['z_min']:.2f}",
+                b=f"{summary['z_max']:.2f}",
             )
-        hh, ww = array.shape
-        blocks = array.reshape(hh // step, step, ww // step, step)
-        ok = ~_invalid_mask(blocks, nodata)
-        sums = np.where(ok, blocks.astype(np.float64), 0.0).sum(axis=(1, 3))
-        counts = ok.sum(axis=(1, 3))
-        with np.errstate(invalid="ignore", divide="ignore"):
-            out = np.where(
-                counts > 0, sums / np.maximum(counts, 1), nodata
-            ).astype(np.float32)
-        coeffs = _affine_coeffs(transform)
-        if coeffs is None:
-            return out, transform
-        a, b, c, d, e, f = coeffs
-        return out, Affine(a * step, b * step, c, d * step, e * step, f)
+        )
+
+    def _save_profile_csv(self) -> None:
+        """Write the current profile as a CSV the operator owns."""
+        from lynceus.ui.dialogs import show_info, show_warning
+
+        if not self._profile_values:
+            return
+        distances, values = self._profile_values
+        folder = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.DocumentsLocation
+        ) or str(Path.home())
+        stem = Path(self._source_path).stem if self._source_path else "profile"
+        suggestion = str(Path(folder) / f"{stem}_profile.csv")
+        path, _selected = QFileDialog.getSaveFileName(
+            self, t("Save profile CSV..."), suggestion, "*.csv"
+        )
+        if not path:
+            return
+        if Path(path).suffix.lower() != ".csv":
+            path += ".csv"
+        try:
+            text = "\n".join(profile_csv_rows(distances, values)) + "\n"
+            with Path(path).open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+        except OSError as exc:
+            show_warning(
+                self,
+                t("Save profile CSV..."),
+                t("Could not save the profile to {path}: {exc}").format(
+                    path=path, exc=exc),
+            )
+            return
+        show_info(
+            self, t("Save profile CSV..."),
+            t("Profile saved to {path}").format(path=path),
+        )
 
     def _on_mouse_moved(self, x: float, y: float, value: float) -> None:
         import math
@@ -991,12 +1179,7 @@ class Raster2DViewer(BaseViewer):
 # The registry uses the PortType VALUES of the domain (single contract)
 _RASTER_KINDS = (
     "raster",
-    "dtm_tile",
-    "dsm_tile",
-    "dtm_mosaic",
-    "dsm_mosaic",
-    "chm_mosaic",
-    "strata_raster",
+    "imagery",
 )
 for _kind in _RASTER_KINDS:
     register(_kind, Raster2DViewer)

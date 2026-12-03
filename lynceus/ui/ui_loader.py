@@ -2,13 +2,14 @@
 # Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
 import importlib
 import re
+from pathlib import Path
 
 from PySide6.QtUiTools import QUiLoader
 
 
 def _parse_custom_widgets(ui_path):
     """Read the <customwidgets> section and return {class_name: module_path}."""
-    with open(ui_path, encoding="utf-8") as fh:
+    with Path(ui_path).open(encoding="utf-8") as fh:
         text = fh.read()
     mapping = {}
     section = re.search(r"<customwidgets>.*?</customwidgets>", text, re.S)

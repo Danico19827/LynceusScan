@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 
 from lynceus.plugins.registry import manager
@@ -23,13 +23,31 @@ FILE_FILTER = "LynceusScan Project (*.lynx)"
 
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9_-]+")
 
+LEGACY_PORT_ALIASES: dict[str, str] = {
+    "dtm_mosaic": "raster",
+    "dsm_mosaic": "raster",
+    "chm_mosaic": "raster",
+    "raster_mosaic": "raster",
+    "slope_raster": "raster",
+    "aspect_raster": "raster",
+    "hillshade_raster": "raster",
+    "ndvi_raster": "raster",
+    "grid_metrics": "vector",
+    "vector_layer": "vector",
+}
+
+_RETIRED_STRATEGY_NODES = frozenset({
+    "lynceus.nodes.raster.input_raster",
+    "lynceus.nodes.flow.consolidate",
+})
+
 
 class ProjectError(Exception):
     """Project validation error with a UI-safe message."""
 
 
 def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def save_project(path: str | Path, data: dict) -> None:
@@ -69,7 +87,38 @@ def load_project(path: str | Path) -> dict:
             f"(project v{version}, app v{PROJECT_VERSION}). Please update."
         )
     _validate_structure(raw)
-    return raw
+    return _migrate_legacy_doc(raw)
+
+
+def _migrate_legacy_doc(doc: dict) -> dict:
+    """Normalize legacy port names and retired strategy keys in-place/copy."""
+    for entry in doc.get("nodes") or ():
+        if not isinstance(entry, dict):
+            continue
+        nid = str(entry.get("id", ""))
+        cfg = entry.get("config")
+        if isinstance(cfg, dict):
+            pipeline = cfg.get("pipeline")
+            if nid in _RETIRED_STRATEGY_NODES and isinstance(pipeline, dict):
+                legacy_strat = pipeline.pop("strategy", None)
+                if (
+                    nid == "lynceus.nodes.raster.input_raster"
+                    and legacy_strat in {"dtm", "dsm", "chm"}
+                    and "style_preset" not in pipeline
+                ):
+                    pipeline["style_preset"] = legacy_strat
+            sub = cfg.get("subgraph")
+            if isinstance(sub, dict):
+                _migrate_legacy_doc(sub)
+
+    for edge in doc.get("edges") or ():
+        if not isinstance(edge, dict):
+            continue
+        for key in ("out_type", "in_type"):
+            val = edge.get(key)
+            if isinstance(val, str) and val in LEGACY_PORT_ALIASES:
+                edge[key] = LEGACY_PORT_ALIASES[val]
+    return doc
 
 
 def validate_nodes(data: dict) -> list[str]:
@@ -79,11 +128,13 @@ def validate_nodes(data: dict) -> list[str]:
     project is still loadable (the nodes stay on canvas as unavailable), so
     this no longer raises. Structural errors keep raising ``ProjectError``.
     """
+    from lynceus.nodes._subgraph import collect_all_node_ids
+
     return sorted(
         {
-            entry.get("id", "?")
-            for entry in data.get("nodes", [])
-            if not _node_exists(entry.get("id"))
+            node_id
+            for node_id in collect_all_node_ids(data)
+            if not _node_exists(node_id)
         }
     )
 

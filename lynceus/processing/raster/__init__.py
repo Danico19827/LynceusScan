@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
+"""Raster processing utilities for point-cloud tasks without Qt."""
+
+from __future__ import annotations
+
+from lynceus.processing.ground_filters import (
+    ATIN_CELL_SIZE as ATIN_CELL_SIZE,
+    ATIN_ITERATIONS as ATIN_ITERATIONS,
+    ATIN_MAX_ANGLE as ATIN_MAX_ANGLE,
+    ATIN_MAX_DIST as ATIN_MAX_DIST,
+    ATIN_SEED_M as ATIN_SEED_M,
+    MCC_CELL_SIZE as MCC_CELL_SIZE,
+    MCC_CONVERGENCE as MCC_CONVERGENCE,
+    MCC_DOMAINS as MCC_DOMAINS,
+    MCC_ITERATIONS as MCC_ITERATIONS,
+    MCC_MAX_FIT_CENTERS as MCC_MAX_FIT_CENTERS,
+    MCC_SCALE as MCC_SCALE,
+    MCC_THRESHOLD as MCC_THRESHOLD,
+    PMF_INITIAL_WINDOW_M as PMF_INITIAL_WINDOW_M,
+    PMF_INTERCEPT as PMF_INTERCEPT,
+    PMF_MAX_WINDOW_M as PMF_MAX_WINDOW_M,
+    PMF_SLOPE as PMF_SLOPE,
+    adaptive_tin_filter as adaptive_tin_filter,
+    cloth_simulation_filter as cloth_simulation_filter,
+    multiscale_curvature_filter as multiscale_curvature_filter,
+    progressive_morphological_filter as progressive_morphological_filter,
+    run_ground_filter_chunked as run_ground_filter_chunked,
+    simple_morphological_filter as simple_morphological_filter,
+)
+from lynceus.processing.raster.accumulators import (
+    CountAccumulator as CountAccumulator,
+    TileAccumulator as TileAccumulator,
+    _crs_value as _crs_value,
+    _snap_tile_bounds as _snap_tile_bounds,
+    core_mask as core_mask,
+    extent_mask as extent_mask,
+    tile_grid_geometry as tile_grid_geometry,
+    tile_transform as tile_transform,
+)
+from lynceus.processing.raster.tile_writer import (
+    tile_grid_fits as tile_grid_fits,
+    write_windowed_tile_raster as write_windowed_tile_raster,
+)
+from lynceus.processing.raster.budget import (
+    _GRID_BUDGET_FLOOR_BYTES as _GRID_BUDGET_FLOOR_BYTES,
+    _GRID_BUDGET_RETRIES as _GRID_BUDGET_RETRIES,
+    _GRID_BUDGET_RETRY_S as _GRID_BUDGET_RETRY_S,
+    DEFAULT_RASTER_GRID_BUDGET_BYTES as DEFAULT_RASTER_GRID_BUDGET_BYTES,
+    GROUND_CLASS as GROUND_CLASS,
+    NODATA as NODATA,
+    POINT_GRID_BYTES_PER_CELL as POINT_GRID_BYTES_PER_CELL,
+    RASTER_CELL_SIZE as RASTER_CELL_SIZE,
+    RASTER_GRID_BYTES_PER_CELL as RASTER_GRID_BYTES_PER_CELL,
+    _admit_grid as _admit_grid,
+    _finish_copies as _finish_copies,
+    _free_bytes_now as _free_bytes_now,
+    _guard_raster_alloc as _guard_raster_alloc,
+    _note_bounded as _note_bounded,
+    _point_grid_shape as _point_grid_shape,
+    _stable_grid_budget as _stable_grid_budget,
+    _window_side as _window_side,
+    mosaic_fits as mosaic_fits,
+    mosaic_need as mosaic_need,
+    refuse_if_unfit as refuse_if_unfit,
+    window_peak as window_peak,
+)
+from lynceus.processing.raster.chm import (
+    _chm_overlap_plan as _chm_overlap_plan,
+    _chm_peak_need as _chm_peak_need,
+    _chm_refuse as _chm_refuse,
+    compute_chm as compute_chm,
+)
+from lynceus.processing.raster.mosaic import (
+    _finish_halo as _finish_halo,
+    _finish_ops as _finish_ops,
+    _same_grid as _same_grid,
+    dem_mosaic as dem_mosaic,
+    finish_mosaic as finish_mosaic,
+    stack_mosaic as stack_mosaic,
+)
+from lynceus.processing.raster_io import (
+    _GDAL_DTYPE as _GDAL_DTYPE,
+    GTIFF_CREATION as GTIFF_CREATION,
+    _box_hits as _box_hits,
+    _crop_to_valid as _crop_to_valid,
+    _mosaic_plan as _mosaic_plan,
+    _mosaic_source_boxes as _mosaic_source_boxes,
+    _mosaic_valid_box as _mosaic_valid_box,
+    _open_tiled_output as _open_tiled_output,
+    _raster_shape as _raster_shape,
+    _stamp_provenance_tag as _stamp_provenance_tag,
+    _valid_bounds as _valid_bounds,
+    _valid_box_streaming as _valid_box_streaming,
+    align_to_grid as align_to_grid,
+    build_vrt_mosaic as build_vrt_mosaic,
+    load_dem_masked as load_dem_masked,
+    merge_geotiffs as merge_geotiffs,
+    read_geotiff as read_geotiff,
+    read_geotiff_bands as read_geotiff_bands,
+    write_geotiff as write_geotiff,
+)
+from lynceus.processing.terrain_ops import (
+    _horn_gradients as _horn_gradients,
+    aspect_from_dem as aspect_from_dem,
+    curvature_from_dem as curvature_from_dem,
+    fill_holes as fill_holes,
+    hillshade_from_dem as hillshade_from_dem,
+    median_nodata as median_nodata,
+    multidirectional_hillshade_from_dem as multidirectional_hillshade_from_dem,
+    pit_free_canopy as pit_free_canopy,
+    roughness_from_dem as roughness_from_dem,
+    slope_from_dem as slope_from_dem,
+    smooth_nodata as smooth_nodata,
+    tpi_from_dem as tpi_from_dem,
+    tri_from_dem as tri_from_dem,
+)

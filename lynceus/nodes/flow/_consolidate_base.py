@@ -18,13 +18,16 @@ independently.
 
 from __future__ import annotations
 
-import os
-import sqlite3
 from pathlib import Path
 
 from lynceus.nodes._point_source import clean_crs
+from lynceus.nodes.lidar.analysis.grid_metrics import CLASS_SET
 from lynceus.nodes.ports import can_connect, port_metadata
 from lynceus.plugins.registry import manager
+from lynceus.processing.tabular_io import (
+    iter_table_rows as _table_rows,
+    table_headers as _table_headers,
+)
 
 
 def _port_id(port) -> str:
@@ -38,26 +41,6 @@ def _provider_types(task_ctx: dict, iid: str) -> dict[str, list[str]]:
     """Provider instance IDs per output port type for this instance."""
     by_port = task_ctx.get("segment_providers_by_port") or {}
     return dict(by_port.get(iid) or {})
-
-
-def _input_connected(task_ctx: dict, input_type: str) -> bool:
-    """Whether the given input type has a segment provider or a chained path."""
-    iid = str(task_ctx.get("node_iid") or "")
-    for port_id, providers in _provider_types(task_ctx, iid).items():
-        if providers and can_connect(port_id, input_type):
-            return True
-    for key, value in task_ctx.items():
-        if not isinstance(value, str) or not value:
-            continue
-        if not key.endswith("_path"):
-            continue
-        if key.startswith("in"):
-            if _position_type(task_ctx, key) == input_type:
-                return True
-            continue
-        if can_connect(key[:-5], input_type):
-            return True
-    return False
 
 
 def _position_type(task_ctx: dict, key: str) -> str | None:
@@ -109,7 +92,7 @@ def _segment_files(task_ctx: dict, input_type: str) -> list[str]:
                     f"providers {providers}, input {input_type})"
                 )
             continue
-        if not os.path.isfile(found):
+        if not Path(found).is_file():
             raise RuntimeError(f"Consolidation product not found: {found}")
         files.append(found)
     session_dir = task_ctx.get("session_dir") or ""
@@ -119,13 +102,17 @@ def _segment_files(task_ctx: dict, input_type: str) -> list[str]:
         candidate = task_ctx[key]
         if not isinstance(candidate, str) or not candidate:
             continue
-        if not os.path.isfile(candidate):
+        if not Path(candidate).is_file():
             continue
         if not session_dir or not candidate.startswith(str(session_dir)):
             continue
         port_id = key[:-5]
         if key.startswith("in"):
-            port_id = _position_type(task_ctx, key) or port_id
+            port_id = (
+                task_ctx.get(f"{port_id}_type")
+                or _position_type(task_ctx, key)
+                or port_id
+            )
         if not can_connect(port_id, input_type):
             continue
         if candidate not in files:
@@ -140,7 +127,9 @@ def _segment_files(task_ctx: dict, input_type: str) -> list[str]:
 
 def _out_path(task_ctx: dict, session_file: str) -> Path:
     """iid-scoped artifact path so downstream path-by-port resolves it."""
-    node_dir = Path(task_ctx["session_dir"]) / str(task_ctx.get("node_iid") or "")
+    from lynceus.nodes._paths import node_dir_name
+
+    node_dir = Path(task_ctx["session_dir"]) / node_dir_name(task_ctx)
     node_dir.mkdir(parents=True, exist_ok=True)
     return node_dir / session_file
 
@@ -205,7 +194,12 @@ def consolidate_mosaic(
     input_type: str,
     nodata_default: float = -9999.0,
 ) -> dict:
-    """Merge per-segment GeoTIFF mosaics into one (aligned, NODATA preserved)."""
+    """Merge per-segment GeoTIFF mosaics (single- or multi-band) into one."""
+    from lynceus.nodes.raster.ops._merge_base import (
+        _copy_bands_sidecar,
+        _describe,
+        merge_multiband_windowed,
+    )
     from lynceus.processing.raster import finish_mosaic
 
     files = _segment_files(task_ctx, input_type)
@@ -213,12 +207,29 @@ def consolidate_mosaic(
         raise RuntimeError(f"Consolidation has no segment mosaics for {input_type}")
     out = _out_path(task_ctx, session_file)
     nodata = float(task_ctx.get("nodata_value", nodata_default))
-    finish_mosaic(
-        files, str(out), crs=clean_crs(task_ctx.get("crs")), nodata=nodata,
-        metadata=_consolidate_doc(task_ctx, session_file),
-        memory_budget_bytes=task_ctx.get("_raster_grid_memory_budget_bytes"),
-        notes=task_ctx.setdefault("_bounded_notes", []),
-    )
+    info0 = _describe(files[0])
+    crs_out = clean_crs(task_ctx.get("crs")) or info0["crs"] or None
+    meta_doc = _consolidate_doc(task_ctx, session_file)
+    if info0["count"] > 1:
+        merge_multiband_windowed(
+            files,
+            out,
+            crs=crs_out,
+            nodata=nodata,
+            method="first",
+            metadata=meta_doc,
+        )
+    else:
+        finish_mosaic(
+            files,
+            str(out),
+            crs=crs_out,
+            nodata=nodata,
+            metadata=meta_doc,
+            memory_budget_bytes=task_ctx.get("_raster_grid_memory_budget_bytes"),
+            notes=task_ctx.setdefault("_bounded_notes", []),
+        )
+        _copy_bands_sidecar(files, out)
     return _consolidate_payload(out, task_ctx)
 
 
@@ -284,7 +295,7 @@ def consolidate_tables(
                 columns.append(column)
     out = _out_path(task_ctx, session_file)
     total = 0
-    with open(out, "w", newline="", encoding="utf-8") as handle:
+    with out.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=columns,
                                 extrasaction="ignore", delimiter=delimiter)
         writer.writeheader()
@@ -302,84 +313,6 @@ def consolidate_tables(
         {"delimiter": delimiter},
     )
     return _consolidate_payload(out, task_ctx)
-
-
-def _gpkg_dropped_columns(path: str, table: str) -> set[str]:
-    """Non-attribute columns of a GPKG feature table (geometry et al)."""
-    dropped = {"geom", "geometry", "geometrie"}
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    try:
-        try:
-            for row in con.execute(
-                "SELECT column_name FROM gpkg_geometry_columns "
-                'WHERE table_name = ?', (table,)).fetchall():
-                if row[0]:
-                    dropped.add(row[0])
-        except Exception:
-            pass
-    finally:
-        con.close()
-    return dropped
-
-
-def _table_headers(path, delimiter: str = ",") -> list[str]:
-    """Union-able headers of a CSV/GPKG table without reading its rows."""
-    import csv
-
-    from lynceus.processing.chunked_merge import gpkg_first_table
-
-    if str(path).lower().endswith(".gpkg"):
-        table = gpkg_first_table(str(path))
-        if table is None:
-            return []
-        dropped = _gpkg_dropped_columns(str(path), table)
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        try:
-            return [
-                info[1]
-                for info in con.execute(
-                    f'PRAGMA table_info("{table}")').fetchall()
-                if info[1] not in dropped
-            ]
-        finally:
-            con.close()
-    with open(path, newline="", encoding="utf-8-sig") as handle:
-        reader = csv.DictReader(handle, delimiter=delimiter)
-        fields = list(reader.fieldnames or [])
-        for record in reader:
-            for key in record:
-                if key not in fields:
-                    fields.append(key)
-        return fields
-
-
-def _table_rows(path, delimiter: str = ","):
-    """Yield string row dicts (geometry dropped, None as empty)."""
-    import csv
-
-    from lynceus.processing.chunked_merge import gpkg_first_table
-
-    if str(path).lower().endswith(".gpkg"):
-        table = gpkg_first_table(str(path))
-        if table is None:
-            return
-        dropped = _gpkg_dropped_columns(str(path), table)
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        try:
-            con.row_factory = sqlite3.Row
-            cursor = con.execute(f'SELECT * FROM "{table}"')
-            cols = [d[0] for d in cursor.description
-                    if d[0] not in dropped]
-            for record in cursor:
-                yield {k: ("" if record[k] is None else str(record[k]))
-                       for k in cols}
-        finally:
-            con.close()
-        return
-    with open(path, newline="", encoding="utf-8-sig") as handle:
-        reader = csv.DictReader(handle, delimiter=delimiter)
-        for record in reader:
-            yield record
 
 
 def consolidate_grid_metrics(
@@ -444,7 +377,7 @@ def read_segment_partials(path: str):
         if _c not in frame.columns:
             frame[_c] = 0
         frame["__ok_" + _c] = frame[_c].clip(lower=0)
-    for _v in (0, 1, 2, 3, 4, 5, 6, 7, 9, 17, 18):
+    for _v in CLASS_SET:
         _col = f"class_{_v}"
         if _col not in frame.columns:
             frame[_col] = 0
@@ -453,7 +386,7 @@ def read_segment_partials(path: str):
             "ground_count", "noise_count", "i_sum", "i_sumsq", "i_n",
             "first_ret", "last_ret", "i_min", "i_max",
             "__ok_ground_count", "__ok_noise_count", "__ok_i_n",
-            *[f"__ok_class_{v}" for v in (0, 1, 2, 3, 4, 5, 6, 7, 9, 17, 18)]]
+            *[f"__ok_class_{v}" for v in CLASS_SET]]
     return frame[[c for c in keep if c in frame.columns]]
 
 
@@ -476,7 +409,7 @@ SEG_AGG_COLUMNS = {
     "__ok_noise_count": ("int64", "sum"),
     "__ok_i_n": ("int64", "sum"),
     **{f"__ok_class_{v}": ("int64", "sum")
-       for v in (0, 1, 2, 3, 4, 5, 6, 7, 9, 17, 18)},
+       for v in CLASS_SET},
 }
 """Keyed-aggregation spec for segment finals (same reducers as the tile
 spec; raw ``noise_count`` needs no missing detection, only its sum)."""
@@ -502,7 +435,7 @@ def _consolidate_grid_direct(task_ctx, files, frames, session_file,
         merged["__ok_" + _c] = merged[_c].clip(lower=0)
     # Class counts may be absent in older segment files: default to zeros
     # (missing-dim detection still uses ground_count/i_n sentinels).
-    for _v in (0, 1, 2, 3, 4, 5, 6, 7, 9, 17, 18):
+    for _v in CLASS_SET:
         _col = f"class_{_v}"
         if _col not in merged.columns:
             merged[_col] = 0
@@ -558,7 +491,7 @@ def _consolidate_grid_direct(task_ctx, files, frames, session_file,
         "first_raw": _sum("first_ret"),
         "last_raw": _sum("last_ret"),
         "classes": {v: _int_sum(f"class_{v}")
-                    for v in (0, 1, 2, 3, 4, 5, 6, 7, 9, 17, 18)},
+                    for v in CLASS_SET},
         "i_min": _min("i_min"),
         "i_max": _max("i_max"),
     }
@@ -649,7 +582,7 @@ def _consolidate_grid_stream(task_ctx, files, session_file,
             "first_raw": batch["first_ret"].to_numpy(dtype=np.float64),
             "last_raw": batch["last_ret"].to_numpy(dtype=np.float64),
             "classes": {v: batch[f"__ok_class_{v}"].to_numpy(dtype=np.int64)
-                        for v in (0, 1, 2, 3, 4, 5, 6, 7, 9, 17, 18)},
+                        for v in CLASS_SET},
             "i_min": batch["i_min"].to_numpy(dtype=np.float64),
             "i_max": batch["i_max"].to_numpy(dtype=np.float64),
         }
@@ -694,5 +627,152 @@ def _write_consolidate_grid(task_ctx, merged_out, session_file,
         str(out), prov_doc, _segment_node_meta(task_ctx, input_type)
     )
     payload = _consolidate_payload(out, task_ctx)
+    payload["csv"] = csv_path
+    return payload
+
+
+def consolidate_vegetation(
+    task_ctx: dict,
+    *,
+    session_file: str = "grid_vegetation.gpkg",
+    input_type: str = "vector",
+) -> dict:
+    """Merge per-segment vegetation tables exactly by cell key."""
+    import geopandas as gpd
+
+    from lynceus.nodes.lidar.analysis.grid_vegetation import (
+        _veg_polygons,
+        finalize_vegetation_frame,
+        merge_vegetation_frames,
+        merge_vegetation_stream,
+    )
+    from lynceus.processing import provenance
+    from lynceus.processing.chunked_merge import (
+        append_gpkg,
+        init_gpkg,
+        note_streamed,
+        tables_fit,
+    )
+
+    files = _segment_files(task_ctx, input_type)
+    if not files:
+        raise RuntimeError(
+            "Consolidation has no segment tables for grid vegetation"
+        )
+    nodata = float(task_ctx.get("nodata_value", -9999.0))
+    res = float(task_ctx.get("resolution", 1.0))
+    threshold_m = float(task_ctx.get("canopy_threshold_m", 2.0))
+    lai_k = float(task_ctx.get("lai_k", 0.5))
+    lai_max = float(task_ctx.get("lai_max", 8.0))
+    min_points = int(task_ctx.get("min_points_per_cell", 1))
+    if files:
+        meta = _sidecar_meta(files[0])
+        if isinstance(meta.get("nodata"), (int, float)):
+            nodata = float(meta["nodata"])
+        if isinstance(meta.get("grid_size_m"), (int, float)):
+            res = float(meta["grid_size_m"])
+        if isinstance(meta.get("canopy_threshold_m"), (int, float)):
+            threshold_m = float(meta["canopy_threshold_m"])
+        if isinstance(meta.get("lai_k"), (int, float)):
+            lai_k = float(meta["lai_k"])
+        if isinstance(meta.get("lai_max"), (int, float)):
+            lai_max = float(meta["lai_max"])
+        if isinstance(meta.get("min_points_per_cell"), (int, float)):
+            min_points = int(meta["min_points_per_cell"])
+    budget = task_ctx.get("_raster_grid_memory_budget_bytes")
+    if tables_fit([str(p) for p in files], 4.0, budget):
+        frames = []
+        for path in files:
+            frame = gpd.read_file(path)
+            if frame is not None and len(frame) > 0:
+                frames.append(frame)
+        if not frames:
+            raise RuntimeError("Segment tables are empty; nothing to consolidate")
+        merged = merge_vegetation_frames(frames)
+        if merged is None:
+            raise RuntimeError("Segment tables are empty; nothing to consolidate")
+        gids, cols, rows, hists, first_hists, counts = merged
+        finals = finalize_vegetation_frame(
+            gids, cols, rows, hists, first_hists, counts, res, threshold_m,
+            lai_k, nodata, lai_max, min_points,
+        )
+        gdf = gpd.GeoDataFrame(
+            finals, geometry=_veg_polygons(cols, rows, res), crs=frames[0].crs
+        )
+        return _write_vegetation_product(
+            task_ctx, gdf, session_file=session_file, input_type=input_type
+        )
+
+    note_streamed(task_ctx, session_file)
+    peek = None
+    for path in files:
+        peek = _peek_feature(str(path))
+        if peek is not None:
+            break
+    if peek is None:
+        raise RuntimeError("Segment tables are empty; nothing to consolidate")
+    crs = peek.crs
+    stream = merge_vegetation_stream([str(p) for p in files])
+    first = next(stream, None)
+    if first is None:
+        raise RuntimeError("Segment tables are empty; nothing to consolidate")
+    out = _out_path(task_ctx, session_file)
+    csv_path = str(out.with_suffix(".csv"))
+    initialized = False
+    batch = first
+    while True:
+        gids, cols, rows, hists, first_hists, counts = batch
+        finals = finalize_vegetation_frame(
+            gids, cols, rows, hists, first_hists, counts, res, threshold_m,
+            lai_k, nodata, lai_max, min_points,
+        )
+        gdf = gpd.GeoDataFrame(
+            finals, geometry=_veg_polygons(cols, rows, res), crs=crs
+        )
+        if not initialized:
+            init_gpkg(out, gdf)
+            gdf.drop(columns=["geometry"]).to_csv(csv_path, index=False)
+            initialized = True
+        else:
+            gdf.drop(columns=["geometry"]).to_csv(
+                csv_path, mode="a", header=False, index=False
+            )
+        append_gpkg(out, gdf)
+        batch = next(stream, None)
+        if batch is None:
+            break
+
+    prov_doc = _consolidate_doc(task_ctx, session_file)
+    provenance.embed_gpkg_metadata(str(out), prov_doc)
+    provenance.write_sidecar(
+        str(out), prov_doc, _segment_node_meta(task_ctx, input_type)
+    )
+    payload = _consolidate_payload(out, task_ctx)
+    payload["display_name"] = "Grid Vegetation"
+    payload["csv"] = csv_path
+    return payload
+
+
+def _write_vegetation_product(
+    ctx,
+    gdf,
+    *,
+    session_file: str = "grid_vegetation.gpkg",
+    input_type: str = "vector",
+):
+    """Shared product tail: GPKG + CSV twin + provenance + payload."""
+    from lynceus.processing import provenance
+
+    out = _out_path(ctx, session_file)
+    gdf.to_file(str(out), driver="GPKG")
+    csv_path = str(out.with_suffix(".csv"))
+    gdf.drop(columns=["geometry"]).to_csv(csv_path, index=False)
+    prov_doc = _consolidate_doc(ctx, session_file)
+    provenance.embed_gpkg_metadata(str(out), prov_doc)
+    provenance.write_sidecar(
+        str(out), prov_doc, _segment_node_meta(ctx, input_type)
+    )
+    payload = _consolidate_payload(out, ctx)
+    payload["display_name"] = "Grid Vegetation"
     payload["csv"] = csv_path
     return payload

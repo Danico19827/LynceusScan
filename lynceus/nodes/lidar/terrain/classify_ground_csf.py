@@ -20,8 +20,8 @@ PROCESSING_SPECS = {
     "point_cloud_dir": "classified",
     "provides": {"classified": True},
     "output_globs": ("classified/**/*.laz",),
-    # Full-cloud decode retained as x/y/z plus mask and cloth grids.
-    "tile_weight_factor": 1.5,
+    # Full-cloud decode retained as x/y/z (~24 B/pt) plus mask; cloth grid billed separately.
+    "tile_weight_factor": 0.75,
     # Point-grid working set (POINT_GRID_BYTES_PER_CELL): the cloth grid
     # scales with tile AREA at csf_resolution, not with points.
     "grid_bytes_per_cell": 96,
@@ -32,8 +32,9 @@ PROCESSING_SPECS = {
             "default": 0.5,
             "minimum": 0.2,
             "maximum": 2.0,
-            "description": "Cloth grid resolution (meters).",
-            "impact": "Finer cloth follows small features but costs memory and time. Match or halve the point spacing.",
+            "label": "Cloth grid spacing (m)",
+            "description": "Spacing in meters between nodes in the simulated cloth mesh.",
+            "impact": "Smaller values (0.2-0.5 m) follow fine ditches and ridges but take longer and use more memory. Match or halve your typical ground point spacing.",
             "group": "CSF Algorithm",
         },
         "csf_threshold": {
@@ -41,8 +42,9 @@ PROCESSING_SPECS = {
             "default": 0.5,
             "minimum": 0.1,
             "maximum": 2.0,
-            "description": "Maximum cloth-to-point distance for ground (meters).",
-            "impact": "Lower values are stricter (cleaner ground, risk of stripping relief); higher values keep more points as ground.",
+            "label": "Ground distance threshold (m)",
+            "description": "Maximum vertical distance from a point to the settled cloth to count as ground.",
+            "impact": "Lower values (0.2-0.3 m) keep a very clean ground free of low shrubs, while higher values (0.5-1.0 m) preserve micro-relief and noisy drone ground returns.",
             "group": "CSF Algorithm",
         },
         "csf_rigidness": {
@@ -50,8 +52,9 @@ PROCESSING_SPECS = {
             "default": 3,
             "minimum": 1,
             "maximum": 3,
-            "description": "Cloth stiffness: 1 flat, 2 relief, 3 steep.",
-            "impact": "Higher values drape tighter over relief and keep steep ground; lower values bridge small objects better on flat terrain.",
+            "label": "Cloth rigidness (1 flat - 3 steep)",
+            "description": "How stiff the simulated cloth is when wrapping over terrain relief.",
+            "impact": "Use 1 on flat plains to bridge across buildings cleanly, 2 on rolling hills, and 3 (most flexible) on steep slopes and ravines so terrain ridges are not shaved off.",
             "group": "CSF Algorithm",
         },
         "csf_iterations": {
@@ -59,18 +62,22 @@ PROCESSING_SPECS = {
             "default": 1000,
             "minimum": 50,
             "maximum": 3000,
-            "description": "Settling iterations of the cloth simulation.",
-            "impact": "More iterations settle complex scenes better at linear time cost. Rarely needs changing.",
+            "label": "Simulation iterations",
+            "description": "Maximum physics settling steps before extracting the ground surface.",
+            "impact": "More iterations help the cloth settle on complex mountain relief at proportional extra runtime. Rarely needs changing from 500-1000.",
             "group": "CSF Algorithm",
+            "advanced": True,
         },
         "output_class": {
             "type": "int",
             "default": 2,
             "minimum": 1,
             "maximum": 32,
-            "description": "LAS classification code assigned to ground points.",
-            "impact": "Standard value is 2 (ground). Some workflows use different codes (e.g. 8 for ground in combined datasets).",
+            "label": "Output ground class ID",
+            "description": "ASPRS classification number assigned to detected ground points.",
+            "impact": "Standard ASPRS ground is class 2 (expected by DTM and vegetation nodes). Change only for specialized custom workflows.",
             "group": "Output",
+            "advanced": True,
         },
     },
 }
@@ -78,14 +85,6 @@ PROCESSING_SPECS = {
 _FAMILY_ID = "lynceus.nodes.lidar.terrain.classify_ground"
 
 
-def get_config_defaults() -> dict:
-    return {
-        "csf_resolution": 0.5,
-        "csf_threshold": 0.5,
-        "csf_rigidness": 3,
-        "csf_iterations": 1000,
-        "output_class": 2,
-    }
 
 
 def tile_classify_ground_csf(tile: dict, ctx: dict) -> dict:
@@ -93,19 +92,41 @@ def tile_classify_ground_csf(tile: dict, ctx: dict) -> dict:
     from lynceus.nodes.lidar.terrain._classify_base import (
         run_ground_classification,
     )
-    from lynceus.processing.raster import cloth_simulation_filter
+    from lynceus.processing.raster import (
+        cloth_simulation_filter,
+        run_ground_filter_chunked,
+    )
+
+    cell_size = float(ctx.get("csf_resolution", 0.5))
+    thresh = float(ctx.get("csf_threshold", 0.5))
+    rigid = int(ctx.get("csf_rigidness", 3))
+    iters = int(ctx.get("csf_iterations", 1000))
+    budget = ctx.get("_raster_grid_memory_budget_bytes")
+    tid = tile.get("tile_id")
+
+    def _run_block(bx, by, bz):
+        return cloth_simulation_filter(
+            bx,
+            by,
+            bz,
+            cell_size=cell_size,
+            class_threshold=thresh,
+            rigidness=rigid,
+            iterations=iters,
+            memory_budget_bytes=budget,
+            tile_id=tid,
+        )
 
     def mask(x, y, z):
-        return cloth_simulation_filter(
+        return run_ground_filter_chunked(
             x,
             y,
             z,
-            cell_size=float(ctx.get("csf_resolution", 0.5)),
-            class_threshold=float(ctx.get("csf_threshold", 0.5)),
-            rigidness=int(ctx.get("csf_rigidness", 3)),
-            iterations=int(ctx.get("csf_iterations", 1000)),
-            memory_budget_bytes=ctx.get("_raster_grid_memory_budget_bytes"),
-            tile_id=tile.get("tile_id"),
+            cell_size=cell_size,
+            halo_m=max(10.0, 20.0 * cell_size),
+            filter_fn=_run_block,
+            memory_budget_bytes=budget,
+            tile_id=tid,
         )
 
     return run_ground_classification(tile, ctx, mask, node_id=_FAMILY_ID)

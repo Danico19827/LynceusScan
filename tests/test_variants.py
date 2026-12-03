@@ -22,13 +22,13 @@ from lynceus.plugins.registry import PluginManager, manager
 from lynceus.processing.controller import PipelineController
 from lynceus.processing.steps import build_dag, effective_node_caps
 
-FAMILY = "lynceus.nodes.raster.input_raster"
+FAMILY = "lynceus.nodes.raster.ops.terrain_derivatives"
+INPUT_RASTER = "lynceus.nodes.raster.input_raster"
 STATIC_TABLE = "lynceus.nodes.table.input_table"
-DTM_TASK = "barrier_input_raster_dtm"
-CHM_TASK = "barrier_input_raster_chm"
-DTM_MOSAIC = PortType.DTM_MOSAIC
-CHM_MOSAIC = PortType.CHM_MOSAIC
-TABLE_CSV = PortType.TABLE_CSV
+SLOPE_TASK = "barrier_terrain_slope"
+HILL_TASK = "barrier_terrain_hillshade"
+RASTER = PortType.RASTER
+TABLE = PortType.TABLE
 
 
 class VariantDiscoveryTests(unittest.TestCase):
@@ -42,14 +42,26 @@ class VariantDiscoveryTests(unittest.TestCase):
 
     def test_variants_are_discovered_by_key(self) -> None:
         keys = [v["key"] for v in manager.list_variants(FAMILY)]
-        self.assertEqual(keys, ["chm", "dsm", "dtm", "multispectral"])
+        self.assertEqual(
+            keys,
+            [
+                "aspect",
+                "curvature",
+                "hillshade",
+                "multidirectional_hillshade",
+                "roughness",
+                "slope",
+                "tpi",
+                "tri",
+            ],
+        )
         opts = strategy_options(FAMILY)
         self.assertEqual([k for k, _label in opts], keys)
 
-    def test_variant_metadata_includes_target_and_filters(self) -> None:
-        meta = variant_meta(FAMILY, "dtm")
-        self.assertEqual(meta.get("session_file"), "dtm_mosaic.tif")
-        self.assertIn("*.tif", meta.get("file_filters", ""))
+    def test_variant_metadata_includes_strategy_labels(self) -> None:
+        opts = dict(strategy_options(FAMILY))
+        self.assertIn("slope", opts)
+        self.assertIn("hillshade", opts)
 
     def test_unknown_variant_is_empty(self) -> None:
         self.assertEqual(list(manager.list_variants("no.such.family")), [])
@@ -62,28 +74,28 @@ class ResolutionTests(unittest.TestCase):
         self.assertIsNone(current_variant_key(FAMILY, None))
         self.assertIsNone(current_variant_key(FAMILY, {"strategy": "  "}))
         self.assertIsNone(current_variant_key(FAMILY, {"strategy": 7}))
-        self.assertEqual(current_variant_key(FAMILY, {"strategy": "dsm"}), "dsm")
+        self.assertEqual(current_variant_key(FAMILY, {"strategy": "slope"}), "slope")
 
     def test_resolved_ports_follow_strategy(self) -> None:
         self.assertEqual(resolved_ports(FAMILY, None), ((), ()))
-        self.assertEqual(resolved_ports(FAMILY, {"strategy": "dtm"}), ((), (DTM_MOSAIC,)))
-        self.assertEqual(resolved_ports(FAMILY, {"strategy": "chm"}), ((), (CHM_MOSAIC,)))
+        self.assertEqual(resolved_ports(FAMILY, {"strategy": "slope"}), ((RASTER,), (RASTER,)))
+        self.assertEqual(resolved_ports(FAMILY, {"strategy": "hillshade"}), ((RASTER,), (RASTER,)))
 
     def test_non_variant_module_keeps_static_ports(self) -> None:
         inputs, outputs = resolved_ports(STATIC_TABLE, None)
         self.assertEqual(inputs, ())
-        self.assertEqual(outputs, (TABLE_CSV,))
+        self.assertEqual(outputs, (TABLE,))
 
     def test_effective_caps_switch_with_strategy(self) -> None:
         base_caps = effective_node_caps(FAMILY, None)
         self.assertIsNone(base_caps.get("barrier_task"))
-        dtm_caps = effective_node_caps(FAMILY, {"strategy": "dtm"})
-        self.assertEqual(dtm_caps.get("barrier_task").__name__, DTM_TASK)
-        self.assertEqual(dtm_caps.get("session_file"), "dtm_mosaic.tif")
-        self.assertEqual(dtm_caps.get("qml"), {"dtm_mosaic.tif": "dtm"})
-        chm_caps = effective_node_caps(FAMILY, {"strategy": "chm"})
-        self.assertEqual(chm_caps.get("barrier_task").__name__, CHM_TASK)
-        self.assertEqual(chm_caps.get("qml"), {"chm_mosaic.tif": "chm"})
+        slope_caps = effective_node_caps(FAMILY, {"strategy": "slope"})
+        self.assertEqual(slope_caps.get("barrier_task").__name__, SLOPE_TASK)
+        self.assertEqual(slope_caps.get("output_files"), {"raster": "slope.tif"})
+        self.assertEqual(slope_caps.get("qml"), {"slope.tif": "slope"})
+        hill_caps = effective_node_caps(FAMILY, {"strategy": "hillshade"})
+        self.assertEqual(hill_caps.get("barrier_task").__name__, HILL_TASK)
+        self.assertEqual(hill_caps.get("qml"), {"hillshade.tif": "hillshade"})
 
     def test_unrelated_node_keeps_static_caps(self) -> None:
         caps = effective_node_caps(STATIC_TABLE, None)
@@ -96,23 +108,23 @@ class FingerprintTests(unittest.TestCase):
         self.ctrl._modules = {"a": FAMILY, "b": FAMILY}
 
     def test_strategies_define_different_fingerprints(self) -> None:
-        dtm_fps = self.ctrl._node_fingerprints(
-            ["a", "b"], [], {"a": {"strategy": "dtm"}, "b": {"strategy": "dtm"}}, {}
+        slope_fps = self.ctrl._node_fingerprints(
+            ["a", "b"], [], {"a": {"strategy": "slope"}, "b": {"strategy": "slope"}}, {}
         )
         mixed_fps = self.ctrl._node_fingerprints(
-            ["a", "b"], [], {"a": {"strategy": "dtm"}, "b": {"strategy": "chm"}}, {}
+            ["a", "b"], [], {"a": {"strategy": "slope"}, "b": {"strategy": "hillshade"}}, {}
         )
-        self.assertEqual(dtm_fps["a"], dtm_fps["b"])
+        self.assertEqual(slope_fps["a"], slope_fps["b"])
         self.assertNotEqual(mixed_fps["a"], mixed_fps["b"])
 
     def test_module_bundle_globs_follow_variant(self) -> None:
         self.assertEqual(
-            self.ctrl._module_bundle_globs(FAMILY, {"strategy": "dtm"}),
-            ("*/dtm_mosaic.tif",),
+            self.ctrl._module_bundle_globs(FAMILY, {"strategy": "slope"}),
+            ("slope.tif",),
         )
         self.assertEqual(
-            self.ctrl._module_bundle_globs(FAMILY, {"strategy": "chm"}),
-            ("*/chm_mosaic.tif",),
+            self.ctrl._module_bundle_globs(FAMILY, {"strategy": "hillshade"}),
+            ("hillshade.tif",),
         )
         self.assertEqual(self.ctrl._module_bundle_globs(FAMILY, None), ())
 
@@ -122,8 +134,8 @@ class DagTests(unittest.TestCase):
         tasks = build_dag(
             ["a", "b", "chm"],
             [
-                ("a", "b", DTM_MOSAIC, DTM_MOSAIC),
-                ("b", "chm", DTM_MOSAIC, DTM_MOSAIC),
+                ("a", "b", RASTER, RASTER),
+                ("b", "chm", RASTER, RASTER),
             ],
             [],
             {"session_dir": "unused"},
@@ -133,8 +145,8 @@ class DagTests(unittest.TestCase):
                 "chm": "lynceus.nodes.lidar.terrain.generate_chm",
             },
             configs={
-                "a": {"strategy": "dtm"},
-                "b": {"strategy": "dtm"},
+                "a": {"strategy": "slope"},
+                "b": {"strategy": "slope"},
             },
         )
         by_id = {t.task_id: t for t in tasks}
@@ -147,11 +159,11 @@ class DagTests(unittest.TestCase):
 
         tasks = build_dag(
             ["in", "chm"],
-            [("in", "chm", CHM_MOSAIC, CHM_MOSAIC)],
+            [("in", "chm", RASTER, RASTER)],
             [],
             {"session_dir": "unused"},
-            modules={"in": FAMILY, "chm": "lynceus.nodes.lidar.terrain.generate_chm"},
-            configs={"in": {"strategy": "chm"}},
+            modules={"in": INPUT_RASTER, "chm": "lynceus.nodes.lidar.terrain.generate_chm"},
+            configs={},
         )
         chm_task = next(t for t in tasks if t.task_id == "chm|merge")
         # Resolve through the production envelope-unwrapper (barrier args
@@ -159,8 +171,12 @@ class DagTests(unittest.TestCase):
         # a positional shape.
         ctx = _task_ctx(chm_task)
         self.assertEqual(
-            ctx.get("chm_mosaic_path"),
-            r"unused\in\chm_mosaic.tif",
+            ctx.get("raster_path"),
+            r"unused\in\raster.tif",
+        )
+        self.assertEqual(
+            ctx.get("in0_path"),
+            r"unused\in\raster.tif",
         )
 
 
@@ -175,7 +191,7 @@ class RegistryHardeningTests(unittest.TestCase):
         "INPUTS = ()\n"
         "def _outs():\n"
         "    from lynceus.nodes.ports import PortType\n"
-        "    return (PortType.TABLE_CSV,)\n"
+        "    return (PortType.TABLE,)\n"
         "OUTPUTS = _outs()\n"
     )
     VARIANT_SRC = (
@@ -194,7 +210,7 @@ class RegistryHardeningTests(unittest.TestCase):
             self.assertIsNone(before.outputs)  # dynamic: AST cannot read it
             inputs, outputs = mgr.load_ports("test.subcat")
             self.assertEqual(inputs, ())
-            self.assertEqual(outputs, (TABLE_CSV,))
+            self.assertEqual(outputs, (TABLE,))
             after = mgr.node_info("test.subcat")
             self.assertEqual(after.subcategory, "Subgroup")
             self.assertEqual(after.category, "Test")

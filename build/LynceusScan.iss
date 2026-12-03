@@ -11,7 +11,7 @@
 ; NOTE: keep MyAppVersion in sync with lynceus/__init__.py::__version__.
 
 #define MyAppName "LynceusScan"
-#define MyAppVersion "0.1.0b5"
+#define MyAppVersion "0.1.0b6"
 #define MyAppPublisher "Taritolay, Nicolas Daniel"
 #define MyAppURL "https://github.com/Danico19827/LynceusScan"
 #define MyAppExeName "LynceusScan.exe"
@@ -37,6 +37,10 @@ SetupIconFile=..\assets\icon.ico
 WizardImageFile=..\assets\wizard_image.png
 WizardSmallImageFile=..\assets\wizard_small.png
 UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayName={#MyAppName}
+VersionInfoVersion=0.1.0.6
+CloseApplications=yes
+RestartApplications=no
 DisableProgramGroupPage=yes
 
 [Languages]

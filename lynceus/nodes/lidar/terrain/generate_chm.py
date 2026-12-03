@@ -9,44 +9,53 @@ and height clipping, writes CHM mosaic.
 from __future__ import annotations
 
 from lynceus.nodes._point_source import clean_crs
-from lynceus.nodes.ports import PortType
+from lynceus.nodes.ports import PortDef, PortType
 
 NODE_ID = "lynceus.nodes.lidar.terrain.generate_chm"
 NODE_NAME = "Generate CHM"
-NODE_CATEGORY = "LiDAR"
+NODE_CATEGORY = "Geospatial/LiDAR"
 
 NODE_SUBCATEGORY = "Terrain"
 
 NODE_DESCRIPTION = (
     "<b>Generate CHM</b> -- Canopy Height Model<br><br>"
-    "Computes vegetation height by subtracting DTM from DSM: "
-    "<code>CHM = DSM - DTM</code>. Only cells where both models have valid "
-    "data are computed; the rest remain NODATA.<br><br>"
-    "<b>Process:</b> The DTM and DSM mosaics are aligned by their overlapping "
-    "bounds, then subtracted. Heights are clamped to [min, max] range, "
-    "and optional Gaussian smoothing reduces noise in the canopy surface. "
-    "An optional pit-free composite fills small pits for tree work.<br><br>"
-    "<b>Tips:</b> Increase <i>smooth sigma</i> for smoother canopy surfaces in "
-    "forestry analysis. Lower it for individual tree crown detection. "
-    "Adjust <i>max height</i> if processing very tall vegetation (e.g. "
-    "tropical forests with trees over 60m)."
+    "Computes height above ground for trees, shrubs, and buildings by "
+    "subtracting the bare-earth terrain model (DTM) from the top-surface "
+    "model (DSM): <code>CHM = DSM - DTM</code>.<br><br>"
+    "<b>How it works:</b> Aligns both rasters pixel by pixel, calculates their "
+    "height difference, removes unrealistic negatives or spikes, and optionally "
+    "applies canopy smoothing or pit filling for tree-crown delineation.<br><br>"
+    "<b>Tips:</b> Make sure <i>DTM</i> connects to the ground model and "
+    "<i>DSM</i> to the surface model (swapping them produces negative heights). "
+    "Enable <i>Pit-free canopy fill</i> when counting individual tree crowns."
 )
 
-INPUTS = (PortType.DTM_MOSAIC, PortType.DSM_MOSAIC)
-OUTPUTS = (PortType.CHM_MOSAIC,)
+INPUTS = (PortDef(PortType.RASTER, "DTM"), PortDef(PortType.RASTER, "DSM"))
+OUTPUTS = (PortType.RASTER,)
 
 PROCESSING_SPECS = {
     "barrier_task": "barrier_generate_chm",
-    "input_ports": ("dtm_mosaic", "dsm_mosaic"),
-    "output_files": {"chm_mosaic": "chm_mosaic.tif"},
-    "output_port": "chm_mosaic",
+    "input_ports": ("raster", "raster"),
+    "output_files": {"raster": "chm_mosaic.tif"},
+    "output_port": "raster",
     "qml": {"chm_mosaic.tif": "chm"},
     "config_schema": {
+        "max_height_m": {
+            "type": "float",
+            "default": 60.0,
+            "minimum": 5.0,
+            "maximum": 200.0,
+            "label": "Maximum height cap (m)",
+            "description": "Upper limit in meters; taller values are clamped to cut stray aerial outliers.",
+            "impact": "Raise to 80-120 m in tropical tall-canopy forests or areas with towers; lower to filter out high birds or noise spikes.",
+            "group": "Height Range",
+        },
         "smooth_enabled": {
             "type": "bool",
             "default": True,
-            "description": "Enable Gaussian smoothing on the CHM surface.",
-            "impact": "Smooths noise from DTM/DSM subtraction artifacts. Disable for maximum canopy detail.",
+            "label": "Smooth canopy surface",
+            "description": "Applies Gaussian smoothing to reduce subtraction noise between DTM and DSM.",
+            "impact": "Helps crown-detection tools find clean treetop peaks instead of fragmented foliage spikes. Disable for completely unsmoothed heights.",
             "group": "Smoothing",
         },
         "smooth_sigma": {
@@ -54,27 +63,48 @@ PROCESSING_SPECS = {
             "default": 0.5,
             "minimum": 0.0,
             "maximum": 3.0,
-            "description": "Sigma (radius) of the Gaussian smoothing filter in grid cells.",
-            "impact": "Higher values produce a smoother canopy surface, useful for area-based forestry metrics. Lower values preserve individual tree crown shapes for crown delineation.",
+            "label": "Smoothing radius (cells)",
+            "description": "Smoothing strength measured in grid cells (0 = no smoothing).",
+            "impact": "Keep low (0.4-0.6) to preserve individual tree crowns; raise slightly for broad stand-level visualization.",
+            "group": "Smoothing",
+            "visible_when": {"smooth_enabled": True},
+        },
+        "pit_free": {
+            "type": "bool",
+            "default": False,
+            "label": "Pit-free canopy fill",
+            "description": "Fills narrow holes inside tree crowns where laser pulses penetrated straight through.",
+            "impact": "Produces fuller, cleaner crowns for automatic tree counting and forestry extensions, though edges may read slightly higher.",
             "group": "Smoothing",
         },
-        "max_height_m": {
-            "type": "float",
-            "default": 60.0,
-            "minimum": 5.0,
-            "maximum": 200.0,
-            "description": "Maximum vegetation height cap in meters.",
-            "impact": "Heights above this value are clipped. Set higher for tall species (e.g. 80m for tropical canopy). Lower values act as an outlier filter for erroneous DSM peaks.",
-            "group": "Clip",
+        "fill_gaps": {
+            "type": "bool",
+            "default": False,
+            "label": "Fill small empty cells",
+            "description": "Fills isolated empty pixels left by minor mismatches between DTM and DSM coverage.",
+            "impact": "Helpful on partial-overlap scans. Keep disabled if empty areas represent real missing survey data or water.",
+            "group": "Post-Processing",
         },
         "min_height_m": {
             "type": "float",
             "default": 0.0,
             "minimum": -5.0,
             "maximum": 5.0,
-            "description": "Minimum vegetation height threshold in meters.",
-            "impact": "Values below this are set to zero. A small negative value (e.g. -0.5) accounts for slight DTM/DSM misalignment. Set to 0 for strict positive-only heights.",
-            "group": "Clip",
+            "label": "Minimum height floor (m)",
+            "description": "Lowest height kept; smaller differences clamp up to this value.",
+            "impact": "Default 0.0 turns tiny negative subtraction residuals into 0 m bare ground. Set slightly negative only to inspect DTM/DSM alignment errors.",
+            "group": "Height Range",
+            "advanced": True,
+        },
+        "output_resolution": {
+            "type": "float",
+            "default": 0.0,
+            "minimum": 0.0,
+            "maximum": 50.0,
+            "label": "Output cell size override (m)",
+            "description": "Optional resampling cell size in meters (0 = match the input rasters automatically).",
+            "impact": "Leave at 0 to keep the native input resolution without unnecessary resampling blur.",
+            "group": "Output",
             "advanced": True,
         },
         "nodata_value": {
@@ -82,40 +112,43 @@ PROCESSING_SPECS = {
             "default": -9999.0,
             "minimum": -99999.0,
             "maximum": 99999.0,
-            "description": "Value written to cells with no data in the GeoTIFF.",
-            "impact": "Should match the convention of your GIS software. Almost always -9999.0.",
+            "label": "Empty-cell value (NoData)",
+            "description": "Numeric code written where either DTM or DSM has no valid data.",
+            "impact": "Standard GIS convention is -9999.0. Change only to match an external specification.",
             "group": "Advanced",
             "advanced": True,
-        },
-        "fill_gaps": {
-            "type": "bool",
-            "default": False,
-            "description": "Fill small NODATA gaps in the CHM using nearest-neighbor interpolation.",
-            "impact": "When enabled, isolated NODATA cells surrounded by valid data are filled. Useful for smoothing DTM/DSM misalignment artifacts. Disable if gaps represent real no-data areas.",
-            "group": "Post-Processing",
-        },
-        "pit_free": {
-            "type": "bool",
-            "default": False,
-            "description": "Fill canopy pits with a multi-resolution maximum composite.",
-            "impact": "Mosaic-level approximation of the Khosravipour pit-free CHM: removes small pits from penetrating returns for cleaner tree crowns. Slightly raises crown edges; keep off for precise height measurements. Only affects the DSM side.",
-            "group": "Smoothing",
-        },
-        "output_resolution": {
-            "type": "float",
-            "default": 0.0,
-            "minimum": 0.0,
-            "maximum": 50.0,
-            "description": "Override output resolution (0 = use input resolution).",
-            "impact": "Resample the CHM to a different grid size. 0 keeps the native DTM/DSM resolution. Useful for standardizing outputs across projects.",
-            "group": "Output",
         },
     },
 }
 
 
-def get_config_defaults() -> dict:
-    return {k: v["default"] for k, v in PROCESSING_SPECS["config_schema"].items()}
+
+
+def _provenance_node_id(path) -> str:
+    """Return the producing node_id embedded in a GeoTIFF provenance tag, or ''."""
+    import json
+    import rasterio
+
+    try:
+        with rasterio.open(str(path)) as ds:
+            raw = (ds.tags() or {}).get("lynceus_provenance", "")
+        if not raw:
+            return ""
+        doc = json.loads(raw)
+        return str((doc.get("node") or {}).get("node_id") or "")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return ""
+
+
+def _inversion_warning(valid: int, neg: int, mean_diff: float) -> str | None:
+    """Return a warning when almost all DSM cells sit well below DTM."""
+    if valid >= 100 and (neg / valid) >= 0.85 and mean_diff < -0.5:
+        return (
+            f"DSM is below DTM across {100.0 * neg / valid:.0f}% of valid cells "
+            f"(mean Δ = {mean_diff:.2f} m); check whether the DTM and DSM inputs "
+            "on Generate CHM are swapped."
+        )
+    return None
 
 
 def barrier_generate_chm(ctx: dict) -> dict:
@@ -139,10 +172,45 @@ def barrier_generate_chm(ctx: dict) -> dict:
     from lynceus.nodes._paths import scoped_file
 
     session = Path(ctx["session_dir"])
-    dtm = Path(ctx.get("dtm_mosaic_path", str(session / "dtm_mosaic.tif")))
-    dsm = Path(ctx.get("dsm_mosaic_path", str(session / "dsm_mosaic.tif")))
+    dtm = Path(
+        ctx.get("dtm_mosaic_path")
+        or ctx.get("in0_path")
+        or str(session / "dtm_mosaic.tif")
+    )
+    dsm = Path(
+        ctx.get("dsm_mosaic_path")
+        or ctx.get("in1_path")
+        or str(session / "dsm_mosaic.tif")
+    )
     if not dtm.exists() or not dsm.exists():
         raise RuntimeError("CHM requires both DTM and DSM mosaics")
+    try:
+        same_file = dtm.resolve() == dsm.resolve()
+    except OSError:
+        same_file = str(dtm) == str(dsm)
+    if same_file:
+        raise RuntimeError(
+            "Generate CHM received the same raster on both DTM and DSM inputs. "
+            "Connect a DTM to the DTM port and a DSM to the DSM port."
+        )
+    dtm_src_node = _provenance_node_id(dtm)
+    dsm_src_node = _provenance_node_id(dsm)
+    swapped_prov = (
+        dtm_src_node == "lynceus.nodes.lidar.terrain.generate_dsm"
+        and dsm_src_node == "lynceus.nodes.lidar.terrain.generate_dtm"
+    )
+    swapped_names = (
+        not dtm_src_node
+        and not dsm_src_node
+        and dtm.name.lower() == "dsm_mosaic.tif"
+        and dsm.name.lower() == "dtm_mosaic.tif"
+    )
+    if swapped_prov or swapped_names:
+        raise RuntimeError(
+            "DTM and DSM inputs are swapped on Generate CHM "
+            "(Generate DSM is connected to DTM and Generate DTM is connected to DSM). "
+            "Swap the two input connections."
+        )
     out_path = scoped_file(ctx, "chm_mosaic.tif")
     nodata = ctx.get("nodata_value", -9999.0)
     budget = ctx.get("_raster_grid_memory_budget_bytes")
@@ -181,6 +249,7 @@ def barrier_generate_chm(ctx: dict) -> dict:
         # before its own reads with the same plan (no re-streaming).
         _chm_refuse(plan, [dtm, dsm], budget, smooth_on,
                     out_res > 0, pit_free)
+        inv_stats: dict = {}
         if pit_free:
             from lynceus.processing.raster import pit_free_canopy
 
@@ -200,6 +269,7 @@ def barrier_generate_chm(ctx: dict) -> dict:
                 dsm_arr=dsm_arr, dsm_transform=dsm_transform,
                 memory_budget_bytes=budget,
                 _overlap_plan=plan,
+                stats=inv_stats,
             )
         else:
             compute_chm(
@@ -212,6 +282,7 @@ def barrier_generate_chm(ctx: dict) -> dict:
                 metadata=prov_doc,
                 memory_budget_bytes=budget,
                 _overlap_plan=plan,
+                stats=inv_stats,
             )
 
         # Optional gap filling (native resolution: one-cell gaps by default).
@@ -246,7 +317,17 @@ def barrier_generate_chm(ctx: dict) -> dict:
                         source=rasterio.band(src, 1),
                         destination=rasterio.band(dst, 1),
                     )
-        return {"file": out_path, "kind": "CHM", "node": NODE_ID}
+        payload = {"file": out_path, "kind": "CHM", "node": NODE_ID}
+        warn = _inversion_warning(
+            inv_stats.get("valid", 0),
+            inv_stats.get("neg", 0),
+            inv_stats.get("mean_diff", 0.0),
+        )
+        if warn:
+            payload["warnings"] = [warn]
+        return payload
+
+    import threading
 
     from lynceus.processing.raster import (
         _chm_overlap_plan,
@@ -280,25 +361,52 @@ def barrier_generate_chm(ctx: dict) -> dict:
 
     res = abs(float(_raster_shape(dtm)[2].a))
     halo = (int(4.0 * sigma) + 1 if sigma > 0 else 0) + (1 if fill_gap else 0)
+    stream_stats = {"valid": 0, "neg": 0, "sum_diff": 0.0}
+    stats_lock = threading.Lock()
 
     def chm_op(wins, info):
         nd = info["nodata"]
         dtm_w, dsm_w = (np.asarray(w, dtype=np.float32) for w in wins)
         both = (dtm_w != nd) & (dsm_w != nd)
         chm = np.full(dtm_w.shape, nd, dtype=np.float32)
-        if both.any():
-            vals = dsm_w[both] - dtm_w[both]
-            chm[both] = np.clip(vals, min_h, max_h)
+        if not both.any():
+            return chm
+        vals = dsm_w[both] - dtm_w[both]
+        valid_n = int(vals.size)
+        neg_n = int((vals < -0.5).sum())
+        sum_d = float(vals.sum())
+        with stats_lock:
+            stream_stats["valid"] += valid_n
+            stream_stats["neg"] += neg_n
+            stream_stats["sum_diff"] += sum_d
+        chm[both] = np.clip(vals, min_h, max_h)
         if sigma > 0:
             chm = smooth_nodata(chm, sigma, nd)
         if fill_gap:
             chm = fill_holes(chm, res, res, nd)
         return chm
 
+    occ_dtm = plan.get("dtm_occ")
+    occ_dsm = plan.get("dsm_occ")
+    occ_sets = [occ_dtm, occ_dsm] if (occ_dtm is not None and occ_dsm is not None) else None
     stack_mosaic(
         [dtm, dsm], out_path, op=chm_op, halo_cells=halo,
         extent="intersection", nodata=nodata, metadata=prov_doc,
         memory_budget_bytes=budget,
         notes=ctx.setdefault("_bounded_notes", []),
+        valid_boxes=[plan.get("dtm_box"), plan.get("dsm_box")],
+        occ_sets=occ_sets,
+        occ_block=plan.get("occ_block", 1024),
+        skip_void=True,
+        parallel_op=True,
     )
-    return {"file": out_path, "kind": "CHM", "node": NODE_ID}
+    payload = {"file": out_path, "kind": "CHM", "node": NODE_ID}
+    if stream_stats["valid"] > 0:
+        warn = _inversion_warning(
+            stream_stats["valid"],
+            stream_stats["neg"],
+            stream_stats["sum_diff"] / stream_stats["valid"],
+        )
+        if warn:
+            payload["warnings"] = [warn]
+    return payload

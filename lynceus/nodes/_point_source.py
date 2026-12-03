@@ -68,22 +68,56 @@ def quality_mask(record) -> np.ndarray | None:
     return ~np.asarray(record.withheld, dtype=bool)
 
 
-def bilinear_dtm_reference(xs, ys, dtm_path: str, owner: str = ""):
+DATUM_POLICIES = ("drop", "keep")
+"""Missing-datum policies shared by Normalize/Denormalize Heights.
+
+``drop`` removes the points from the transformed stream (the standard:
+absolute elevations must never travel as heights). ``keep`` preserves
+them with their incoming Z and warns explicitly, an opt-in for exports.
+"""
+
+
+_DATUM_BLOCK = 1_048_576
+"""Points sampled per block by :func:`dtm_datum_reference`.
+
+The index arithmetic (fractional positions, integer cells, gathers) runs
+over a block, never over the whole tile: a 280M-point tile used to need
+several 2.1 GiB ``int64`` temporaries just to place the samples, and
+those were what actually blew the run up. Only ``ref``/``filled`` scale
+with the tile, and they are the result.
+"""
+
+
+def dtm_datum_reference(
+    xs, ys, dtm_path: str, owner: str = "", fill_m: float = 0.0
+):
     """Sample a DTM mosaic with bilinear interpolation.
 
-    Returns a float64 array aligned with ``xs``/``ys`` with NaN where any
-    of the 4 interpolation corners falls outside coverage or on NODATA.
+    Returns ``(ref, filled)``: ``ref`` is a float64 array aligned with
+    ``xs``/``ys`` with NaN where any of the 4 interpolation corners falls
+    outside coverage or has no data; ``filled`` marks the points whose
+    datum exists only because the NODATA gap fill reached them.
+
     Bilinear (not nearest-cell) because nearest stairsteps slopes by up
     to half a cell. GeoTIFF cells are pixel-is-area (value at the
     center), so the fractional position subtracts half a cell. The read
-    is windowed to the point extent plus one cell: tile-bounded memory
-    no matter the mosaic size. Shared by Normalize/Denormalize Heights.
+    is windowed to the point extent plus one cell (plus the fill radius)
+    and the sampling runs in blocks of ``_DATUM_BLOCK`` points: memory is
+    bounded by the window plus the output, not by the tile's per-point
+    index arrays. Shared by Normalize/Denormalize Heights.
+
+    ``fill_m`` extends NODATA cells from the nearest valid one up to that
+    distance (the same rule the DTM producer applies to its holes) so the
+    bilinear edge ring and small gaps still have a datum. It never
+    extrapolates outside the raster and 0 keeps the DTM exactly as
+    written.
     """
     xs = np.asarray(xs, dtype=np.float64)
     ys = np.asarray(ys, dtype=np.float64)
     ref = np.full(xs.shape, np.nan)
+    filled = np.zeros(xs.shape, dtype=bool)
     if xs.size == 0:
-        return ref
+        return ref, filled
     tag = f"{owner}: " if owner else ""
     try:
         import rasterio
@@ -99,54 +133,190 @@ def bilinear_dtm_reference(xs, ys, dtm_path: str, owner: str = ""):
                 raise RuntimeError(f"{tag}rotated DTM unsupported")
             nodata = src.nodata
             height, width = src.shape
-            cols_f = (xs - tr.c) / tr.a - 0.5
-            if tr.e > 0:
-                rows_f = (ys - tr.f) / tr.e - 0.5
-            else:
-                rows_f = (tr.f - ys) / (-tr.e) - 0.5
-            x0 = np.floor(cols_f).astype(np.int64)
-            y0 = np.floor(rows_f).astype(np.int64)
-            c0 = max(int(x0.min()), 0)
-            r0 = max(int(y0.min()), 0)
-            c1 = min(int(x0.max()) + 1, width - 1)
-            r1 = min(int(y0.max()) + 1, height - 1)
+
+            def cell_positions(lo: int, hi: int):
+                """Fractional (col, row) cell positions for points[lo:hi]."""
+                cols_f = (xs[lo:hi] - tr.c) / tr.a - 0.5
+                if tr.e > 0:
+                    rows_f = (ys[lo:hi] - tr.f) / tr.e - 0.5
+                else:
+                    rows_f = (tr.f - ys[lo:hi]) / (-tr.e) - 0.5
+                return cols_f, rows_f
+
+            # Pass 1 -- window from the point extent. The min/max scan is
+            # blocked too: the whole-tile floor() used to allocate int64
+            # arrays for every point.
+            c_min = r_min = None
+            c_max = r_max = None
+            for lo in range(0, xs.size, _DATUM_BLOCK):
+                cols_f, rows_f = cell_positions(lo, lo + _DATUM_BLOCK)
+                x0 = np.floor(cols_f)
+                y0 = np.floor(rows_f)
+                c_lo, c_hi = int(x0.min()), int(x0.max())
+                r_lo, r_hi = int(y0.min()), int(y0.max())
+                c_min = c_lo if c_min is None else min(c_min, c_lo)
+                c_max = c_hi if c_max is None else max(c_max, c_hi)
+                r_min = r_lo if r_min is None else min(r_min, r_lo)
+                r_max = r_hi if r_max is None else max(r_max, r_hi)
+            # The fill must reach valid cells just outside the point
+            # extent, so the read window grows by the radius in cells.
+            res = max(abs(tr.a), abs(tr.e))
+            margin = 0
+            if fill_m > 0 and res > 0:
+                margin = int(np.ceil(float(fill_m) / res))
+            c0 = max(c_min - margin, 0)
+            r0 = max(r_min - margin, 0)
+            c1 = min(c_max + 1 + margin, width - 1)
+            r1 = min(r_max + 1 + margin, height - 1)
             if c1 < c0 or r1 < r0:
-                return ref
+                return ref, filled
             band = src.read(
                 1, window=Window(c0, r0, c1 - c0 + 1, r1 - r0 + 1)
             ).astype(np.float64)
-            lx = x0 - c0
-            ly = y0 - r0
-            fx = cols_f - x0
-            fy = rows_f - y0
-            ok = (
-                (lx >= 0) & (lx + 1 < band.shape[1])
-                & (ly >= 0) & (ly + 1 < band.shape[0])
-            )
-            if not ok.any():
-                return ref
-            idx = np.flatnonzero(ok)
-            v00 = band[ly[idx], lx[idx]]
-            v10 = band[ly[idx], lx[idx] + 1]
-            v01 = band[ly[idx] + 1, lx[idx]]
-            v11 = band[ly[idx] + 1, lx[idx] + 1]
-            corners = np.stack((v00, v10, v01, v11))
-            if nodata is not None:
-                good = np.all(corners != float(nodata), axis=0)
-            else:
-                good = np.ones(idx.size, dtype=bool)
-            fx_i, fy_i = fx[idx][good], fy[idx][good]
-            ref[idx[good]] = (
-                v00[good] * (1 - fx_i) * (1 - fy_i)
-                + v10[good] * fx_i * (1 - fy_i)
-                + v01[good] * (1 - fx_i) * fy_i
-                + v11[good] * fx_i * fy_i
-            )
+            valid = np.isfinite(band)
+            if nodata is not None and np.isfinite(float(nodata)):
+                valid &= band != float(nodata)
+            band[~valid] = np.nan
+            recovered = np.zeros(band.shape, dtype=bool)
+            if fill_m > 0 and not valid.all() and valid.any():
+                from lynceus.processing.raster import fill_holes
+
+                band = fill_holes(
+                    band, res, float(fill_m), nodata=np.nan, valid=valid
+                )
+                recovered = np.isfinite(band) & ~valid
+                valid = np.isfinite(band)
+            # Pass 2 -- bilinear sample, block by block.
+            rows_band, cols_band = band.shape
+            for lo in range(0, xs.size, _DATUM_BLOCK):
+                cols_f, rows_f = cell_positions(lo, lo + _DATUM_BLOCK)
+                x0 = np.floor(cols_f)
+                y0 = np.floor(rows_f)
+                fx = cols_f - x0
+                fy = rows_f - y0
+                ax_all = x0.astype(np.int64) - c0
+                ay_all = y0.astype(np.int64) - r0
+                ok = (
+                    (ax_all >= 0) & (ax_all + 1 < cols_band)
+                    & (ay_all >= 0) & (ay_all + 1 < rows_band)
+                )
+                if not ok.any():
+                    continue
+                idx = np.flatnonzero(ok)
+                ax = ax_all[idx]
+                ay = ay_all[idx]
+                bx = ax + 1
+                by = ay + 1
+                good = (
+                    valid[ay, ax] & valid[ay, bx]
+                    & valid[by, ax] & valid[by, bx]
+                )
+                if not good.any():
+                    continue
+                hit = idx[good]
+                ax, ay = ax[good], ay[good]
+                bx, by = bx[good], by[good]
+                fx_i, fy_i = fx[hit], fy[hit]
+                v00 = band[ay, ax]
+                v10 = band[ay, bx]
+                v01 = band[by, ax]
+                v11 = band[by, bx]
+                ref[lo + hit] = (
+                    v00 * (1 - fx_i) * (1 - fy_i)
+                    + v10 * fx_i * (1 - fy_i)
+                    + v01 * (1 - fx_i) * fy_i
+                    + v11 * fx_i * fy_i
+                )
+                if recovered.any():
+                    filled[lo + hit] = (
+                        recovered[ay, ax] | recovered[ay, bx]
+                        | recovered[by, ax] | recovered[by, bx]
+                    )
     except RuntimeError:
         raise
     except Exception as exc:
         raise RuntimeError(f"{tag}DTM sampling failed ({exc})") from exc
+    return ref, filled
+
+
+def bilinear_dtm_reference(xs, ys, dtm_path: str, owner: str = ""):
+    """Datum-only view of :func:`dtm_datum_reference` (no gap fill).
+
+    Kept for callers that only need the sampled surface (vegetation
+    metrics, ABA): the DTM travels exactly as written.
+    """
+    ref, _filled = dtm_datum_reference(xs, ys, dtm_path, owner)
     return ref
+
+
+def apply_ground_datum(
+    record,
+    ref,
+    *,
+    mode: str,
+    policy: str,
+    filled=None,
+    owner: str = "",
+) -> dict:
+    """Shift Z by the ground datum and resolve the points that lack one.
+
+    ``mode`` is ``"normalize"`` (Z - datum) or ``"denormalize"`` (Z +
+    datum). Points whose datum is not finite follow ``policy``: ``drop``
+    removes them from the transformed stream, ``keep`` preserves their
+    incoming Z with an explicit warning.
+
+    Returns ``keep`` (boolean mask the caller applies to the cloud, or
+    ``None`` when no point is dropped), ``counters`` for the payload and
+    the engine-side ``warnings``.
+    """
+    if mode not in ("normalize", "denormalize"):
+        raise ValueError(f"unknown datum mode {mode!r}")
+    if policy not in DATUM_POLICIES:
+        raise ValueError(
+            f"unknown datum policy {policy!r} "
+            f"(expected {' or '.join(DATUM_POLICIES)})"
+        )
+    z = np.asarray(record.z, dtype=np.float64)
+    datum = np.asarray(ref, dtype=np.float64)
+    has_datum = np.isfinite(datum)
+    sign = -1.0 if mode == "normalize" else 1.0
+    if has_datum.any():
+        # Apply the shift block by block: ``z[has_datum]`` over a 280M-point
+        # tile copies the selected Z and datum three times (~5 GiB extra)
+        # before writing back, while the arithmetic is purely elementwise.
+        for lo in range(0, z.size, _DATUM_BLOCK):
+            mask = has_datum[lo:lo + _DATUM_BLOCK]
+            if not mask.any():
+                continue
+            block = z[lo:lo + _DATUM_BLOCK]
+            datum_block = datum[lo:lo + _DATUM_BLOCK]
+            block[mask] = block[mask] + sign * datum_block[mask]
+        record.z = z
+    missing = int((~has_datum).sum())
+    recovered = 0
+    if filled is not None:
+        recovered = int((np.asarray(filled, dtype=bool) & has_datum).sum())
+    tag = f"{owner}: " if owner else ""
+    counters = {
+        "normalized" if mode == "normalize" else "restored": int(
+            has_datum.sum()
+        ),
+        "dropped_no_datum": missing if policy == "drop" else 0,
+        "kept_no_datum": missing if policy == "keep" else 0,
+        "filled": recovered,
+    }
+    warnings = []
+    if missing and policy == "drop":
+        warnings.append(
+            f"{tag}{missing} points without ground datum dropped"
+        )
+    elif missing:
+        warnings.append(
+            f"{tag}{missing} points without ground datum kept with their "
+            "incoming Z (not heights above ground)"
+        )
+    keep = has_datum if (policy == "drop" and missing) else None
+    return {"keep": keep, "counters": counters, "warnings": warnings}
 
 
 def point_src(tile: dict, ctx: dict) -> str:
@@ -394,3 +564,188 @@ def run_clean(
                 f"points retagged as {int(cls_value)}"
             ]
     return result
+
+
+DATUM_CONFIG_SCHEMA = {
+    "datum_policy": {
+        "type": "str",
+        "default": "drop",
+        "label": "Points outside DTM coverage",
+        "options": [
+            ("Drop points without ground reference (safe)", "drop"),
+            ("Keep un-normalized points with original Z", "keep"),
+        ],
+        "option_hints": {
+            "drop": "Safest option: excludes edge points lacking a DTM height so absolute meters never disguise themselves as height above ground.",
+            "keep": "Keeps every point in the file; points missing DTM coverage remain in raw elevation with a warning.",
+        },
+        "description": "What happens to points falling on empty (NoData) pixels or outside the wired DTM.",
+        "impact": "Keep set to Drop when computing forestry metrics or canopy heights so un-normalized points do not skew percentiles.",
+        "group": "Missing Ground Reference",
+    },
+    "datum_fill_m": {
+        "type": "float",
+        "default": 0.0,
+        "minimum": 0.0,
+        "maximum": 50.0,
+        "label": "DTM edge tolerance (m)",
+        "description": "Distance in meters to borrow ground height from the nearest valid DTM cell across tiny raster holes.",
+        "impact": "Setting 0.5-1.5 m helps recover points along diagonal edges; large values invent flat ground inside real voids and flatten hillside heights.",
+        "group": "Missing Ground Reference",
+        "advanced": True,
+    },
+}
+
+
+def run_height_datum(
+    tile: dict,
+    ctx: dict,
+    *,
+    node_id: str,
+    folder: str,
+    mode: str,
+    missing_dtm_hint: str,
+) -> dict:
+    """Shared tile runner for Normalize Heights and Denormalize Heights."""
+    out_path = clean_out_path(tile, ctx, folder)
+    if Path(out_path).exists():
+        return {"tile_id": tile["tile_id"], "node": node_id, "output": out_path}
+
+    dtm_path = (
+        ctx.get("dtm_mosaic_path")
+        or ctx.get("in1_path")
+        or ctx.get("raster_path")
+        or ""
+    )
+    if not dtm_path or not Path(dtm_path).is_file():
+        raise RuntimeError(
+            f"{node_id}: DTM product missing at {dtm_path!r}; {missing_dtm_hint}"
+        )
+
+    prov_doc = provenance.build_provenance(ctx, Path(out_path).name)
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    src = point_src(tile, ctx)
+    cloud, header, scales, offsets = read_cloud(src)
+    if cloud.shape[0] == 0:
+        _copy_with_sidecar(src, out_path, prov_doc)
+        return {
+            "tile_id": tile["tile_id"],
+            "node": node_id,
+            "output": out_path,
+            "warnings": [
+                f"{tile['tile_id']}: no points in source; empty tile written"
+            ],
+        }
+    record = laspy.ScaleAwarePointRecord(
+        cloud, header.point_format, scales=scales, offsets=offsets
+    )
+    x = np.asarray(record.x, dtype=np.float64)
+    y = np.asarray(record.y, dtype=np.float64)
+
+    ref, filled = dtm_datum_reference(
+        x,
+        y,
+        str(dtm_path),
+        node_id,
+        fill_m=float(ctx.get("datum_fill_m", 0.0) or 0.0),
+    )
+    vendor = quality_mask(record)
+    withheld = 0 if vendor is None else int((~vendor).sum())
+    applied = apply_ground_datum(
+        record,
+        ref,
+        mode=mode,
+        policy=str(ctx.get("datum_policy", "drop")),
+        filled=filled,
+        owner=tile["tile_id"],
+    )
+    out_cloud = cloud if applied["keep"] is None else cloud[applied["keep"]]
+    result = {
+        "tile_id": tile["tile_id"],
+        "node": node_id,
+        "output": out_path,
+        **applied["counters"],
+        "withheld": withheld,
+    }
+    if applied["warnings"]:
+        result["warnings"] = applied["warnings"]
+    write_clean_laz(
+        out_path, out_cloud, header, scales, offsets, metadata=prov_doc
+    )
+    return result
+
+
+def range_clean_schema(
+    *,
+    min_key: str,
+    min_spec: dict,
+    max_key: str,
+    max_spec: dict,
+    action_impact: str,
+    target_impact: str,
+) -> dict:
+    """Build the 5-field config_schema for a range-cleaning node."""
+    return {
+        min_key: min_spec,
+        max_key: max_spec,
+        "action": {
+            "type": "str",
+            "default": "classify",
+            "options": ["classify", "remove"],
+            "description": "How to handle out-of-range points.",
+            "impact": action_impact,
+            "group": "Behavior",
+        },
+        "protect_ground": {
+            "type": "bool",
+            "default": True,
+            "description": "Keep ground points (class 2) untouched when tagging.",
+            "impact": "On (default) preserves current behavior: ground is never retagged, even outside the range. Off lets the node retag ground as noise so a later remove can delete it — bare-earth products lose those points and degrade with a warning.",
+            "group": "Behavior",
+        },
+        "target_class": {
+            "type": "int",
+            "default": 7,
+            "minimum": 0,
+            "maximum": 31,
+            "description": "LAS class assigned to out-of-range points when action=classify.",
+            "impact": target_impact,
+            "group": "Output",
+        },
+    }
+
+
+def run_range_clean(
+    tile: dict,
+    ctx: dict,
+    module_id: str,
+    folder: str,
+    attr: str,
+    min_key: str,
+    max_key: str,
+    default_min: float | int,
+    default_max: float | int,
+    *,
+    clamp_bounds: tuple[int, int] | None = None,
+) -> dict:
+    """Run a [min, max] range filter on a point record attribute."""
+    def mask_fn(record) -> np.ndarray:
+        vals = np.asarray(getattr(record, attr))
+        if clamp_bounds is not None:
+            lo_b, hi_b = clamp_bounds
+            lo = max(lo_b, min(hi_b, int(ctx.get(min_key, default_min))))
+            hi = max(lo_b, min(hi_b, int(ctx.get(max_key, default_max))))
+        else:
+            lo = ctx.get(min_key, default_min)
+            hi = ctx.get(max_key, default_max)
+        return (vals >= lo) & (vals <= hi)
+
+    return run_clean(
+        tile,
+        ctx,
+        module_id,
+        folder,
+        mask_fn,
+        cls_value=int(ctx.get("target_class", 7)),
+        protect_ground=bool(ctx.get("protect_ground", True)),
+    )

@@ -117,7 +117,7 @@ class LoaderConfigTests(unittest.TestCase):
         manager.discover()
         info = manager.node_info(LOAD)
         self.assertIsNotNone(info)
-        self.assertEqual(info.category, "LiDAR")
+        self.assertEqual(info.category, "Geospatial/LiDAR")
         self.assertEqual(info.subcategory, "Source")
 
     def test_lidar_family_subcategories(self) -> None:
@@ -128,8 +128,8 @@ class LoaderConfigTests(unittest.TestCase):
             "lynceus.nodes.lidar.analysis.grid_metrics": "Analysis",
             "lynceus.nodes.lidar.output.export_point_cloud": "Export",
             "lynceus.nodes.raster.input_raster": "Input",
-            "lynceus.nodes.raster.ops.chm_difference": "Operations",
-            "lynceus.nodes.table.concatenate_tables": "Concatenate",
+            "lynceus.nodes.raster.ops.chm_difference": "Analysis",
+            "lynceus.nodes.table.concatenate_tables": "Transform",
         }
         for node_id, expected in cases.items():
             info = manager.node_info(node_id)
@@ -243,6 +243,32 @@ class LotesTests(unittest.TestCase):
         tiles = [{"tile_id": f"t{i}", "point_count": 30_000_000} for i in range(4)]
         batches = self.ctrl._build_batches(tiles, cap)
         self.assertGreater(len(batches), 1)
+
+    def test_segment_cap_unknown_loader_falls_back_to_zero(self) -> None:
+        self.ctrl._modules = {}
+        self.assertEqual(self.ctrl._resolve_segment_cap({}, "missing.loader"), 0)
+
+    def test_oversized_batches_report_what_the_cap_could_not_split(self) -> None:
+        # A dense tile bigger than the cap cannot be subdivided by the
+        # batcher (batches group whole tiles): it is reported, not hidden.
+        tiles = [{"tile_id": "dense", "point_count": 280_538_420}]
+        tiles += [
+            {"tile_id": f"t{i}", "point_count": 10_000_000} for i in range(5)
+        ]
+        cap = 50_000_000
+        batches = self.ctrl._build_batches(tiles, cap)
+        self.assertEqual(
+            self.ctrl._oversized_batches(batches, cap),
+            [(1, 280_538_420)],
+        )
+        # Batches made only of small tiles never report.
+        small = [{"tile_id": f"s{i}", "point_count": 10_000_000}
+                 for i in range(4)]
+        self.assertEqual(
+            self.ctrl._oversized_batches(
+                self.ctrl._build_batches(small, cap), cap),
+            [],
+        )
 
 
 class TilerMemoryBudgetTests(unittest.TestCase):
@@ -842,6 +868,46 @@ class TilerTelemetryTests(unittest.TestCase):
             self.assertGreaterEqual(tm["sample_open_s"], 0.0)
             self.assertGreaterEqual(tm["sample_write_s"], 0.0)
 
+    def test_qa_bincount_and_reuse_after_run(self) -> None:
+        n = 5_000
+        rng = np.random.default_rng(23)
+        header = laspy.LasHeader(point_format=6, version="1.4")
+        header.scales = np.array([0.01, 0.01, 0.01])
+        header.offsets = np.zeros(3)
+        rec = laspy.ScaleAwarePointRecord.zeros(
+            n, point_format=header.point_format,
+            scales=header.scales, offsets=header.offsets,
+        )
+        rec.x = rng.uniform(0.0, 150.0, n)
+        rec.y = rng.uniform(0.0, 150.0, n)
+        rec.z = rng.uniform(10.0, 50.0, n)
+        cls = rng.choice([0, 2, 5, 18], size=n).astype(np.uint8)
+        rn = rng.choice([1, 2, 3], size=n).astype(np.uint8)
+        rec.classification = cls
+        rec.return_number = rn
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            src = root / "qa.laz"
+            with laspy.open(str(src), mode="w", header=header) as writer:
+                writer.write_points(rec)
+
+            tiler = LiDARTiler(
+                src, root / "tiles", tile_size=100.0, buffer_m=0.0, chunk_size=2_000
+            )
+            r1 = tiler.run(cancel_flag=None)
+            self.assertEqual(r1.density_counts["first_returns"], int((rn == 1).sum()))
+            for k in (0, 2, 5, 18):
+                self.assertEqual(
+                    r1.density_counts["class_histogram"].get(str(k), 0),
+                    int((cls == k).sum()),
+                )
+
+            # Re-running the same LiDARTiler instance after io_executor shutdown must succeed
+            tiler.overwrite = True
+            r2 = tiler.run(cancel_flag=None)
+            self.assertEqual(r2.total_points, n)
+            self.assertEqual(r2.density_counts, r1.density_counts)
+
 
 class TilingMessageTests(unittest.TestCase):
     def test_rate_message_format(self) -> None:
@@ -951,6 +1017,384 @@ class StashTelemetryTests(unittest.TestCase):
             ctrl._tilings = {"aa": SimpleNamespace(output_dir=str(empty))}
             ctrl._stash_tiling_telemetry(session)  # no-op, no crash
             self.assertEqual(list(session.iterdir()), [])
+
+
+class TilerFastPathTests(unittest.TestCase):
+    """Verify vectorized routing, fast writer, QA census, and raw spill determinism."""
+
+    def test_fast_writer_byte_identical_across_pdrfs(self) -> None:
+        from lynceus.processing.tiler_fast import write_chunks_fast
+
+        rng = np.random.default_rng(101)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for pid in (0, 3, 6, 7):
+                ver = "1.4" if pid >= 6 else "1.2"
+                hdr = laspy.LasHeader(point_format=pid, version=ver)
+                hdr.scales = np.array([0.001, 0.001, 0.001])
+                hdr.offsets = np.array([100.0, 200.0, 10.0])
+                rec = laspy.ScaleAwarePointRecord.zeros(
+                    4_000,
+                    point_format=hdr.point_format,
+                    scales=hdr.scales,
+                    offsets=hdr.offsets,
+                )
+                rec.x = rng.uniform(100.0, 250.0, 4_000)
+                rec.y = rng.uniform(200.0, 350.0, 4_000)
+                rec.z = rng.uniform(10.0, 60.0, 4_000)
+                rec.intensity = rng.integers(0, 5000, 4_000, dtype=np.uint16)
+                rec.return_number = rng.integers(1, 5, 4_000, dtype=np.uint8)
+                rec.classification = rng.choice([1, 2, 5], 4_000).astype(np.uint8)
+                if pid in (3, 6, 7):
+                    rec.gps_time = rng.uniform(1000.0, 2000.0, 4_000)
+                if pid in (3, 7):
+                    rec.red = rng.integers(0, 65535, 4_000, dtype=np.uint16)
+                raw = np.asarray(rec.array)
+                parts = np.array_split(raw, 4)
+                ib = (
+                    int(raw["X"].min()),
+                    int(raw["Y"].min()),
+                    int(raw["Z"].min()),
+                    int(raw["X"].max()),
+                    int(raw["Y"].max()),
+                    int(raw["Z"].max()),
+                )
+                for ext in ("laz", "las"):
+                    with self.subTest(pid=pid, ext=ext):
+                        pa = root / f"ref_{pid}.{ext}"
+                        pb = root / f"fast_{pid}.{ext}"
+                        with laspy.open(str(pa), mode="w", header=hdr.copy()) as wa:
+                            wa.write_points(
+                                laspy.ScaleAwarePointRecord(
+                                    raw,
+                                    wa.header.point_format,
+                                    scales=wa.header.scales,
+                                    offsets=wa.header.offsets,
+                                )
+                            )
+                        with laspy.open(str(pb), mode="w", header=hdr.copy()) as wb:
+                            write_chunks_fast(wb, parts, ext, int_bounds=ib)
+                        self.assertEqual(
+                            hashlib.sha1(pa.read_bytes()).hexdigest(),
+                            hashlib.sha1(pb.read_bytes()).hexdigest(),
+                        )
+
+    def test_fast_qa_and_dim_ranges_match_ground_truth(self) -> None:
+        rng = np.random.default_rng(202)
+        for pid in (3, 6):
+            ver = "1.4" if pid >= 6 else "1.2"
+            hdr = laspy.LasHeader(point_format=pid, version=ver)
+            hdr.scales = np.array([0.01, 0.01, 0.01])
+            hdr.offsets = np.zeros(3)
+            n = 3_000
+            rec = laspy.ScaleAwarePointRecord.zeros(
+                n,
+                point_format=hdr.point_format,
+                scales=hdr.scales,
+                offsets=hdr.offsets,
+            )
+            rec.x = rng.uniform(0.0, 200.0, n)
+            rec.y = rng.uniform(0.0, 200.0, n)
+            rec.z = rng.uniform(5.0, 55.0, n)
+            rec.intensity = rng.integers(10, 4000, n, dtype=np.uint16)
+            rec.classification = rng.choice([0, 2, 5, 6], n).astype(np.uint8)
+            rec.return_number = rng.choice([1, 2, 3], n).astype(np.uint8)
+            rec.number_of_returns = np.maximum(rec.return_number, 3)
+            rec.gps_time = rng.uniform(10.0, 99.0, n)
+            wh = np.zeros(n, dtype=bool)
+            wh[:17] = True
+            synth = np.zeros(n, dtype=bool)
+            synth[20:29] = True
+            kp = np.zeros(n, dtype=bool)
+            kp[40:44] = True
+            rec.withheld = wh
+            rec.synthetic = synth
+            rec.key_point = kp
+            if pid == 6:
+                ov = np.zeros(n, dtype=bool)
+                ov[50:61] = True
+                rec.overlap = ov
+            with tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp) / f"qa_{pid}.laz"
+                with laspy.open(str(src), mode="w", header=hdr) as w:
+                    w.write_points(rec)
+                for max_pts in (0, 1_500):
+                    with self.subTest(pid=pid, max_pts=max_pts):
+                        out_dir = Path(tmp) / f"out_{pid}_{max_pts}"
+                        res = LiDARTiler(
+                            src,
+                            out_dir,
+                            tile_size=100.0,
+                            buffer_m=5.0,
+                            max_points_per_tile=max_pts,
+                            chunk_size=1_000,
+                        ).run()
+                        self.assertEqual(res.flag_counts["withheld"], 17)
+                        self.assertEqual(res.flag_counts["synthetic"], 9)
+                        self.assertEqual(res.flag_counts["key_point"], 4)
+                        if pid == 6:
+                            self.assertEqual(res.flag_counts["overlap"], 11)
+                        self.assertEqual(
+                            res.density_counts["first_returns"],
+                            int((np.asarray(rec.return_number) == 1).sum()),
+                        )
+                        cls_arr = np.asarray(rec.classification)
+                        for cls_id in (0, 2, 5, 6):
+                            cls_hist = res.density_counts["class_histogram"]
+                            self.assertEqual(
+                                cls_hist.get(str(cls_id), 0),
+                                int((cls_arr == cls_id).sum()),
+                            )
+                        ranges = res.source_meta["dimension_ranges"]
+                        self.assertAlmostEqual(
+                            ranges["intensity"][0],
+                            float(np.asarray(rec.intensity).min()),
+                            places=4,
+                        )
+                        self.assertAlmostEqual(
+                            ranges["intensity"][1],
+                            float(np.asarray(rec.intensity).max()),
+                            places=4,
+                        )
+                        self.assertAlmostEqual(
+                            ranges["gps_time"][0],
+                            round(float(np.asarray(rec.gps_time).min()), 6),
+                            places=5,
+                        )
+                        self.assertAlmostEqual(
+                            ranges["X"][0],
+                            round(float(np.asarray(rec.x).min()), 6),
+                            places=5,
+                        )
+                        self.assertAlmostEqual(
+                            ranges["Z"][1],
+                            round(float(np.asarray(rec.z).max()), 6),
+                            places=5,
+                        )
+
+    def test_raw_spill_partitioning_matches_direct_byte_for_byte(self) -> None:
+        rng = np.random.default_rng(303)
+        hdr = laspy.LasHeader(point_format=3, version="1.2")
+        hdr.scales = np.array([0.01, 0.01, 0.01])
+        hdr.offsets = np.zeros(3)
+        n = 120_000
+        rec = laspy.ScaleAwarePointRecord.zeros(
+            n, point_format=hdr.point_format, scales=hdr.scales, offsets=hdr.offsets
+        )
+        # Uniform over 160x160 m with tile_size=10 m -> 256 non-empty tiles (> 2 * cap=64).
+        rec.x = rng.uniform(0.0, 159.9, n)
+        rec.y = rng.uniform(0.0, 159.9, n)
+        rec.z = rng.uniform(0.0, 50.0, n)
+        rec.return_number = rng.choice([1, 2], n).astype(np.uint8)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "spill_src.laz"
+            with laspy.open(str(src), mode="w", header=hdr) as w:
+                w.write_points(rec)
+
+            for fmt in ("las", "laz"):
+                with self.subTest(fmt=fmt):
+                    ref_dir = root / f"ref_{fmt}"
+                    sp_dir = root / f"spill_{fmt}"
+                    ref = LiDARTiler(
+                        src,
+                        ref_dir,
+                        tile_size=10.0,
+                        buffer_m=1.0,
+                        output_format=fmt,
+                        chunk_size=30_000,
+                        memory_budget_bytes=64 * 1024 * 1024,
+                    ).run()
+                    sp_tiler = LiDARTiler(
+                        src,
+                        sp_dir,
+                        tile_size=10.0,
+                        buffer_m=1.0,
+                        output_format=fmt,
+                        chunk_size=30_000,
+                        memory_budget_bytes=65_536,
+                    )
+                    sp_tiler._writer_cap = 64
+                    sp = sp_tiler.run()
+
+                    self.assertEqual(sp.tiling_telemetry["writer_evictions"], 0)
+                    self.assertEqual(sp.tiling_telemetry["writer_reopens"], 0)
+                    self.assertFalse((sp_dir / "_spill_tmp").exists())
+
+                    self.assertEqual(
+                        self._tile_sha1_map(ref),
+                        self._tile_sha1_map(sp),
+                    )
+                    self.assertEqual(ref.density_counts, sp.density_counts)
+                    self.assertEqual(
+                        ref.source_meta["dimension_ranges"],
+                        sp.source_meta["dimension_ranges"],
+                    )
+
+    @staticmethod
+    def _tile_sha1_map(result) -> dict[str, str]:
+        return {
+            t["tile_id"]: hashlib.sha1(Path(t["file"]).read_bytes()).hexdigest()
+            for t in result.tiles_generated
+        }
+
+    def test_dense_and_scatter_routing_modes_identical(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = TilerMemoryBudgetTests._write_cloud(root / "mode.laz", count=60_000)
+            dense_res = LiDARTiler(
+                src,
+                root / "dense",
+                tile_size=100.0,
+                buffer_m=10.0,
+                chunk_size=20_000,
+            ).run()
+            with mock.patch("lynceus.processing.tiler.DENSE_GRID_THRESHOLD", 1):
+                scatter_res = LiDARTiler(
+                    src,
+                    root / "scatter",
+                    tile_size=100.0,
+                    buffer_m=10.0,
+                    chunk_size=20_000,
+                ).run()
+            self.assertEqual(
+                self._tile_sha1_map(dense_res),
+                self._tile_sha1_map(scatter_res),
+            )
+            self.assertEqual(dense_res.flag_counts, scatter_res.flag_counts)
+            self.assertEqual(dense_res.density_counts, scatter_res.density_counts)
+            self.assertEqual(
+                dense_res.source_meta["dimension_ranges"],
+                scatter_res.source_meta["dimension_ranges"],
+            )
+
+    def test_sparse_merge_with_spill_and_status_callbacks(self) -> None:
+        rng = np.random.default_rng(707)
+        hdr = laspy.LasHeader(point_format=3, version="1.2")
+        hdr.scales = np.array([0.01, 0.01, 0.01])
+        hdr.offsets = np.zeros(3)
+        n = 60_000
+        rec = laspy.ScaleAwarePointRecord.zeros(
+            n, point_format=hdr.point_format, scales=hdr.scales, offsets=hdr.offsets
+        )
+        # 240x240 m over tile_size=10 m (576 cells, ~104 pts/cell): merges into 2x2
+        # blocks (>130 supertiles) so _writer_cap=64 triggers RawSpillManager too.
+        rec.x = rng.uniform(0.0, 239.9, n)
+        rec.y = rng.uniform(0.0, 239.9, n)
+        rec.z = rng.uniform(0.0, 25.0, n)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "sparse_spill.laz"
+            with laspy.open(str(src), mode="w", header=hdr) as w:
+                w.write_points(rec)
+
+            ref_dir = root / "ref_merge"
+            sp_dir = root / "spill_merge"
+            ref = LiDARTiler(
+                src,
+                ref_dir,
+                tile_size=10.0,
+                buffer_m=1.0,
+                output_format="las",
+                chunk_size=15_000,
+                memory_budget_bytes=64 * 1024 * 1024,
+                merge_sparse_below=1_000,
+            ).run()
+
+            statuses: list[str] = []
+            sp_tiler = LiDARTiler(
+                src,
+                sp_dir,
+                tile_size=10.0,
+                buffer_m=1.0,
+                output_format="las",
+                chunk_size=15_000,
+                memory_budget_bytes=65_536,
+                merge_sparse_below=1_000,
+                status_callback=statuses.append,
+            )
+            sp_tiler._writer_cap = 64
+            sp = sp_tiler.run()
+
+            self.assertGreater(sp.tiling_telemetry["merged_supertiles"], 0)
+            self.assertEqual(sp.tiling_telemetry["writer_evictions"], 0)
+            self.assertEqual(sp.tiling_telemetry["writer_reopens"], 0)
+            self.assertFalse((sp_dir / "_spill_tmp").exists())
+            self.assertEqual(self._tile_sha1_map(ref), self._tile_sha1_map(sp))
+
+            for expected_prefix in (
+                "Counting sparse tiles",
+                "Planning sparse-tile merge",
+                "Sparse merge planned",
+                "Writing tiles...",
+                "Finalizing tile manifest",
+            ):
+                self.assertTrue(
+                    any(expected_prefix in s for s in statuses),
+                    f"Missing status {expected_prefix!r} in {statuses}",
+                )
+
+            cache_statuses: list[str] = []
+            cached = LiDARTiler(
+                src,
+                sp_dir,
+                tile_size=10.0,
+                buffer_m=1.0,
+                output_format="las",
+                chunk_size=15_000,
+                merge_sparse_below=1_000,
+                status_callback=cache_statuses.append,
+            ).run()
+            self.assertEqual(len(cached.tiles_generated), len(sp.tiles_generated))
+            self.assertTrue(any("Validating tile cache..." in s for s in cache_statuses))
+            self.assertTrue(any(s.startswith("Loaded ") for s in cache_statuses))
+
+    def test_clean_stale_tiles_removes_orphans_and_preserves_pass_a_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = TilerMemoryBudgetTests._write_cloud(root / "source.las", count=1_000)
+            out_dir = root / "tiles"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            orphan_las = out_dir / "orphan_tile.las"
+            orphan_laz = out_dir / "orphan_tile.laz"
+            keep_sub = out_dir / "keep_subdir"
+            keep_sub.mkdir()
+            (keep_sub / "nested.las").write_bytes(b"keep")
+            orphan_las.write_bytes(b"stale")
+            orphan_laz.write_bytes(b"stale")
+            manifest = out_dir / "tiling_manifest.json"
+            manifest.write_text('{"manifest_version": 1}', encoding="utf-8")
+
+            # Cancelling in Pass A before _assign_pass must preserve pre-existing manifest.
+            pass_a_tiler = LiDARTiler(
+                source,
+                out_dir,
+                tile_size=10.0,
+                max_points_per_tile=100,
+                overwrite=True,
+                output_format="las",
+            )
+            res = pass_a_tiler.run(cancel_flag=lambda: True)
+            self.assertEqual(res.tiles_generated, [])
+            self.assertTrue(manifest.is_file())
+            self.assertTrue(orphan_las.is_file())
+
+            # A clean run removes stale orphan files and writes a fresh manifest.
+            fresh_tiler = LiDARTiler(
+                source,
+                out_dir,
+                tile_size=10.0,
+                overwrite=True,
+                output_format="las",
+            )
+            fresh_res = fresh_tiler.run()
+            self.assertGreater(len(fresh_res.tiles_generated), 0)
+            self.assertFalse(orphan_las.exists())
+            self.assertFalse(orphan_laz.exists())
+            self.assertTrue(source.is_file())
+            self.assertTrue((keep_sub / "nested.las").is_file())
 
 
 if __name__ == "__main__":

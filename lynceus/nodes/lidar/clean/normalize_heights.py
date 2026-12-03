@@ -3,36 +3,41 @@
 """Node -- Normalize Heights (height above ground).
 
 Replaces Z with height above the wired DTM (bilinear sampling, exact on
-slopes): vegetation and buildings read as height over ground. The
-classified stream is deliberately NOT re-emitted (a DTM over normalized
-heights would surface heights as elevation): downstream terrain products
-must use the pre-normalize stream.
+slopes): vegetation and buildings read as height over ground. Points
+without a ground datum follow an explicit policy: dropped by default
+(absolute elevations must never travel as heights) or kept as an
+opt-in. The classified stream is deliberately NOT re-emitted (a DTM over
+normalized heights would surface heights as elevation): downstream
+terrain products must use the pre-normalize stream.
 """
 
 from __future__ import annotations
 
-from lynceus.nodes.ports import PortType
+from lynceus.nodes._point_source import run_height_datum
+from lynceus.nodes.ports import PortDef, PortType
 
 NODE_ID = "lynceus.nodes.lidar.clean.normalize_heights"
 NODE_NAME = "Normalize Heights"
-NODE_CATEGORY = "LiDAR"
+NODE_CATEGORY = "Geospatial/LiDAR"
 
 NODE_SUBCATEGORY = "Cleaning"
 
 NODE_DESCRIPTION = (
-    "<b>Normalize Heights</b> -- Height Above Ground<br><br>"
-    "Replaces Z with height above the wired DTM (bilinear sampling, "
-    "exact on slopes): vegetation and buildings read as height over "
-    "ground. Points outside DTM coverage or flagged withheld keep their "
-    "original Z and are counted in the payload.<br><br>"
-    "<b>Process:</b> Requires a wired DTM. The classified stream is NOT "
-    "re-emitted: downstream terrain products must use the pre-normalize "
-    "stream, or they will surface heights as elevation.<br><br>"
-    "<b>Tips:</b> Normalize right before vegetation analysis; keep the "
-    "classified stream for terrain."
+    "<b>Normalize Heights</b> -- Convert Elevation to Height Above Ground<br><br>"
+    "Subtracts terrain elevation (from a wired <i>DTM</i>) at every point so Z "
+    "becomes true height above bare earth (ground sits near 0 m, a 15 m tree "
+    "reads 15 m), preparing the cloud for forestry and building-height "
+    "measurements.<br><br>"
+    "<b>How it works:</b> Samples the connected <i>DTM</i> raster smoothly at "
+    "each point's XY location and subtracts it from Z. Points outside DTM "
+    "coverage are dropped by default so un-normalized elevations never mix "
+    "with heights.<br><br>"
+    "<b>Tips:</b> Keep a separate branch from before normalization for "
+    "<i>Generate DTM</i> or elevation products -- downstream terrain models "
+    "need real elevations, not height above ground."
 )
 
-INPUTS = (PortType.POINT_CLOUD, PortType.DTM_MOSAIC)
+INPUTS = (PortType.POINT_CLOUD, PortDef(PortType.RASTER, "DTM"))
 OUTPUTS = (PortType.POINT_CLOUD,)
 
 PROCESSING_SPECS = {
@@ -41,83 +46,47 @@ PROCESSING_SPECS = {
     "output_port": "point_cloud",
     "point_cloud_dir": "normalized",
     "output_globs": ("normalized/**/*.laz",),
-    "config_schema": {},
+    "config_schema": {
+        "datum_policy": {
+            "type": "str",
+            "default": "drop",
+            "label": "Points outside DTM coverage",
+            "options": [
+                ("Drop points without ground reference (safe)", "drop"),
+                ("Keep un-normalized points with original Z", "keep"),
+            ],
+            "option_hints": {
+                "drop": "Safest option: excludes edge points lacking a DTM height so absolute meters never disguise themselves as height above ground.",
+                "keep": "Keeps every point in the file; points missing DTM coverage remain in raw elevation with a warning.",
+            },
+            "description": "What happens to points falling on empty (NoData) pixels or outside the wired DTM.",
+            "impact": "Keep set to Drop when computing forestry metrics or canopy heights so un-normalized points do not skew percentiles.",
+            "group": "Missing Ground Reference",
+        },
+        "datum_fill_m": {
+            "type": "float",
+            "default": 0.0,
+            "minimum": 0.0,
+            "maximum": 50.0,
+            "label": "DTM edge tolerance (m)",
+            "description": "Distance in meters to borrow ground height from the nearest valid DTM cell across tiny raster holes.",
+            "impact": "Setting 0.5-1.5 m helps recover points along diagonal edges; large values invent flat ground inside real voids and flatten hillside heights.",
+            "group": "Missing Ground Reference",
+            "advanced": True,
+        },
+    },
 }
 
 
-def get_config_defaults() -> dict:
-    return {}
 
 
 def tile_normalize_heights(tile: dict, ctx: dict) -> dict:
     """Replace Z with height above the wired DTM (bilinear, exact)."""
-    from pathlib import Path
-
-    import laspy
-    import numpy as np
-
-    from lynceus.nodes._point_source import (
-        _copy_with_sidecar,
-        bilinear_dtm_reference,
-        clean_out_path,
-        point_src,
-        quality_mask,
-        read_cloud,
-        write_clean_laz,
+    return run_height_datum(
+        tile,
+        ctx,
+        node_id=NODE_ID,
+        folder="normalized",
+        mode="normalize",
+        missing_dtm_hint="wire a DTM mosaic to normalize against",
     )
-    from lynceus.processing import provenance
-
-    out_path = clean_out_path(tile, ctx, "normalized")
-    if Path(out_path).exists():
-        return {"tile_id": tile["tile_id"], "node": NODE_ID,
-                "output": out_path}
-
-    dtm_path = ctx.get("dtm_mosaic_path", "") or ""
-    if not dtm_path or not Path(dtm_path).is_file():
-        raise RuntimeError(
-            f"{NODE_ID}: DTM product missing at {dtm_path!r}; wire a DTM "
-            "mosaic to normalize against"
-        )
-
-    prov_doc = provenance.build_provenance(ctx, Path(out_path).name)
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    src = point_src(tile, ctx)
-    cloud, header, scales, offsets = read_cloud(src)
-    if cloud.shape[0] == 0:
-        _copy_with_sidecar(src, out_path, prov_doc)
-        return {
-            "tile_id": tile["tile_id"], "node": NODE_ID, "output": out_path,
-            "warnings": [f"{tile['tile_id']}: no points in source; empty tile written"],
-        }
-    record = laspy.ScaleAwarePointRecord(
-        cloud, header.point_format, scales=scales, offsets=offsets
-    )
-    x = np.asarray(record.x, dtype=np.float64)
-    y = np.asarray(record.y, dtype=np.float64)
-    z = np.asarray(record.z, dtype=np.float64)
-
-    vendor = quality_mask(record)
-    processable = np.ones(z.shape, dtype=bool) if vendor is None else vendor
-
-    ref = bilinear_dtm_reference(x, y, str(dtm_path), NODE_ID)
-    has_datum = np.isfinite(ref)
-    do = processable & has_datum
-    z_new = z.copy()
-    z_new[do] = z[do] - ref[do]
-    record.z = z_new
-
-    normalized = int(do.sum())
-    kept_original = int((~do).sum())
-    withheld = int((~processable).sum())
-    result = {
-        "tile_id": tile["tile_id"], "node": NODE_ID, "output": out_path,
-        "normalized": normalized, "kept_original": kept_original,
-        "withheld": withheld,
-    }
-    if kept_original - withheld > 0:
-        result["warnings"] = [
-            f"{tile['tile_id']}: {kept_original - withheld} points outside "
-            "DTM coverage kept with original Z"
-        ]
-    write_clean_laz(out_path, cloud, header, scales, offsets, metadata=prov_doc)
-    return result

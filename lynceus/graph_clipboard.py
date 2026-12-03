@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
-"""Subgraph clipboard + file-assignment helpers (Qt-free, item 8 Fase A).
+"""Subgraph clipboard + file-collection helpers (Qt-free).
 
 Copy/cut/paste/duplicate operate on the live graph document (the same
 shape ``serialize_graph`` produces): node entries carry ``iid``/``id``/
@@ -15,9 +15,6 @@ canvas binds it to the system clipboard.
   payload (plain readable JSON).
 - ``collect_files`` scans a folder recursively, with the extension list
   derived from a Qt file-dialog filter via ``parse_filters_extensions``.
-- ``assign_ordered``/``pair_files`` build the top-down node→file mapping
-  for the "Assign files..." preview (the dialog enforces the no-partial
-  rule: N != M means nothing is assigned).
 """
 
 from __future__ import annotations
@@ -25,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from pathlib import Path
 
 FORMAT = "lynceus-subgraph"
 VERSION = 1
@@ -117,8 +115,8 @@ def collect_files(directory, extensions=None, recursive: bool = True) -> list[st
     ``["tif", "tiff"]``); None/empty means every file. ``recursive=False``
     only scans the top level. Missing directory -> [].
     """
-    directory = os.path.abspath(os.path.expanduser(str(directory)))
-    if not os.path.isdir(directory):
+    directory = os.path.abspath(os.path.expanduser(str(directory)))  # noqa: PTH100, PTH111  # os.walk needs the abspath/expanduser pair
+    if not Path(directory).is_dir():
         return []
     exts = {
         (s if s.startswith(".") else f".{s}").lower()
@@ -130,21 +128,7 @@ def collect_files(directory, extensions=None, recursive: bool = True) -> list[st
         if not recursive:
             dirs[:] = []
         for name in files:
-            if exts and os.path.splitext(name)[1].lower() not in exts:
+            if exts and Path(name).suffix.lower() not in exts:
                 continue
-            found.append(os.path.join(root, name))
+            found.append(str(Path(root) / name))
     return sorted(found, key=lambda p: (p.lower(), p))
-
-
-def pair_files(ordered_nodes: list, files: list) -> list[tuple]:
-    """Top-down (node, file) preview pairing; length = min(N, M)."""
-    return list(zip(ordered_nodes, files))
-
-
-def assign_ordered(ordered_nodes: list, files: list) -> dict:
-    """Map the first K files to the first K nodes (K = min(N, M)).
-
-    Pure pairing for the preview; the dialog enforces the no-partial rule
-    (N != M -> nothing is assigned).
-    """
-    return dict(zip(ordered_nodes, files))

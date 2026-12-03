@@ -119,6 +119,66 @@ class SweepTests(unittest.TestCase):
             shared = ctrl._run_tiles_dir_for(tmp, "fp1", "laz")
             self.assertEqual(shared, Path(tmp) / "cache" / "tiles" / "fp1")
 
+    def test_tiles_dir_isolates_non_default_tiling_params(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = PipelineController()
+            ctrl._run_keep_intermediates = True
+            default_dir = ctrl._run_tiles_dir_for(tmp, "fp1", "las", {})
+            explicit_default = ctrl._run_tiles_dir_for(
+                tmp,
+                "fp1",
+                "las",
+                {
+                    "tile_size_m": 100.0,
+                    "buffer_m": 10.0,
+                    "max_points_per_tile": 0,
+                    "merge_sparse_below": 0,
+                },
+            )
+            self.assertEqual(default_dir, Path(tmp) / "cache" / "tiles" / "fp1_las")
+            self.assertEqual(default_dir, explicit_default)
+
+            merged_dir = ctrl._run_tiles_dir_for(
+                tmp, "fp1", "las", {"merge_sparse_below": 500_000}
+            )
+            finer_dir = ctrl._run_tiles_dir_for(
+                tmp, "fp1", "las", {"tile_size_m": 50.0, "buffer_m": 5.0}
+            )
+            self.assertNotEqual(merged_dir, default_dir)
+            self.assertNotEqual(finer_dir, merged_dir)
+            self.assertTrue(merged_dir.name.startswith("fp1_p"))
+            self.assertTrue(merged_dir.name.endswith("_las"))
+
+    def test_tiles_dir_reuses_matching_legacy_cache_and_isolates_mismatch(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = PipelineController()
+            ctrl._run_keep_intermediates = True
+            legacy = Path(tmp) / "cache" / "tiles" / "fp1_las"
+            legacy.mkdir(parents=True, exist_ok=True)
+            manifest = {
+                "manifest_version": 1,
+                "output_format": "las",
+                "tile_size_m": 100.0,
+                "buffer_m": 10.0,
+                "max_points_per_tile": 0,
+                "merge_sparse_below": 500,
+            }
+            (legacy / "tiling_manifest.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+            reused = ctrl._tiles_dir(
+                tmp, "fp1", "las", {"merge_sparse_below": 500}
+            )
+            self.assertEqual(reused, legacy)
+
+            isolated = ctrl._tiles_dir(
+                tmp, "fp1", "las", {"merge_sparse_below": 999}
+            )
+            self.assertNotEqual(isolated, legacy)
+            self.assertTrue((legacy / "tiling_manifest.json").is_file())
+
 
 class BundleCompleteTests(unittest.TestCase):
     def test_all_present_is_complete(self) -> None:

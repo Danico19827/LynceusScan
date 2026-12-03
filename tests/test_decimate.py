@@ -7,7 +7,6 @@ exact, deterministic way (nth vs seeded random) and the pass-through cases
 
 from __future__ import annotations
 
-import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -88,9 +87,13 @@ class DecimateNodeTests(unittest.TestCase):
     def test_output_is_deterministic_across_runs(self) -> None:
         a = _run_decimate(self.root / "a", self.src, {"strategy": "random", "sampling_ratio": 25.0})
         b = _run_decimate(self.root / "b", self.src, {"strategy": "random", "sampling_ratio": 25.0})
-        ha = hashlib.sha1(Path(a["output"]).read_bytes()).hexdigest()
-        hb = hashlib.sha1(Path(b["output"]).read_bytes()).hexdigest()
-        self.assertEqual(ha, hb)
+        # Byte hashes embed the provenance timestamp; compare the point
+        # record and the grid definition that define the product.
+        left = laspy.read(a["output"])
+        right = laspy.read(b["output"])
+        np.testing.assert_array_equal(left.points.array, right.points.array)
+        np.testing.assert_array_equal(left.header.scales, right.header.scales)
+        np.testing.assert_array_equal(left.header.offsets, right.header.offsets)
 
     def test_keep_mask_bounds(self) -> None:
         header = laspy.LasHeader(point_format=1, version="1.2")

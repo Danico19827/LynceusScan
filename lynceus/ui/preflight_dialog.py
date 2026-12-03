@@ -69,6 +69,7 @@ class PreflightDialog(QDialog):
         self._resolution_m = advice.resolution_suggest
         self._ram_bytes = advice.ram_budget_suggest
         self._segments_cap = advice.segments_cap_suggest
+        self._keep_source_crs = False
         self._dont_show = False
         self.setWindowTitle(t("Pre-flight advisor"))
         self.setProperty("origWinTitle_en", "Pre-flight advisor")
@@ -113,6 +114,56 @@ class PreflightDialog(QDialog):
         self._segments_box: QCheckBox | None = None
         self._resolution_box: QCheckBox | None = None
         self._ram_box: QCheckBox | None = None
+        self._reproject_box: QCheckBox | None = None
+        if advice.ask_reproject:
+            if advice.reproject_reason == "geographic":
+                reproj_msg = t(
+                    "Source CRS ({src}) uses angular degrees instead of "
+                    "meters. Reprojecting on the fly to {dst} ensures "
+                    "accurate metric tiling, ground classification and "
+                    "rasters."
+                ).format(
+                    src=advice.reproject_from_crs,
+                    dst=advice.reproject_to_crs,
+                )
+            else:
+                reproj_msg = t(
+                    "Source CRS ({src}) stretches distances by {lin}× and "
+                    "areas by {area}× at this latitude. Reprojecting on the "
+                    "fly to {dst} avoids extra compute and keeps slopes, "
+                    "areas and filters accurate."
+                ).format(
+                    src=advice.reproject_from_crs,
+                    lin=f"{advice.reproject_linear_scale:.2f}",
+                    area=f"{advice.reproject_area_scale:.2f}",
+                    dst=advice.reproject_to_crs,
+                )
+            reproj_lbl = QLabel(reproj_msg)
+            reproj_lbl.setWordWrap(True)
+            self._reproject_box = QCheckBox(
+                t("Reproject on the fly to {dst} (recommended)").format(
+                    dst=advice.reproject_to_crs
+                )
+            )
+            self._reproject_box.setChecked(True)
+            _card(layout, reproj_lbl, self._reproject_box)
+        elif advice.reproject_warning:
+            if advice.reproject_reason == "multi_zone":
+                warn_msg = t(
+                    "Source CRS ({src}) spans multiple UTM zones and cannot "
+                    "be auto-reprojected safely. Set a custom metric CRS in "
+                    "the loader's Projection settings if needed."
+                ).format(src=advice.reproject_from_crs)
+            else:
+                warn_msg = t(
+                    "Source CRS ({src}) is outside UTM latitude limits "
+                    "(80° S to 84° N). Set a custom metric CRS in the "
+                    "loader's Projection settings if needed."
+                ).format(src=advice.reproject_from_crs)
+            warn_lbl = QLabel(warn_msg)
+            warn_lbl.setWordWrap(True)
+            _card(layout, warn_lbl)
+
         if advice.ask_cache:
             self._cache_box = QCheckBox(
                 t(
@@ -201,7 +252,12 @@ class PreflightDialog(QDialog):
         else:
             self._segments_box = None
 
-        if advice.merge_floor_suggest > 0 or advice.segments_cap_suggest > 0:
+        if (
+            advice.merge_floor_suggest > 0
+            or advice.segments_cap_suggest > 0
+            or advice.ask_reproject
+            or bool(advice.reproject_warning)
+        ):
             self._loader_button = QPushButton(t("Show in Inspector"))
             self._loader_button.setProperty("origText_en", "Show in Inspector")
             self._loader_button.clicked.connect(
@@ -307,6 +363,8 @@ class PreflightDialog(QDialog):
                 self._advice.segments_cap_suggest
                 if self._segments_box.isChecked() else 0
             )
+        if self._reproject_box is not None:
+            self._keep_source_crs = not self._reproject_box.isChecked()
         self.accept()
 
     def enable_cache(self) -> bool:
@@ -332,6 +390,10 @@ class PreflightDialog(QDialog):
     def apply_segments(self) -> int:
         """Batch cap for independent segments (0 = keep current)."""
         return self._segments_cap
+
+    def keep_source_crs(self) -> bool:
+        """Whether the operator opted out of automatic UTM reprojection."""
+        return self._keep_source_crs
 
     def dont_show_again(self) -> bool:
         return self._dont_show

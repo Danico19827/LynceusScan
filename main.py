@@ -63,6 +63,12 @@ def _setup_language() -> None:
 
 
 def main():
+    from lynceus.console_capture import install_console_capture
+    from lynceus.logging_config import configure_logging
+
+    install_console_capture()
+    configure_logging()
+
     # Frozen first runs: seed bundled packs (themes) into the user
     # extensions dir BEFORE anything can trigger extension discovery
     # (the theme setup below already discovers). Otherwise the first
@@ -73,6 +79,9 @@ def main():
     seed_bundled_extensions()
 
     app = QApplication(sys.argv)
+    from lynceus.ui.terminal_panel import install_qt_message_bridge
+
+    install_qt_message_bridge()
     # Window/taskbar icon is themed inside _setup_theme (apply_theme);
     # all windows inherit the app icon.
     _setup_theme()

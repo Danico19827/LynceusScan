@@ -14,20 +14,21 @@ from lynceus.nodes.ports import PortType
 
 NODE_ID = "lynceus.nodes.lidar.clean.filter_classification"
 NODE_NAME = "Filter by Classification"
-NODE_CATEGORY = "LiDAR"
+NODE_CATEGORY = "Geospatial/LiDAR"
 
 NODE_SUBCATEGORY = "Cleaning"
 
 NODE_DESCRIPTION = (
-    "<b>Filter by Classification</b> -- Class-Based Finisher<br><br>"
-    "Keeps or removes only the points whose LAS class appears in the "
-    "comma-separated list. Placed at the end of a cleaning chain it turns "
-    "the tags produced by Elevation Range / Classify Noise / Scan Angle "
-    "into actual deletion.<br><br>"
-    "<b>Examples:</b> <i>keep</i> \"2\" produces a ground-only cloud (class 2); "
-    "<i>remove</i> \"7,18\" deletes all tagged noise while preserving every "
-    "other class. As the tag-to-deletion finisher, this is the step that "
-    "physically culls points."
+    "<b>Filter by Classification</b> -- Keep or Delete Classes<br><br>"
+    "Extracts specific ASPRS point classes (such as keeping only ground class "
+    "2) or removes unwanted classes (such as deleting noise tagged as 7 or "
+    "18).<br><br>"
+    "<b>How it works:</b> Reads each point's ASPRS class ID and permanently "
+    "keeps or deletes matching classes from the point stream.<br><br>"
+    "<b>Tips:</b> Common ASPRS codes: <b>1</b> = Unclassified, <b>2</b> = "
+    "Ground, <b>3-5</b> = Low/Medium/High Vegetation, <b>6</b> = Building, "
+    "<b>7</b> = Low Noise, <b>9</b> = Water, <b>18</b> = High Noise. Pair with "
+    "<i>Classify Noise</i> using <i>Remove</i> mode on classes <code>7,18</code>."
 )
 
 INPUTS = (PortType.POINT_CLOUD,)
@@ -41,27 +42,34 @@ PROCESSING_SPECS = {
     "point_cloud_dir": "clean_class",
     "output_globs": ("clean_class/**/*.laz",),
     "config_schema": {
-        "classes": {
-            "type": "str",
-            "default": "2",
-            "description": "Comma-separated LAS classes to keep or remove.",
-            "impact": "\"2\" keeps only ground; \"2,9\" adds water. To drop tagged noise use mode=remove with \"7,18\". Classes outside 0-31 are ignored.",
-            "group": "Selection",
-        },
         "mode": {
             "type": "str",
             "default": "keep",
-            "options": ["keep", "remove"],
-            "description": "Whether the listed classes are kept or removed.",
-            "impact": "keep drops every class NOT listed (classic ground isolation). remove deletes exactly the listed classes and preserves everything else.",
+            "label": "Filter action",
+            "options": [
+                ("Keep only listed classes", "keep"),
+                ("Remove listed classes", "remove"),
+            ],
+            "option_hints": {
+                "keep": "Drops everything except the classes listed below -- ideal for isolating pure ground (2) or buildings (6).",
+                "remove": "Deletes the classes listed below while preserving all remaining points -- ideal for cleaning tagged noise (7,18).",
+            },
+            "description": "Whether the class list selects what stays or what gets deleted.",
+            "impact": "Note that matching points are filtered permanently; keep an export branch earlier if you still need the full cloud.",
+            "group": "Selection",
+        },
+        "classes": {
+            "type": "str",
+            "default": "2",
+            "label": "Class IDs (comma-separated)",
+            "description": "ASPRS classification numbers separated by commas (for example 2 or 7,18).",
+            "impact": "Use 2 to isolate bare earth, 3,4,5 for vegetation only, or 7,18 (with Remove) to strip noise.",
             "group": "Selection",
         },
     },
 }
 
 
-def get_config_defaults() -> dict:
-    return {k: v["default"] for k, v in PROCESSING_SPECS["config_schema"].items()}
 
 
 def tile_filter_classification(tile: dict, ctx: dict) -> dict:

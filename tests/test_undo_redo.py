@@ -19,6 +19,7 @@ from lynceus.ui.nodes.canvas import NodeCanvasView
 LOAD_ID = "lynceus.nodes.lidar.source.load_las_laz"
 DTM_ID = "lynceus.nodes.lidar.terrain.generate_dtm"
 RASTER_ID = "lynceus.nodes.raster.input_raster"
+DERIV_ID = "lynceus.nodes.raster.ops.terrain_derivatives"
 
 OLD_WINDOW = canvas_module.UNDO_MERGE_WINDOW
 OLD_LIMIT = canvas_module.UNDO_LIMIT
@@ -129,18 +130,18 @@ class UndoRedoTests(unittest.TestCase):
         self.assertEqual(self.view._node_items[0].label(), "My Label")
 
     def test_strategy_change_undo_redo(self) -> None:
-        item = self.view.add_node(RASTER_ID, QPointF(0, 0))
-        self.assertEqual(item.strategy(), "")
-        self.assertFalse(item.outputs())  # inert base until a strategy is set
-        self.view.set_strategy(item, "dtm")
-        self.assertEqual(self.view._node_items[0].strategy(), "dtm")
-        self.assertTrue(self.view._node_items[0].outputs())
+        item = self.view.add_node(DERIV_ID, QPointF(0, 0))
+        self.assertEqual(item.strategy(), "slope")
+        self.assertTrue(item.outputs())
+        self.view.set_strategy(item, "hillshade")
+        self.assertEqual(self.view._node_items[0].strategy(), "hillshade")
+        self.assertEqual(self.view._node_items[0].outputs()[0].port_type_id, "raster")
         self.view.undo()
-        self.assertEqual(self.view._node_items[0].strategy(), "")
-        self.assertFalse(self.view._node_items[0].outputs())  # back to inert
+        self.assertEqual(self.view._node_items[0].strategy(), "slope")
+        self.assertEqual(self.view._node_items[0].outputs()[0].port_type_id, "raster")
         self.view.redo()
-        self.assertEqual(self.view._node_items[0].strategy(), "dtm")
-        self.assertTrue(self.view._node_items[0].outputs())
+        self.assertEqual(self.view._node_items[0].strategy(), "hillshade")
+        self.assertEqual(self.view._node_items[0].outputs()[0].port_type_id, "raster")
 
     def test_move_coalesces_into_one_step(self) -> None:
         item = self.view.add_node(LOAD_ID, QPointF(0, 0))

@@ -20,8 +20,8 @@ PROCESSING_SPECS = {
     "point_cloud_dir": "classified",
     "provides": {"classified": True},
     "output_globs": ("classified/**/*.laz",),
-    # Full-cloud decode retained as x/y/z plus mask and surface grids.
-    "tile_weight_factor": 1.5,
+    # Full-cloud decode retained as x/y/z (~24 B/pt) plus mask; surface grid billed separately.
+    "tile_weight_factor": 0.75,
     # Point-grid working set (POINT_GRID_BYTES_PER_CELL): the surface grid
     # scales with tile AREA at mcc_cell_size, not with points.
     "grid_bytes_per_cell": 96,
@@ -32,8 +32,9 @@ PROCESSING_SPECS = {
             "default": 1.5,
             "minimum": 0.5,
             "maximum": 5.0,
-            "description": "Thin-plate scale (meters) for the interpolated surface.",
-            "impact": "Larger values fit a stiffer plate that bridges bigger objects (tall trees, buildings) but may skip sharp ridges. Match it to the size of the objects on the ground.",
+            "label": "Base surface scale (m)",
+            "description": "Nominal spacing in meters controlling how smoothly the curved surface spans gaps.",
+            "impact": "Increase (2.0-3.5 m) when dense canopy leaves wide ground gaps or large shrubs; decrease (0.8-1.5 m) to hug narrow gullies and steep banks.",
             "group": "MCC Algorithm",
         },
         "mcc_threshold": {
@@ -41,8 +42,9 @@ PROCESSING_SPECS = {
             "default": 0.3,
             "minimum": 0.1,
             "maximum": 1.0,
-            "description": "Curvature threshold (meters) above the plate.",
-            "impact": "Points higher than this above the interpolated surface are non-ground. Lower values remove more (risk on rough terrain); higher values keep more (risk under dense canopy).",
+            "label": "Curvature height threshold (m)",
+            "description": "Maximum height in meters a point may sit above the fitted surface and still count as ground.",
+            "impact": "Lower values (0.2-0.3 m) exclude low understory stems effectively; higher values keep rough forest floor and steep micro-relief.",
             "group": "MCC Algorithm",
         },
         "mcc_domains": {
@@ -50,36 +52,44 @@ PROCESSING_SPECS = {
             "default": 3,
             "minimum": 1,
             "maximum": 5,
-            "description": "Number of scale domains (coarsening passes).",
-            "impact": "Each extra domain refits a stiffer plate over a wider area, catching larger objects. More domains cost time; 3 follows the reference paper.",
+            "label": "Scale passes (domains)",
+            "description": "Number of progressive surface scales fitted from fine to coarse.",
+            "impact": "Three passes (the standard MCC design) balance fine ground detail with bridging larger vegetation clumps.",
             "group": "MCC Algorithm",
+            "advanced": True,
         },
         "mcc_iterations": {
             "type": "int",
             "default": 10,
             "minimum": 1,
             "maximum": 50,
-            "description": "Maximum refit iterations per scale domain.",
-            "impact": "The surface refits until fewer than 0.5% of cells change. Higher caps only matter on difficult tiles; they never change converged results.",
+            "label": "Max iterations per pass",
+            "description": "Maximum surface-refitting cycles within each scale pass (stops early once converged).",
+            "impact": "Raising this limit only matters on complex wooded slopes where the surface takes extra cycles to settle.",
             "group": "MCC Algorithm",
+            "advanced": True,
         },
         "mcc_cell_size": {
             "type": "float",
             "default": 1.0,
             "minimum": 0.5,
             "maximum": 5.0,
-            "description": "Grid cell size (meters) for the internal MCC surface.",
-            "impact": "Smaller cells capture more terrain detail but increase memory and processing time. A good rule is to match or halve the point spacing.",
+            "label": "Internal grid size (m)",
+            "description": "Cell size in meters for the intermediate surface grid.",
+            "impact": "Smaller cells preserve finer terrain curvature but require more memory and processing time.",
             "group": "Grid",
+            "advanced": True,
         },
         "output_class": {
             "type": "int",
             "default": 2,
             "minimum": 1,
             "maximum": 32,
-            "description": "LAS classification code assigned to ground points.",
-            "impact": "Standard value is 2 (ground). Some workflows use different codes (e.g. 8 for ground in combined datasets).",
+            "label": "Output ground class ID",
+            "description": "ASPRS classification number assigned to detected ground points.",
+            "impact": "Standard ASPRS ground is class 2 (expected by DTM and vegetation nodes). Change only for specialized custom workflows.",
             "group": "Output",
+            "advanced": True,
         },
     },
 }
@@ -87,15 +97,6 @@ PROCESSING_SPECS = {
 _FAMILY_ID = "lynceus.nodes.lidar.terrain.classify_ground"
 
 
-def get_config_defaults() -> dict:
-    return {
-        "mcc_scale": 1.5,
-        "mcc_threshold": 0.3,
-        "mcc_domains": 3,
-        "mcc_iterations": 10,
-        "mcc_cell_size": 1.0,
-        "output_class": 2,
-    }
 
 
 def tile_classify_ground_mcc(tile: dict, ctx: dict) -> dict:
@@ -103,20 +104,43 @@ def tile_classify_ground_mcc(tile: dict, ctx: dict) -> dict:
     from lynceus.nodes.lidar.terrain._classify_base import (
         run_ground_classification,
     )
-    from lynceus.processing.raster import multiscale_curvature_filter
+    from lynceus.processing.raster import (
+        multiscale_curvature_filter,
+        run_ground_filter_chunked,
+    )
+
+    cell_size = float(ctx.get("mcc_cell_size", ctx.get("cell_size", 1.0)))
+    scale = float(ctx.get("mcc_scale", 1.5))
+    thresh = float(ctx.get("mcc_threshold", 0.3))
+    domains = int(ctx.get("mcc_domains", 3))
+    iters = int(ctx.get("mcc_iterations", 10))
+    budget = ctx.get("_raster_grid_memory_budget_bytes")
+    tid = tile.get("tile_id")
+
+    def _run_block(bx, by, bz):
+        return multiscale_curvature_filter(
+            bx,
+            by,
+            bz,
+            cell_size=cell_size,
+            scale=scale,
+            threshold=thresh,
+            domains=domains,
+            max_iterations=iters,
+            memory_budget_bytes=budget,
+            tile_id=tid,
+        )
 
     def mask(x, y, z):
-        return multiscale_curvature_filter(
+        return run_ground_filter_chunked(
             x,
             y,
             z,
-            cell_size=float(ctx.get("mcc_cell_size", ctx.get("cell_size", 1.0))),
-            scale=float(ctx.get("mcc_scale", 1.5)),
-            threshold=float(ctx.get("mcc_threshold", 0.3)),
-            domains=int(ctx.get("mcc_domains", 3)),
-            max_iterations=int(ctx.get("mcc_iterations", 10)),
-            memory_budget_bytes=ctx.get("_raster_grid_memory_budget_bytes"),
-            tile_id=tile.get("tile_id"),
+            cell_size=cell_size,
+            halo_m=max(15.0, scale * 6.0),
+            filter_fn=_run_block,
+            memory_budget_bytes=budget,
+            tile_id=tid,
         )
 
     return run_ground_classification(tile, ctx, mask, node_id=_FAMILY_ID)

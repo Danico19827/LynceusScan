@@ -198,6 +198,81 @@ class PmfTileTests(unittest.TestCase):
             self.assertEqual(len(cls), 3000)
             self.assertTrue(bool((cls == 2).all()))
 
+    def test_one_pass_laz_matches_two_pass_with_withheld_and_empty(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        import laspy
+
+        from lynceus.nodes.lidar.terrain._classify_base import _should_use_one_pass
+        from lynceus.nodes.lidar.terrain.classify_ground_csf import (
+            tile_classify_ground_csf,
+        )
+
+        x, y, z = _with_box(n=4000, seed=19)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            header = laspy.LasHeader(point_format=6, version="1.4")
+            header.scales = np.array([0.01, 0.01, 0.01])
+            header.offsets = np.zeros(3)
+            rec = laspy.ScaleAwarePointRecord.zeros(
+                len(x), point_format=header.point_format,
+                scales=header.scales, offsets=header.offsets,
+            )
+            rec.x = x
+            rec.y = y
+            rec.z = z
+            rec.classification = np.full(len(x), 1, dtype=np.uint8)
+            withheld = np.zeros(len(x), dtype=bool)
+            withheld[:50] = True
+            rec.withheld = withheld
+            src = root / "tile.laz"
+            with laspy.open(str(src), mode="w", header=header) as writer:
+                writer.write_points(rec)
+
+            # Empty tile should also succeed cleanly
+            empty_src = root / "empty.laz"
+            empty_rec = laspy.ScaleAwarePointRecord.zeros(
+                0, point_format=header.point_format,
+                scales=header.scales, offsets=header.offsets,
+            )
+            with laspy.open(str(empty_src), mode="w", header=header) as writer:
+                writer.write_points(empty_rec)
+
+            with laspy.open(str(src)) as reader:
+                with mock.patch(
+                    "psutil.virtual_memory",
+                    return_value=SimpleNamespace(available=8 * 1024**3),
+                ):
+                    self.assertTrue(_should_use_one_pass(str(src), reader.header, {}))
+                    self.assertFalse(
+                        _should_use_one_pass(str(src), reader.header, {"_force_two_pass": True})
+                    )
+                    self.assertFalse(_should_use_one_pass(str(root / "t.las"), reader.header, {}))
+
+            tile = {"tile_id": "t", "file": str(src)}
+            ctx_one = {"session_dir": str(root / "s1")}
+            ctx_two = {"session_dir": str(root / "s2"), "_force_two_pass": True}
+            with mock.patch(
+                "psutil.virtual_memory",
+                return_value=SimpleNamespace(available=8 * 1024**3),
+            ):
+                out1 = tile_classify_ground_csf(tile, ctx_one)
+            out2 = tile_classify_ground_csf(tile, ctx_two)
+
+            with laspy.open(out1["output"]) as r1, laspy.open(out2["output"]) as r2:
+                c1 = np.asarray(r1.read().classification)
+                c2 = np.asarray(r2.read().classification)
+            np.testing.assert_array_equal(c1, c2)
+            # Withheld points keep original class 1; non-withheld ground points become class 2
+            self.assertTrue(bool((c1[:50] == 1).all()))
+            self.assertGreater(int((c1 == 2).sum()), len(x) // 2)
+
+            empty_out = tile_classify_ground_csf(
+                {"tile_id": "e", "file": str(empty_src)},
+                {"session_dir": str(root / "se")},
+            )
+            self.assertIn("warnings", empty_out)
+
 
 if __name__ == "__main__":
     unittest.main()

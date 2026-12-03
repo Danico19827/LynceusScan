@@ -17,7 +17,7 @@ and provenance): no i18n catalog impact.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 
 SPEC_VERSION = 1
 
@@ -39,10 +39,13 @@ CRITERIA_GUIDE = {
     "no_task_failures": "Failed tasks vs spec max_failed_tasks.",
     "products_complete": "Barrier products expected vs written to disk.",
     "crs_single": "One coordinate system across LiDAR sources.",
-    "no_empty_products": "No zero-byte products (bytes, not content).",
+    "no_empty_products": "Non-zero file size and valid non-empty content.",
     "inputs_traceable": "Every external input fingerprinted.",
     "positional_accuracy": "Always na: needs ground truth the software never has.",
     "warnings_acceptable": "Warning count; informational unless the spec fails on it.",
+    "declared_ports_covered": "At least one valid output per declared node output port.",
+    "surface_footprints_aligned": "DTM, DSM, and CHM share CRS, resolution, grid phase, and footprint overlap.",
+    "chm_coherence": "CHM agrees with clip(DSM - DTM, 0) within tolerance.",
     "segments_conform": "Parent aggregate: conforming segments over total.",
     "result_pass": "Criterion evaluated and within threshold.",
     "result_fail": "Criterion breached; detail names the cause. One fail flips the verdict.",
@@ -123,13 +126,22 @@ def evaluate(spec: dict, checks: dict) -> tuple[dict, str]:
         evaluation["no_empty_products"] = _criterion(_NA, "allowed")
     else:
         empty = list(checks.get("empty_products", []))
-        if not empty:
+        has_content = "content_empty_products" in checks and checks.get("content_empty_products") is not None
+        content_empty = list(checks.get("content_empty_products") or [])
+        combined: list[str] = []
+        for item in (*empty, *content_empty):
+            if item not in combined:
+                combined.append(item)
+        if not combined:
             evaluation["no_empty_products"] = _criterion(
-                "pass", "no zero-byte products"
+                "pass",
+                "no zero-byte or empty-content products"
+                if has_content
+                else "no zero-byte products",
             )
         else:
             evaluation["no_empty_products"] = _criterion(
-                "fail", f"empty products: {', '.join(empty)}"
+                "fail", f"empty products: {', '.join(combined)}"
             )
 
     traced = checks.get("traced_inputs")
@@ -165,6 +177,61 @@ def evaluate(spec: dict, checks: dict) -> tuple[dict, str]:
             + (", informational" if n_warnings else ""),
         )
 
+    declared_ports = checks.get("declared_ports")
+    if declared_ports is None or not declared_ports.get("expected"):
+        evaluation["declared_ports_covered"] = _criterion(
+            _NA, "no declared output ports in this batch"
+        )
+    else:
+        missing_ports = list(declared_ports.get("missing") or [])
+        if not missing_ports:
+            expected_ports = list(declared_ports.get("expected") or [])
+            evaluation["declared_ports_covered"] = _criterion(
+                "pass", f"{len(expected_ports)} declared output port(s) covered"
+            )
+        else:
+            evaluation["declared_ports_covered"] = _criterion(
+                "fail", f"missing declared output(s): {', '.join(missing_ports)}"
+            )
+
+    alignment = checks.get("surface_alignment")
+    if alignment is None or int(alignment.get("surfaces_compared", 0) or 0) < 2:
+        evaluation["surface_footprints_aligned"] = _criterion(
+            _NA,
+            str(
+                (alignment or {}).get("detail")
+                or "fewer than two surface rasters in this batch"
+            ),
+        )
+    elif alignment.get("aligned", False):
+        evaluation["surface_footprints_aligned"] = _criterion(
+            "pass", str(alignment.get("detail") or "surface footprints aligned")
+        )
+    else:
+        evaluation["surface_footprints_aligned"] = _criterion(
+            "fail",
+            str(alignment.get("detail") or "surface footprints misaligned"),
+        )
+
+    coherence = checks.get("chm_coherence")
+    if coherence is None or not coherence.get("evaluated", False):
+        evaluation["chm_coherence"] = _criterion(
+            _NA,
+            str(
+                (coherence or {}).get("detail")
+                or "DTM/DSM/CHM triplet not all present"
+            ),
+        )
+    elif coherence.get("coherent", False):
+        evaluation["chm_coherence"] = _criterion(
+            "pass", str(coherence.get("detail") or "CHM matches DSM - DTM")
+        )
+    else:
+        evaluation["chm_coherence"] = _criterion(
+            "fail",
+            str(coherence.get("detail") or "CHM diverges from DSM - DTM"),
+        )
+
     verdict = VERDICT_FAIL if any(
         criterion["result"] == "fail" for criterion in evaluation.values()
     ) else VERDICT_PASS
@@ -182,15 +249,17 @@ def build_quality_report(
     verdict: str,
     warnings: int = 0,
     segments: list | None = None,
+    execution: dict | None = None,
+    product_metrics: dict | None = None,
 ) -> dict:
     """Assemble the session quality report document (JSON-serializable)."""
-    return {
+    doc = {
         "schema": "lynceus-quality-report",
         "schema_version": 1,
         "spec_version": SPEC_VERSION,
         "status": status,
         "session": session_name,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "verdict": verdict,
         "lineage": lineage,
         "counts": counts,
@@ -205,3 +274,8 @@ def build_quality_report(
             "professional before operational use (see Terms & Conditions)."
         ),
     }
+    if execution is not None:
+        doc["execution"] = execution
+    if product_metrics is not None:
+        doc["product_metrics"] = product_metrics
+    return doc

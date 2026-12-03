@@ -17,20 +17,22 @@ from lynceus.nodes._variants import STRATEGY_FIELD
 
 NODE_ID = "lynceus.nodes.raster.ops.terrain_derivatives"
 NODE_NAME = "Terrain Derivatives"
-NODE_CATEGORY = "Raster"
-NODE_SUBCATEGORY = "Operations"
+NODE_CATEGORY = "Geospatial/Raster"
+NODE_SUBCATEGORY = "Terrain"
 
 NODE_DESCRIPTION = (
-    "<b>Terrain Derivatives</b> -- Slope, Aspect and Hillshade from a DTM"
-    "<br><br>Derives terrain surfaces from a wired DTM mosaic with Horn "
-    "(1981) 3x3 operators: slope in degrees, aspect clockwise from north "
-    "(flat cells read -1), and hillshade 0-255 for the configured sun."
-    "<br><br><b>Process:</b> Choose the derivative with the button on the "
-    "node (or the Strategy dropdown in the Inspector). Cells whose 3x3 "
-    "window touches NODATA stay NODATA, and a 1-cell rim stays NODATA by "
-    "design.<br><br><b>Tips:</b> Feed it a DTM (bare earth). Slope honors "
-    "z_factor for vertical exaggeration; the hillshade sun defaults to "
-    "the 315/45 cartographic standard."
+    "<b>Terrain Derivatives</b> -- Slope, Aspect, Shading &amp; Relief"
+    "<br><br>Derives terrain shape and lighting surfaces from a Digital Terrain "
+    "Model (DTM): slope steepness, compass direction (aspect), single-sun and "
+    "multi-directional hillshade, ruggedness (TRI), topographic position (TPI), "
+    "roughness, and curvature.<br><br>"
+    "<b>How it works:</b> Choose the surface you want from the selector on the "
+    "node or in <b>Method</b> below. Each pixel is computed from its immediate "
+    "3x3 neighborhood, leaving the outer 1-pixel rim and empty neighbors blank."
+    "<br><br><b>Tips:</b> Connect a bare-earth DTM rather than a DSM for clean "
+    "landform metrics. <i>Multidirectional Hillshade</i> reveals subtle gullies and "
+    "terraces without dark shadow blind spots, while <i>TPI</i> and "
+    "<i>Curvature</i> highlight ridges, channels, and breaks in slope."
 )
 
 INPUTS = ()
@@ -50,15 +52,25 @@ PROCESSING_SPECS = {
     "config_schema": {
         STRATEGY_FIELD: {
             "type": "str",
-            "default": "",
+            "default": "slope",
+            "label": "Terrain derivative",
+            "option_hints": {
+                "slope": "Steepness in degrees (0 = flat, 90 = vertical). Useful for erosion risk, drainage, and access planning.",
+                "aspect": "Compass direction slopes face clockwise from north (0 = N, 90 = E, 180 = S, 270 = W). Useful for sunlight and microclimate analysis.",
+                "hillshade": "Shaded 3D relief lit from one sun angle and direction (0-255 brightness). Classic background layer for cartography.",
+                "multidirectional_hillshade": "Shaded relief lit from four directions at once so gullies and slopes stay readable without harsh dark shadows.",
+                "curvature": "Measures how slope bends: positive on convex ridges, negative in concave valleys and gullies, zero on flat ramps.",
+                "tri": "Terrain Ruggedness Index: average height difference around each pixel. Highlights cliffs, rocks, and rough terrain.",
+                "tpi": "Topographic Position Index: elevation compared to surrounding neighbors (positive on ridges/peaks, negative in valleys).",
+                "roughness": "Local height range (max minus min across neighbors) showing surface unevenness in meters.",
+            },
             "description": (
-                "Which terrain derivative this node computes. Selecting "
-                "one activates the raster ports with that product's "
-                "parameters."
+                "Selects which terrain surface this node computes and updates its "
+                "ports and available settings accordingly."
             ),
             "impact": (
-                "Changing the derivative rebuilds the node's ports and cuts "
-                "all existing connections to it."
+                "Changing the derivative updates the node's ports and parameters, "
+                "which resets existing wire connections on this node."
             ),
             "group": "Method",
         }
@@ -66,5 +78,3 @@ PROCESSING_SPECS = {
 }
 
 
-def get_config_defaults() -> dict:
-    return {STRATEGY_FIELD: ""}

@@ -20,23 +20,24 @@ from lynceus.nodes.ports import PortType
 
 NODE_ID = "lynceus.nodes.lidar.clean.class_noise"
 NODE_NAME = "Classify Noise"
-NODE_CATEGORY = "LiDAR"
+NODE_CATEGORY = "Geospatial/LiDAR"
 
 NODE_SUBCATEGORY = "Cleaning"
 
 NODE_DESCRIPTION = (
-    "<b>Classify Noise</b> -- Outlier Detection (SOR / ROR)<br><br>"
-    "Flags isolated points that do not belong to a surface:<br><br>"
-    "&bull; <b>Statistical Outlier Removal (SOR)</b> -- points whose mean "
-    "distance to their k nearest neighbors exceeds the global mean + "
-    "multiplier x std. Catches isolated high noise (birds, sensor "
-    "artifacts, multi-return ghosts).<br>"
-    "&bull; <b>Radius Outlier Removal (ROR)</b> -- points with fewer than "
-    "min points inside a radius. Catches sparse low points under the "
-    "terrain (drop artifacts).<br><br>"
-    "<b>Tips:</b> Run SOR early in the chain (default tag class 18). For "
-    "low isolated points use ROR and tag class 7. Verify the tagged classes "
-    "with a color-by-class viewer before removing."
+    "<b>Classify Noise</b> -- Remove or Tag Stray Points<br><br>"
+    "Detects isolated outlier points floating above or below real surfaces "
+    "(birds, clouds, water reflections, or sensor glitches) using local "
+    "3D point spacing.<br><br>"
+    "<b>How it works:</b> Pick <i>Statistical Outlier Removal (SOR)</i> to "
+    "catch scattered high noise using average neighbor distance, or <i>Radius "
+    "Outlier Removal (ROR)</i> to catch lonely isolated points with too few "
+    "neighbors nearby. By default, outliers are safely tagged rather than "
+    "deleted.<br><br>"
+    "<b>Tips:</b> Run SOR before <i>Classify Ground</i> so stray low points "
+    "do not distort the terrain surface. Inspect tagged noise in the 3D viewer "
+    "before switching Action to delete or wiring into <i>Filter by "
+    "Classification</i>."
 )
 
 INPUTS = (PortType.POINT_CLOUD,)
@@ -56,9 +57,17 @@ PROCESSING_SPECS = {
         "method": {
             "type": "str",
             "default": "sor",
-            "options": ["sor", "ror"],
-            "description": "Outlier detection algorithm.",
-            "impact": "sor (Statistical Outlier Removal) flags isolated high noise using neighborhood distances. ror (Radius Outlier Removal) flags isolated low points too sparse to belong to a surface.",
+            "label": "Detection method",
+            "options": [
+                ("Statistical outlier removal (SOR)", "sor"),
+                ("Radius outlier removal (ROR)", "ror"),
+            ],
+            "option_hints": {
+                "sor": "Flags points much farther from their nearest neighbors than the block average -- great general denoiser for birds and scattered air noise.",
+                "ror": "Flags isolated points that have fewer than the required neighbors inside a fixed sphere -- ideal for sparse deep low-point spikes.",
+            },
+            "description": "Algorithm used to identify isolated points that do not belong to any surface.",
+            "impact": "Use SOR as your everyday noise detector; chain a second Classify Noise node with ROR if isolated under-ground spikes remain.",
             "group": "Algorithm",
         },
         "sor_points": {
@@ -66,67 +75,86 @@ PROCESSING_SPECS = {
             "default": 6,
             "minimum": 2,
             "maximum": 100,
-            "description": "Number of nearest neighbors (k) used by SOR.",
-            "impact": "Lower k is more sensitive to local gaps; higher k is more stable but may miss thin clusters of noise. 6-12 is the common range.",
-            "group": "SOR",
+            "label": "Neighbors to inspect (k)",
+            "description": "Number of nearest neighbor points checked around every point.",
+            "impact": "Higher counts (8-15) resist uneven point spacing better, while lower counts (4-6) catch small floating clusters.",
+            "group": "SOR Settings",
+            "visible_when": {"method": "sor"},
         },
         "sor_multiplier": {
             "type": "float",
             "default": 3.0,
             "minimum": 0.1,
             "maximum": 20.0,
-            "description": "Standard-deviation multiplier for the SOR threshold.",
-            "impact": "Lower values flag more points as noise (aggressive). Higher values only flag extreme outliers. 2.0-4.0 is the common range.",
-            "group": "SOR",
+            "label": "Deviation threshold (sigma)",
+            "description": "Strictness multiplier controlling how far a point can sit from its neighbors before being flagged.",
+            "impact": "Lower values (1.5-2.5) clean more aggressively; higher values (3.0-4.0) flag only extreme clear outliers without touching sparse treetops.",
+            "group": "SOR Settings",
+            "visible_when": {"method": "sor"},
         },
         "ror_radius_m": {
             "type": "float",
             "default": 5.0,
             "minimum": 0.1,
             "maximum": 100.0,
-            "description": "Search radius (meters) used by ROR.",
-            "impact": "Points isolated from any neighbor inside this radius are suspect. Smaller radii require denser neighborhoods. Scale it with the point spacing of the survey.",
-            "group": "ROR",
+            "label": "Search radius (m)",
+            "description": "3D sphere radius in meters within which neighbors must exist.",
+            "impact": "Scale to roughly 3-5 times your typical point spacing; too small flags real sparse foliage, too large misses clustered outliers.",
+            "group": "ROR Settings",
+            "visible_when": {"method": "ror"},
         },
         "ror_min_points": {
             "type": "int",
             "default": 3,
             "minimum": 1,
             "maximum": 100,
-            "description": "Minimum neighbors inside the radius for a point to be kept.",
-            "impact": "Higher values reject sparser patches, useful when the cloud has thin low artifacts below the surface.",
-            "group": "ROR",
+            "label": "Minimum neighbors inside radius",
+            "description": "Minimum nearby points required inside the sphere for a point to stay clean.",
+            "impact": "Raise to 4-8 to clean small tight noise clumps floating beneath the terrain.",
+            "group": "ROR Settings",
+            "visible_when": {"method": "ror"},
         },
         "action": {
             "type": "str",
             "default": "classify",
-            "options": ["classify", "remove"],
-            "description": "How to handle detected outliers.",
-            "impact": "classify (default) tags them without touching ground points (unless protect ground is off) and keeps the cloud complete; use remove only after reviewing the tagged classes.",
+            "label": "Action on detected noise",
+            "options": [
+                ("Tag with noise class (safe, reversible)", "classify"),
+                ("Delete detected points permanently", "remove"),
+            ],
+            "option_hints": {
+                "classify": "Assigns a noise classification ID while keeping every point in the file so you can inspect results safely.",
+                "remove": "Deletes detected outlier points immediately from the output stream to shrink downstream work.",
+            },
+            "description": "Whether detected noise points are only tagged or removed right away.",
+            "impact": "Keeping points tagged lets you review in the 3D viewer first and remove them later with Filter by Classification.",
             "group": "Behavior",
         },
         "protect_ground": {
             "type": "bool",
             "default": True,
-            "description": "Keep ground points (class 2) untouched when tagging.",
-            "impact": "On (default) preserves current behavior: ground is never retagged, even outside the range. Off lets the node retag ground as noise so a later remove can delete it — bare-earth products lose those points and degrade with a warning.",
+            "label": "Protect existing ground (class 2)",
+            "description": "Prevents already-classified ground points (class 2) from being retagged as noise.",
+            "impact": "Leave enabled when cleaning classified clouds so steep sparse banks or road edges are not accidentally flagged as noise.",
             "group": "Behavior",
+            "visible_when": {"action": "classify"},
         },
         "noise_class": {
             "type": "int",
             "default": 18,
             "minimum": 0,
             "maximum": 31,
-            "description": "LAS class assigned to detected outliers when action=classify.",
-            "impact": "ASPRS: 18 for high noise (SOR candidates), 7 for low points (ROR candidates). Use two Classify Noise nodes with different tags to separate both families.",
+            "label": "Assigned noise class ID",
+            "description": "ASPRS classification number written onto flagged outlier points.",
+            "impact": "ASPRS standard uses class 18 for high noise (typical SOR) and class 7 for low isolated noise (typical ROR).",
             "group": "Output",
+            "advanced": True,
+            "visible_when": {"action": "classify"},
         },
     },
 }
 
 
-def get_config_defaults() -> dict:
-    return {k: v["default"] for k, v in PROCESSING_SPECS["config_schema"].items()}
 
 
 def tile_class_noise(tile: dict, ctx: dict) -> dict:

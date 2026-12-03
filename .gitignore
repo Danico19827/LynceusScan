@@ -1,9 +1,11 @@
 .venv/
 __pycache__/
+.ruff_cache/
 *.py[cod]
 *.egg-info/
 .DS_Store
 docs/*
+!docs/quickstart.md
 /output/
 /input/
 extensions_packages/

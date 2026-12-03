@@ -23,14 +23,36 @@ from lynceus.ui.viewers.point_cloud_3d import (
 
 class PointCloudViewerTests(unittest.TestCase):
     def test_classification_lut_preserves_known_and_unknown_colors(self) -> None:
+        from lynceus.ui.viewers.point_cloud_3d import (
+            CLASS_COLORS,
+            _CLASS_COLOR_LUT,
+        )
+
         classes = np.array([0, 2, 18, 19, 255], dtype=np.uint8)
 
         colors = classification_colors(classes)
 
-        np.testing.assert_allclose(colors[0], (0.55, 0.55, 0.55))
-        np.testing.assert_allclose(colors[1], (0.32, 0.70, 0.24))
-        np.testing.assert_allclose(colors[2], (0.98, 0.05, 0.05))
-        np.testing.assert_allclose(colors[3:], ((0.65, 0.65, 0.65),) * 2)
+        np.testing.assert_allclose(colors[:3], CLASS_COLORS[[0, 2, 18]])
+        np.testing.assert_allclose(colors[3:], _CLASS_COLOR_LUT[[19, 255]])
+
+    def test_classification_filter_hides_inactive_classes(self) -> None:
+        from lynceus.ui.viewers.point_cloud_3d import filter_points_by_class
+
+        positions = np.arange(12, dtype=np.float32).reshape(4, 3)
+        rgb = np.ones((4, 3), dtype=np.float32)
+        classes = np.array([2, 2, 5, 18], dtype=np.uint8)
+
+        got = filter_points_by_class(positions, rgb, classes, frozenset({2, 5}))
+
+        self.assertEqual(got[0].shape, (3, 3))
+        np.testing.assert_array_equal(got[2], [2, 2, 5])
+        np.testing.assert_array_equal(got[1], np.ones((3, 3), dtype=np.float32))
+        # Nothing filtered: arrays pass through untouched.
+        same = filter_points_by_class(positions, rgb, classes, None)
+        self.assertIs(same[0], positions)
+        # Nothing active: the cloud is empty.
+        empty = filter_points_by_class(positions, rgb, classes, frozenset())
+        self.assertEqual(empty[0].shape, (0, 3))
 
     def test_local_coordinates_preserve_small_offsets_at_utm_scale(self) -> None:
         origin = np.array([500_000.0, 6_200_000.0, 120.0])

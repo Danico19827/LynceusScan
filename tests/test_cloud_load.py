@@ -121,6 +121,19 @@ class SplitPiecesTests(unittest.TestCase):
         from lynceus.ui.viewers.point_cloud_3d import PointCloud3DViewer
 
         app = QApplication.instance() or QApplication([])
+        # A viewer opened fresh must show every point: the persisted
+        # class filter is operator state and cannot leak into this check.
+        from PySide6.QtCore import QSettings
+
+        from lynceus.ui.settings_keys import (
+            SETTINGS_APP,
+            SETTINGS_ORG,
+            VIEWER_HIDDEN_CLASSES_KEY,
+        )
+
+        settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+        saved_hidden = settings.value(VIEWER_HIDDEN_CLASSES_KEY, "")
+        settings.remove(VIEWER_HIDDEN_CLASSES_KEY)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "cloud.laz"
             _write_laz(path, 5000)
@@ -145,6 +158,11 @@ class SplitPiecesTests(unittest.TestCase):
             finally:
                 viewer.close()
                 viewer.deleteLater()
+                if saved_hidden:
+                    settings.setValue(
+                        VIEWER_HIDDEN_CLASSES_KEY, saved_hidden)
+                else:
+                    settings.remove(VIEWER_HIDDEN_CLASSES_KEY)
 
     def test_striped_upload_completes_on_real_gl(self) -> None:
         """End-to-end striped VBO upload (never offscreen: needs GL)."""
@@ -234,6 +252,61 @@ class SplitPiecesTests(unittest.TestCase):
             bright = int((arr[:, :, :3].astype(int).sum(axis=2)
                           .ravel() > 150).sum())
             self.assertGreater(bright, 15000)
+        finally:
+            view.close()
+            view.deleteLater()
+
+    def test_capture_supersamples_and_restores_the_viewport(self) -> None:
+        """``render_image`` draws the same scene at 2x offscreen (real GL)."""
+        import time
+
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            self.skipTest("needs a real GL context")
+        from PySide6.QtWidgets import QApplication
+
+        from lynceus.ui.viewers.point_cloud_3d import (
+            _GLView,
+            _interleaved_points,
+        )
+
+        app = QApplication.instance() or QApplication([])
+        rng = np.random.default_rng(3)
+        positions = (rng.random((1500, 3)) * 40).astype(np.float32)
+        data = _interleaved_points(positions, None, None, "elevation")
+        view = _GLView()
+        uploaded: list[int] = []
+        view.points_uploaded.connect(uploaded.append)
+        try:
+            view.resize(400, 300)
+            view.show()
+            view.set_points(positions, None, None, None, "elevation")
+            view.queue_points_upload(data, 1500)
+            deadline = time.time() + 30.0
+            while time.time() < deadline and not uploaded:
+                app.processEvents()
+                time.sleep(0.02)
+            self.assertEqual(uploaded, [1500])
+            for _ in range(4):
+                app.processEvents()
+                time.sleep(0.1)
+            image = view.render_image(2.0)
+            self.assertIsNotNone(image)
+            self.assertEqual((image.width(), image.height()), (800, 600))
+            pixels = image.convertToFormat(
+                image.Format.Format_RGBA8888)
+            arr = np.frombuffer(
+                pixels.constBits(), dtype=np.uint8
+            ).reshape(pixels.height(), pixels.width(), 4)
+            bright = int((arr[:, :, :3].astype(int).sum(axis=2) > 150).sum())
+            self.assertGreater(bright, 3000)
+            # The invisible render must not leave the widget blank: the
+            # normal framebuffer still paints after the offscreen pass.
+            view.update()
+            for _ in range(3):
+                app.processEvents()
+                time.sleep(0.1)
+            frame = view.grabFramebuffer()
+            self.assertFalse(frame.isNull())
         finally:
             view.close()
             view.deleteLater()

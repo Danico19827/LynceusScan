@@ -2,20 +2,28 @@
 # Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
 """Connectable node-port model used by the UI.
 
-Data contracts (PortType and compatibility) live in the domain layer;
-this module only bridges the port model and its canvas item.
+Data contracts (PortType, inheritance/traits, accepts unions, and type_var)
+live in the domain layer; this module bridges the port model and canvas items.
 """
 
 from __future__ import annotations
 
-from lynceus.nodes.ports import PortType, can_connect
+from lynceus.nodes.ports import (
+    ANY_PORT_ID,
+    PortDef,
+    PortType,
+    _normalize_id,
+    can_connect_port,
+    is_polymorphic_input,
+)
 
 
 class Port:
     """Pure node-port model without widget dependencies.
 
-    NodeItem calculates the geometry; the canvas uses scene coordinates for
-    connection edges.
+    ``declared_type_id`` holds the static declared contract (used for accept checks
+    and generic unbinding), while ``port_type_id`` holds the live active/specialized
+    type (updated automatically for ``type_var`` ports when upstream edges bind).
     """
 
     def __init__(
@@ -28,37 +36,72 @@ class Port:
         name_en: str | None = None,
         required: bool = True,
         group: str | None = None,
+        accepts: tuple[PortType | str, ...] | None = None,
+        type_var: str | None = None,
+        dynamic: bool = False,
+        auto_typed: bool = False,
+        dynamic_slot: int | None = None,
     ):
         self.node = node              # owner NodeItem
         self.kind = kind              # "input" | "output"
         self.name = name              # readable name (e.g. "Point Cloud")
         self.name_en = name_en        # English source if translatable; None = custom
-        # Accepts an enum (builtin) or str (canonical, possibly custom).
-        # The canonical string id always lives in .port_type_id.
         self.port_type = port_type
-        if isinstance(port_type, PortType):
-            self.port_type_id: str = port_type.value
-        else:
-            self.port_type_id = str(port_type)
+        self.declared_type_id: str = _normalize_id(port_type)
+        self.port_type_id: str = self.declared_type_id
+        self.accepts: tuple[str, ...] | None = (
+            tuple(_normalize_id(a) for a in accepts) if accepts else None
+        )
+        self.type_var: str | None = type_var
+        self.dynamic: bool = bool(dynamic)
+        self.specialized: bool = False
+        self.auto_typed: bool = bool(auto_typed)
+        self.dynamic_slot: int | None = dynamic_slot
         self.max_connections = max_connections  # None means unlimited.
         self.required = required      # Required inputs block execution when loose.
         self.group = group            # Mutual-exclusion group, or None.
         self.connections: list = []   # Connection objects managed by the canvas.
+
+    def input_def(self) -> PortDef:
+        """Domain contract of this socket for compatibility and tooltip checks."""
+        return PortDef(
+            port_type=self.declared_type_id,
+            required=self.required,
+            group=self.group,
+            accepts=self.accepts,
+            type_var=self.type_var,
+            dynamic=self.dynamic,
+        )
+
+    def is_polymorphic(self) -> bool:
+        """True when socket renders as a diamond (polymorphic / unbound generic)."""
+        if self.type_var is not None:
+            if not self.specialized:
+                return True
+            return self.port_type_id == PortType.DATA.value
+        if self.kind == "output":
+            return False
+        if self.declared_type_id == ANY_PORT_ID:
+            return True
+        return is_polymorphic_input(self.input_def())
 
     def is_full(self) -> bool:
         if self.max_connections is None or self.max_connections <= 0:
             return False
         return len(self.connections) >= self.max_connections
 
-    def can_connect_to(self, other: "Port") -> bool:
+    def can_connect_to(self, other: Port) -> bool:
         """Return whether this port can connect to another port."""
-        if self.kind == other.kind:
+        if self.kind == other.kind or self.node is other.node:
             return False
-        if self.kind == "output":
-            return can_connect(self.port_type_id, other.port_type_id)
-        return can_connect(other.port_type_id, self.port_type_id)
+        out_p, in_p = (self, other) if self.kind == "output" else (other, self)
+        if out_p.port_type_id == ANY_PORT_ID or in_p.port_type_id == ANY_PORT_ID:
+            return True
+        if out_p.accepts is not None:
+            return any(can_connect_port(a, in_p.input_def()) for a in out_p.accepts)
+        return can_connect_port(out_p.port_type_id, in_p.input_def())
 
-    def group_conflict(self) -> "Port | None":
+    def group_conflict(self) -> Port | None:
         """Return a connected input that conflicts with this exclusive group."""
         if self.kind != "input" or self.group is None:
             return None

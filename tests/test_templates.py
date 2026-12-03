@@ -146,6 +146,104 @@ class TemplateDiscoveryTests(unittest.TestCase):
         )
         self.assertEqual(tmpl.template_file_name("   "), "template.lynx")
 
+    def test_template_i18n_lookup_and_english_fallback(self) -> None:
+        _write_lynx(
+            self.user / "localized.lynx",
+            [{"id": LOAD, "iid": "a", "x": 0, "y": 0, "config": {}}],
+            template_meta={
+                "name": "English Title",
+                "description": "English description.",
+                "author": "Nico",
+                "version": "1.0",
+                "tags": ["lidar"],
+                "i18n": {
+                    "es": {
+                        "name": "Título en Español",
+                        "description": "Descripción en español.",
+                        "tags": ["nube"],
+                    },
+                    "pt": {
+                        "name": "Título em Português",
+                        "description": "Descrição em português.",
+                    },
+                },
+            },
+        )
+        es_info = tmpl.list_templates(
+            user_dir=self.user, bundled_dir=self.bundled, lang="es"
+        )[0]
+        self.assertEqual(es_info.name, "Título en Español")
+        self.assertEqual(es_info.description, "Descripción en español.")
+        self.assertEqual(es_info.tags, ("nube",))
+
+        pt_info = tmpl.list_templates(
+            user_dir=self.user, bundled_dir=self.bundled, lang="pt-BR"
+        )[0]
+        self.assertEqual(pt_info.name, "Título em Português")
+        self.assertEqual(pt_info.tags, ("lidar",))  # base fallback
+
+        en_info = tmpl.list_templates(
+            user_dir=self.user, bundled_dir=self.bundled, lang="en"
+        )[0]
+        self.assertEqual(en_info.name, "English Title")
+        self.assertEqual(en_info.description, "English description.")
+
+        ja_info = tmpl.list_templates(
+            user_dir=self.user, bundled_dir=self.bundled, lang="ja"
+        )[0]
+        self.assertEqual(ja_info.name, "English Title")  # English fallback
+        self.assertEqual(ja_info.description, "English description.")
+
+    def test_bundled_templates_have_valid_i18n_and_english_fallback(self) -> None:
+        en_list = tmpl.list_templates(user_dir=self.user, lang="en")
+        self.assertGreaterEqual(len(en_list), 9)
+        for en_t in en_list:
+            self.assertTrue(en_t.loadable, f"{en_t.path}: {en_t.error}")
+            self.assertTrue(en_t.name)
+            self.assertTrue(en_t.description)
+            self.assertTrue(en_t.tags)
+
+        supported_langs = (
+            "ar",
+            "bn",
+            "de",
+            "es",
+            "fr",
+            "hi",
+            "id",
+            "it",
+            "ja",
+            "ko",
+            "pl",
+            "pt-BR",
+            "ru",
+            "zh",
+        )
+        en_by_path = {item.path: item for item in en_list}
+        for lang in supported_langs:
+            localized = tmpl.list_templates(user_dir=self.user, lang=lang)
+            self.assertEqual(len(localized), len(en_list), f"count mismatch for {lang}")
+            for loc_t in localized:
+                en_t = en_by_path[loc_t.path]
+                self.assertTrue(loc_t.loadable, f"{lang} {loc_t.path}: {loc_t.error}")
+                self.assertTrue(loc_t.name, f"{lang} missing name in {loc_t.path}")
+                self.assertTrue(loc_t.description, f"{lang} missing description in {loc_t.path}")
+                self.assertTrue(loc_t.tags, f"{lang} missing tags in {loc_t.path}")
+                self.assertNotEqual(loc_t.name, en_t.name, f"{lang} name fell back to English in {loc_t.path}")
+                self.assertNotEqual(
+                    loc_t.description,
+                    en_t.description,
+                    f"{lang} description fell back to English in {loc_t.path}",
+                )
+
+        sv_list = tmpl.list_templates(user_dir=self.user, lang="sv")
+        self.assertEqual(len(sv_list), len(en_list))
+        for sv_t in sv_list:
+            en_t = en_by_path[sv_t.path]
+            self.assertEqual(sv_t.name, en_t.name)
+            self.assertEqual(sv_t.description, en_t.description)
+            self.assertEqual(sv_t.tags, en_t.tags)
+
 
 if __name__ == "__main__":
     unittest.main()

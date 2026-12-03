@@ -81,10 +81,6 @@ class ExtensionImportError(ValueError):
     """The source cannot be imported as an extension."""
 
 
-class ExtensionRemoveError(RuntimeError):
-    """An installed extension could not be removed."""
-
-
 @dataclass(frozen=True)
 class ImportResult:
     kind: str  # "node" | "pack" | "bundle"
@@ -297,7 +293,7 @@ def _import_package(source: Path, target: Path, force: bool) -> ImportResult:
                 probe.write_bytes(archive.read(info))
                 plans.append(_bundle_plan(probe, info.filename, target))
 
-            for filename, probe, node_id, dest_dir in plans:
+            for _filename, probe, node_id, dest_dir in plans:
                 dest = dest_dir / probe.name
                 existing = _existing_with_same_id(dest_dir, node_id)
                 if existing is not None and existing != dest:
@@ -329,7 +325,7 @@ def _import_package(source: Path, target: Path, force: bool) -> ImportResult:
                 dest = matching[3] / probe.name
                 i18n_plans.append((info.filename, probe, dest))
 
-            for filename, probe, dest in i18n_plans:
+            for _filename, probe, dest in i18n_plans:
                 if dest.exists() and not _same_content(dest, probe) and not force:
                     raise ExtensionImportError(
                         f"'{dest}' already exists with different content. "
@@ -337,14 +333,14 @@ def _import_package(source: Path, target: Path, force: bool) -> ImportResult:
                     )
 
             created_any = False
-            for filename, probe, node_id, dest_dir in plans:
+            for _filename, probe, _node_id, dest_dir in plans:
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 dest = dest_dir / probe.name
                 if dest.exists() and _same_content(dest, probe):
                     continue
                 shutil.copy2(probe, dest)
                 created_any = True
-            for filename, probe, dest in i18n_plans:
+            for _filename, probe, dest in i18n_plans:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 if dest.exists() and _same_content(dest, probe):
                     continue

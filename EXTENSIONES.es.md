@@ -1,810 +1,894 @@
-# Guía de autoría de extensiones de LynceusScan (provisional)
+# Guía de creación de extensiones de LynceusScan (Beta `0.1.0b6`)
 
-> **English version:** [EXTENSIONS.md](EXTENSIONS.md)
+> **English:** [EXTENSIONS.md](EXTENSIONS.md) · **Documentación principal (ES):** [README.es.md](README.es.md)  
+> **Versión objetivo:** LynceusScan `0.1.0b6` (Beta 6)  
+> **Repositorio de extensiones:** <https://github.com/Danico19827/LynceusScan-Extensions>
 
-> **Estado:** guía de autoría provisional. Es completa para construir
-> extensiones funcionales sin adivinanzas, pero escueta: un manual
-> oficial pulido con estándares de compatibilidad viene después. Ante
-> duda, el código es el contrato — cada sección cita el archivo fuente
-> que la impone.
+Esta guía es la especificación completa y autoritativa para crear, validar, empaquetar y distribuir extensiones de LynceusScan. Está redactada para ser clara e inequívoca tanto para **autores humanos** como para **agentes de IA de programación** que generen extensiones desde cero.
 
-> **Beta pública:** LynceusScan está en beta pública, así que contratos
-> de nodos, layouts de sesión y archivos de proyecto todavía pueden
-> evolucionar antes de la 1.0. Construye contra los contratos de esta
-> guía (metadata literal `NODE_*`, puertos tipados, `PROCESSING_SPECS`)
-> y tu extensión acompañará al núcleo. Este sistema fue diseñado con la
-> ayuda de inteligencia artificial y supervisado en varias dimensiones
-> (reglas del dominio LiDAR, arquitectura del motor, paridad de
-> traducciones, entrega del instalador, auditoría de lo distribuido) —
-> si una sección abajo discrepa del archivo fuente citado, el archivo
-> gana y merece un bug report. Las nuevas extensiones son bienvenidas:
-> adapta la herramienta a tu flujo y compártelas por el [repositorio de
-> extensiones](https://github.com/Danico19827/LynceusScan-Extensions)
-> para que otros también las usen.
+> [!NOTE]
+> **Herencia `GPL-3.0-or-later`:** El núcleo de LynceusScan está licenciado bajo `GPL-3.0-or-later` y carga las extensiones dentro del mismo proceso. No existe DRM, archivos `.lic` ni servidor de licencias o permisos — únicamente una puerta opcional de consentimiento por pack o por nodo mediante `eula` (`NODE_EULA`) guardada localmente en `eulas.json`.
 
-## 0. Qué es una extensión
+---
 
-LynceusScan procesa LiDAR (y afines) como un grafo de **nodos**: cajas
-en un lienzo cableadas por puertos tipados. Una **extensión** agrega
-capacidades sin tocar el núcleo, en una de estas clases:
+## 1. Visión general de la arquitectura y contrato de descubrimiento
 
-| Clase | Qué es | Unidad de distribución |
-|---|---|---|
-| `node` (autocontenido) | Un archivo `.py`: un nodo de procesamiento, una entrada de archivo, o un nodo con puertos custom | Archivo `.py`, o bundle `.lxpkg` |
-| `locale` (pack) | Un catálogo de traducción que habilita un idioma de UI | Carpeta con `manifest.json`, o `.lxpkg` |
-| `theme` (pack) | Una paleta de 12 colores que re-estiliza toda la app | Carpeta con `manifest.json`, o `.lxpkg` |
-| `font` (futuro) | Todavía no es clase de pack. Las fuentes de interfaz se eligen de familias del sistema en Preferencias → General; packs con TTF se enchufarán al mismo selector después (`lynceus/ui/fonts.py`) | — |
+LynceusScan admite tres **tipos (`kind`)** de extensión:
 
-**Reglas base (sin excepciones):**
-- Las extensiones cargan **in-process** y son obra derivada: heredan
-  **GPL-3.0-or-later**. Marca la metadata `license` en consecuencia (si
-  la omites aplica GPL-3.0-or-later por defecto).
-- No hay **maquinaria de licencias**: sin archivos `.lic`, cuentas,
-  firmas ni pagos. El único gate es una **EULA** opcional por nodo
-  (texto de consentimiento mostrado una vez antes del primer uso).
-- Los archivos de nodo se leen por **AST primero, se ejecutan solo al
-  correr**. Todo lo que la app necesite sin ejecutar tu código (ids,
-  puertos, schemas, specs) **debe ser un literal plano** a nivel de
-  módulo — sin valores computados, sin llamadas a funciones, sin imports
-  necesarios para leerlos.
+| Tipo (`kind`) | Propósito | Contenido (`payload`) |
+| :--- | :--- | :--- |
+| **`node`** | Nodos de procesamiento, nodos de entrada de archivos o tipos de puerto personalizados | Uno o más módulos `.py` (+ sidecars opcionales `<stem>.i18n.json`) |
+| **`locale`** | Catálogo de traducción de la interfaz que habilita un idioma en Preferencias | `manifest.json` + `<lang>.json` |
+| **`theme`** | Paleta de 12 roles de color `#rrggbb` que reestiliza toda la interfaz Qt | `manifest.json` + `theme.json` |
 
-## 1. Qué necesitas
+### 1.1 Dónde viven las extensiones (código fuente vs. instalador empaquetado)
 
-- Un checkout fuente de LynceusScan para correr el CLI de autoría
-  (`python -m lynceus.tools.extension_tool ...` desde la raíz del repo).
-  Sin él igual puedes escribir a mano cada archivo de abajo (son texto
-  plano/JSON) y dejar que el diálogo de importación los revise al entrar.
-- Un editor de texto. Sin SDK, sin compilador, sin registro en ningún lado.
+`PluginManager` (`lynceus/plugins/registry.py`) resuelve `DEFAULT_EXTENSIONS_DIR` según cómo se lance la aplicación:
 
-Comandos CLI (desde la raíz del repo):
+- **Ejecución desde código fuente (`python main.py`):** `<repo>/extensions/`
+- **Instalador Windows empaquetado (`sys.frozen == True`):** `%APPDATA%\LynceusScan\extensions\` (mediante `data_root() / "extensions"` en `lynceus/plugins/store.py`; en Linux, `$XDG_DATA_HOME/LynceusScan/extensions` o `~/.local/share/LynceusScan/extensions`).
 
-```
-python -m lynceus.tools.extension_tool scaffold <dir> --kind node|locale|theme --author "Your Name"
-python -m lynceus.tools.extension_tool pack <files...> -o out.lxpkg
-python -m lynceus.tools.extension_tool validate <path>
+En la primera ejecución de una compilación empaquetada, `seed_bundled_extensions()` (`lynceus/plugins/importer.py`) copia los packs incluidos (como los temas integrados) desde el directorio de instalación de solo lectura hacia `%APPDATA%\LynceusScan\extensions\` sin sobrescribir nunca archivos existentes del usuario.
+
+Dentro del directorio de extensiones, los artefactos instalados se organizan por tipo:
+
+```text
+extensions/
+├── nodes/
+│   └── <pack_id>/
+│       ├── my_node.py
+│       └── my_node.i18n.json        # traducciones opcionales por nodo
+├── locales/
+│   └── <lang_id>/
+│       ├── manifest.json
+│       └── <lang>.json
+├── themes/
+│   └── <theme_id>/
+│       ├── manifest.json
+│       └── theme.json
+└── cache/                           # creado automáticamente para packs node .lxpkg
+    └── <pack_id>/<version>/
 ```
 
-## 1b. Dependencias garantizadas (qué puede importar tu código)
+### 1.2 Descubrimiento AST sin ejecución e importación perezosa
 
-Dentro de tareas tile/barrier (workers incluidos, app instalada
-incluida) puedes contar con la **biblioteca estándar** más exactamente
-estos paquetes pinneados:
+Cuando LynceusScan arranca (o actualiza la librería de nodos), `PluginManager.discover()` **nunca ejecuta** los archivos `.py` de las extensiones:
 
-| Import | Paquete | Úsalo para |
-|---|---|---|
-| `numpy` | numpy | arrays, histogramas, matemática vectorizada |
-| `laspy` | laspy | nubes de puntos LAS/LAZ |
-| `rasterio` | rasterio | lectura/escritura GeoTIFF, transforms, CRS |
-| `scipy` | scipy | KD-trees, filtros, stats |
-| `shapely` | shapely | geometrías |
-| `geopandas` | geopandas | tablas vectoriales (lento; prefiere `sqlite3` para lecturas GPKG) |
-| `PIL` | Pillow | encode/decode/resize de imágenes |
-| `psutil` | psutil | introspección de memoria/procesos |
-| `PySide6` | PySide6 | Qt (rara vez lo necesitan los nodos; los widgets sí) |
-| `OpenGL` | PyOpenGL | GL crudo (internos del visor 3D) |
+1. Los nodos integrados bajo `lynceus/nodes/` se escanean con `pkgutil.walk_packages`.
+2. `extensions/` se escanea recursivamente mediante `_register_dir()`:
+   - Un directorio que contiene `manifest.json` se trata como un **pack** y es dueño de su carpeta (sus archivos `.py` internos se registran únicamente a través de `payload.nodes`, no se escanean por separado).
+   - Los directorios sin `manifest.json` se recorren recursivamente buscando archivos `.py` independientes (los archivos sin `NODE_ID` se omiten como módulos auxiliares) y archivos `.lxpkg` / `.lxext`.
+   - Los directorios que empiezan por `.` y `cache/` se omiten durante el recorrido recursivo.
+3. Los metadatos (`NODE_*`, `INPUTS`, `OUTPUTS`, `PORT_TYPE_DEFS`, `VARIANT_*`) y los campos de interfaz de `PROCESSING_SPECS` (`_ast_specs`) se extraen con el módulo `ast` de Python (`ast_meta()`).
+4. **Ejecución perezosa:** Tu módulo `.py` se importa mediante `importlib.util.spec_from_file_location` únicamente cuando el usuario arrastra el nodo al lienzo, abre un proyecto `.lynx` que lo contiene o ejecuta un flujo.
 
-Todo lo demás **no está garantizado** (puede existir en tu venv de dev
-por accidente vía otro paquete y desaparecer en la app instalada). O
-evítalo, o vendorea el archivo junto a tu nodo, o falla fuerte con un
-mensaje legible:
+> [!IMPORTANT]
+> Como el descubrimiento usa `ast` sin ejecutar código, `NODE_*`, `INPUTS`, `OUTPUTS` y `PORT_TYPE_DEFS` **deben ser literales simples a nivel de módulo** (cadenas, tuplas, listas, diccionarios, `PortType.<MEMBER>` y llamadas a `PortDef(...)`). Nunca los construyas dinámicamente con funciones auxiliares, bucles, comprensiones, f-strings ni variables importadas.
+
+### 1.3 Multiprocesamiento (`spawn`) y ejecución headless
+
+- Toda función `tile_task` y `barrier_task` corre en **procesos worker `spawn`** (en Windows y en la CLI headless `python -m lynceus.cli`).
+- El motor despacha las tareas de extensión mediante el envoltorio de nivel superior `run_file_node_task(module_id, fn_name, args, variant_key=None)` en `lynceus/plugins/registry.py`, que vuelve a importar el módulo de extensión por ruta dentro del proceso hijo.
+- Por lo tanto:
+  - **Nunca importes `PySide6` / Qt** dentro de un módulo de nodo.
+  - Todas las funciones de tarea (`tile_task`, `barrier_task`, `consolidate_task`) deben ser **funciones de nivel superior** en el archivo del nodo.
+  - Todos los valores de `ctx` y los diccionarios devueltos deben ser **serializables con `pickle` (picklables)**.
+
+### 1.4 Formatos de archivo `.lxpkg`
+
+`.lxpkg` (formato principal; `.lxext` se acepta como legado) es un archivo ZIP estándar con dos disposiciones admitidas:
+
+1. **Archivo de pack (incluye `manifest.json` en la raíz del ZIP):**
+   - Contiene `manifest.json` más todos los archivos del payload (`nodes/*.py`, `<lang>.json` o `theme.json`).
+   - Al importar: los packs `theme` y `locale` se extraen directamente a `extensions/themes/<id>/` y `extensions/locales/<id>/`. Los packs `node` con `manifest.json` se copian como `.lxpkg` y se materializan en `extensions/cache/<id>/<version>/` durante el descubrimiento.
+2. **Paquete de nodos independientes (sin `manifest.json`):**
+   - Contiene uno o más archivos `.py` de nodo en la raíz del ZIP más sidecars opcionales `<node_stem>.i18n.json`.
+   - Cada `.py` debe declarar `NODE_ID` (`<pack>.<name>`) y `NODE_AUTHOR`.
+   - Al importar, los archivos se validan por AST y se extraen en `extensions/nodes/<NODE_FOLDER o prefijo de NODE_ID>/`.
+
+Reglas de seguridad aplicadas por `_safe_zip_entries()` y `_materialize_zip()`: se rechazan las entradas ZIP con rutas absolutas, letras de unidad de Windows (`C:`), recorrido hacia arriba (`..`) o enlaces simbólicos.
+
+---
+
+## 2. Formato de paquete (`manifest.json`, esquema v2)
+
+Todos los packs (`node`, `locale`, `theme`) comparten la misma envolvente v2 validada por `ExtensionManifest.from_dict()` (`lynceus/plugins/manifest.py`).
+
+### 2.1 Referencia de campos
+
+| Campo | Tipo | Obligatorio | Reglas y comportamiento |
+| :--- | :--- | :--- | :--- |
+| `schema_version` | `int` | **Sí** | Debe ser `2`. |
+| `id` | `str` | **Sí** | Identificador del pack que cumpla `^[A-Za-z0-9_-]+$`. |
+| `version` | `str` | **Sí** | Versión que cumpla `^\d+\.\d+(\.\d+)?$` (p. ej. `"0.1.0"`, `"1.0.0"`). |
+| `author` | `str` | **Sí** | Cadena de atribución no vacía. |
+| `payload` | `dict` | **Sí** | Objeto específico del tipo (`nodes`, `catalog` o `palette`). |
+| `kind` | `str` | Recomendado | `"node"` (valor por defecto si se omite), `"locale"` o `"theme"`. |
+| `display_name` | `str` | Opcional | Título legible del pack (por defecto toma el valor de `id`). |
+| `description` | `str` | Opcional | Resumen breve del pack. |
+| `min_app_version` | `str` | Opcional | Versión mínima de LynceusScan (p. ej. `"0.1.0b6"`). |
+| `license` | `str` | Opcional | Identificador SPDX que cumpla `^[A-Za-z0-9][A-Za-z0-9.\-]*$`. Si se omite, toma `"GPL-3.0-or-later"`. |
+| `eula` | `str` | Opcional | Texto de consentimiento mostrado una sola vez antes del primer uso. La aceptación se guarda por hash SHA-256 en `%APPDATA%\LynceusScan\eulas.json`; hasta aceptarse en **File → Extensions...** (o **Archivo → Extensiones...**), se bloquea agregar o ejecutar el pack. |
+| `disclaimer` | `str` | Opcional | Aviso breve de atribución o advertencia grabado en los sidecars de procedencia de los productos (cada nodo puede sobrescribirlo con `NODE_DISCLAIMER`). |
+| `contributors` | `list` | Opcional | Lista de cadenas o de objetos `{"name", "email", "role", "years"}` (también se acepta `"credits"` como alias). |
+| `copyright` | `str` | Opcional | Aviso de copyright (p. ej. `"2026 Jane Doe"`). |
+| `tags` | `list[str]` | Opcional | Lista de palabras clave no vacías. |
+| `compatibility` | `list[str]` | Opcional | Cadenas no vacías de versiones de la app probadas con el pack. |
+| `homepage` | `str` | Opcional | Debe comenzar por `http://` o `https://`. |
+| `repository` | `str` | Opcional | Debe comenzar por `http://` o `https://`. |
+| `issues` | `str` | Opcional | Debe comenzar por `http://` o `https://`. |
+| `documentation` | `str` | Opcional | Debe comenzar por `http://` o `https://`. |
+| `donate` | `str` | Opcional | Debe comenzar por `http://` o `https://`. |
+| `changelog` | `str` | Opcional | URL o nombre de archivo del registro de cambios. |
+
+### 2.2 Ejemplos completos listos para copiar
+
+#### Pack de nodos (`kind: "node"`)
+
+En `payload.nodes`, cada entrada requiere `"id"` y `"file"`. Cada `"id"` de nodo **debe** empezar por `"<pack_id>."` seguido de un identificador que cumpla `^[A-Za-z_][A-Za-z0-9_.-]*$`, y `"file"` debe permanecer dentro de la carpeta del pack.
+
+```json
+{
+  "schema_version": 2,
+  "id": "acme_lidar",
+  "version": "1.0.0",
+  "kind": "node",
+  "display_name": "Acme Raster Tools",
+  "description": "Custom raster and table utilities for LynceusScan.",
+  "author": "Jane Doe",
+  "license": "GPL-3.0-or-later",
+  "min_app_version": "0.1.0b6",
+  "homepage": "https://example.com/acme-lidar",
+  "repository": "https://github.com/example/acme-lidar",
+  "issues": "https://github.com/example/acme-lidar/issues",
+  "tags": ["raster", "statistics"],
+  "eula": "Provided as-is without warranty of any kind. Validate outputs before operational use.",
+  "disclaimer": "Unverified research output; verify with field measurements.",
+  "payload": {
+    "nodes": [
+      {
+        "id": "acme_lidar.raster_summary",
+        "file": "nodes/raster_summary.py"
+      }
+    ]
+  }
+}
+```
+
+#### Pack de idioma (`kind: "locale"`)
+
+`payload.catalog` debe ser un nombre de archivo válido que cumpla `^[A-Za-z_][A-Za-z0-9_.-]*$` relativo a la carpeta del pack.
+
+```json
+{
+  "schema_version": 2,
+  "id": "pt-PT",
+  "version": "0.1.0",
+  "kind": "locale",
+  "display_name": "Português (Portugal)",
+  "description": "European Portuguese language pack for LynceusScan.",
+  "author": "Jane Doe",
+  "license": "GPL-3.0-or-later",
+  "payload": {
+    "catalog": "pt-PT.json"
+  }
+}
+```
+
+#### Pack de tema (`kind: "theme"`)
+
+`payload.palette` debe ser un nombre de archivo válido que cumpla `^[A-Za-z_][A-Za-z0-9_.-]*$` relativo a la carpeta del pack.
+
+```json
+{
+  "schema_version": 2,
+  "id": "nord",
+  "version": "1.0.0",
+  "kind": "theme",
+  "display_name": "Nord",
+  "description": "Arctic color palette for LynceusScan.",
+  "author": "Jane Doe",
+  "license": "GPL-3.0-or-later",
+  "payload": {
+    "palette": "theme.json"
+  }
+}
+```
+
+---
+
+## 3. Cómo escribir una extensión de nodo
+
+### 3.1 Constantes de metadatos a nivel de módulo
+
+Colócalas en el nivel superior de tu archivo `.py` usando literales AST simples:
+
+| Constante | Tipo | Obligatoria | Notas |
+| :--- | :--- | :--- | :--- |
+| `NODE_ID` | `str` | **Sí** | ID único global `"<pack>.<node>"` (p. ej. `"forestry.treetops"`). Nunca lo renombres tras publicar: los proyectos `.lynx` guardan `NODE_ID`. |
+| `NODE_NAME` | `str` | **Sí** | Nombre visible en la librería de nodos y en el lienzo. |
+| `NODE_CATEGORY` | `str` | **Sí** | Ruta de categoría en la librería. Admite anidamiento separado por `"/"` o tuplas (p. ej. `"Geospatial/Forestry"`, `"Image"`). Las raíces integradas son `"Flow"`, `"Table"`, `"Geospatial"`; las raíces personalizadas se ordenan alfabéticamente después. |
+| `NODE_SUBCATEGORY` | `str` | Opcional | Subcarpeta(s) anidadas bajo `NODE_CATEGORY` (p. ej. `"Analysis"`, `"Input"`, `"Transform"`). |
+| `NODE_AUTHOR` | `str` | **Sí** (standalone) | Obligatoria al importar archivos `.py` sueltos o paquetes sin manifiesto (y comprobada por `extension_tool validate`). Evita textos genéricos como `"test"` o `"Your Name"`. |
+| `NODE_FOLDER` | `str` | Opcional | Subcarpeta bajo `extensions/nodes/` para importaciones independientes. **Debe coincidir con el prefijo de `NODE_ID` antes del primer `.`**. |
+| `NODE_DESCRIPTION` | `str` | Opcional | Guía con texto enriquecido mostrada en el Inspector (admite `<b>`, `<code>`, `<i>`, `<br>`). |
+| `INPUTS` | `tuple` | Recomendada | Tupla de declaraciones de puertos de entrada (`()` para nodos que solo son fuente). |
+| `OUTPUTS` | `tuple` | **Sí** | Tupla de declaraciones de puertos de salida (`()` para nodos sumidero; `extension_tool validate` exige que `OUTPUTS` esté declarado). |
+| `PROCESSING_SPECS` | `dict` | **Sí** | Contrato de ejecución, archivos, memoria, estilo y esquema de parámetros. |
+| `NODE_LICENSE` | `str` | Opcional | Identificador de licencia SPDX (por defecto `"GPL-3.0-or-later"`). |
+| `NODE_EULA` | `str` | Opcional | Texto de consentimiento por nodo mostrado una sola vez antes del primer uso (equivalente en `.py` independiente al `eula` del manifiesto). |
+| `NODE_DISCLAIMER` | `str` | Opcional | Aviso grabado en los sidecars de procedencia de salida (sobrescribe el `disclaimer` del manifiesto). |
+| `NODE_COPYRIGHT` | `str` | Opcional | Cadena de aviso de copyright. |
+| `NODE_CONTRIBUTORS` | `list` | Opcional | Lista de nombres de colaboradores o diccionarios `{"name", "email", "role", "years"}`. |
+| `NODE_TAGS` | `list[str]` | Opcional | Etiquetas de búsqueda. |
+| `NODE_HOMEPAGE` / `NODE_REPOSITORY` / `NODE_ISSUES` / `NODE_DOCUMENTATION` / `NODE_DONATE` / `NODE_CHANGELOG` | `str` | Opcional | Enlaces de atribución y soporte (URLs `http(s)://`; `NODE_CHANGELOG` puede ser un nombre de archivo). |
+| `NODE_TRANSLATIONS` | `dict` | Opcional | Traducciones de respaldo en línea `{lang: {src: dst}}` (ver §3.5). |
+
+> [!TIP]
+> **`SUBGROUP_ORDER` canónico:** Al elegir `NODE_SUBCATEGORY`, los nombres estándar (`"Source"`, `"Input"`, `"Cleaning"`, `"Preprocess"`, `"Transform"`, `"QA & Topology"`, `"Geometry"`, `"QA"`, `"Terrain"`, `"Indices"`, `"Operations"`, `"Analysis"`, `"Concatenate"`, `"Export"`, `"LiDAR"`, `"Imagery"`, `"Raster"`, `"Vector"`, `"Forestry"`, `"Weather"`) aparecen en orden canónico de flujo de trabajo; cualquier otro nombre de subcategoría también funciona y se ordena alfabéticamente después.
+
+### 3.2 Sistema de puertos (`PortType`, `PortDef`, `PORT_TYPE_DEFS`)
+
+#### Jerarquía integrada de `PortType` (`lynceus/nodes/ports.py`)
+
+La Beta 6 utiliza un sistema jerárquico unificado de 6 tipos de puerto (enum `PortType`):
+
+| Miembro del Enum | ID string canónico | Color | Padre (`parent`) | Rasgos (`traits`) | Visor (`viewer_kind`) | Significado |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `PortType.DATA` | `"data"` | `#8a93a6` | `None` | `()` | `None` | Supertipo agnóstico de dominio |
+| `PortType.POINT_CLOUD` | `"point_cloud"` | `#e8a33d` | `"data"` | `()` | `None` | Nube de puntos 3D (LAS/LAZ) |
+| `PortType.RASTER` | `"raster"` | `#4caf6d` | `"data"` | `()` | `"raster"` | Grilla georreferenciada mono o multibanda |
+| `PortType.IMAGERY` | `"imagery"` | `#3cb4c8` | `"raster"` | `()` | `"raster"` | Ráster óptico/satelital multibanda + `.bands.json` |
+| `PortType.VECTOR` | `"vector"` | `#4a90d9` | `"data"` | `("table",)` | `None` | Geometría vectorial + capa de atributos |
+| `PortType.TABLE` | `"table"` | `#b98c6b` | `"data"` | `()` | `None` | Conjunto tabular (CSV / tabla GeoPackage) |
+
+#### Matriz de compatibilidad
+
+`can_connect(output_port, input_port)` calcula la alcanzabilidad a través de `parent`, `traits` y `compatible`:
+
+| Salida \ Entrada | `data` | `point_cloud` | `raster` | `imagery` | `vector` | `table` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`POINT_CLOUD`** | Sí | Sí | — | — | — | — |
+| **`RASTER`** | Sí | — | Sí | — | — | — |
+| **`IMAGERY`** | Sí | — | Sí | Sí | — | — |
+| **`VECTOR`** | Sí | — | — | — | Sí | Sí |
+| **`TABLE`** | Sí | — | — | — | — | Sí |
+| **`DATA`** | Sí | — | — | — | — | — |
+
+(Además de `ANY_PORT_ID = "__any__"`, usado internamente para fronteras de grupos).
+
+#### Declaraciones `PortDef` en `INPUTS` / `OUTPUTS`
+
+Las entradas en `INPUTS` y `OUTPUTS` son normalizadas por `port_metadata()` y pueden adoptar cualquiera de estas formas literales AST:
+
+- `PortType.RASTER` — puerto obligatorio sin etiqueta personalizada
+- `"my.custom_port"` — cadena de puerto personalizado obligatorio
+- `(PortType.RASTER, "CHM")` — puerto obligatorio con etiqueta traducida explícita `"CHM"`
+- `PortDef(port_type, name=None, required=True, group=None, accepts=None, type_var=None, dynamic=False)`:
+
+| Parámetro | Tipo | Valor por defecto | Comportamiento |
+| :--- | :--- | :--- | :--- |
+| `port_type` | `PortType \| str` | *(obligatorio)* | Tipo principal del conector, color e identidad visual. |
+| `name` | `str \| None` | `None` | Etiqueta personalizada mostrada junto al conector (traducida vía `t()`). |
+| `required` | `bool` | `True` | `False` dibuja un conector hueco (`Optional`) y nunca bloquea las ejecuciones si queda desconectado. |
+| `group` | `str \| None` | `None` | Grupo de exclusión mutua en entradas: solo un puerto de entrada que comparta la misma cadena `group` puede tener un cable conectado a la vez. |
+| `accepts` | `tuple[PortType \| str, ...] \| None` | `None` | Conector de unión polimórfica: restringe o amplía los tipos aguas arriba aceptados más allá de `port_type` (se dibuja como un conector en rombo si hay >1 tipo). Ejemplo: `PortDef(PortType.DATA, name="AOI / Source", required=False, accepts=(PortType.VECTOR, PortType.RASTER, PortType.POINT_CLOUD))`. |
+| `type_var` | `str \| None` | `None` | Enlace de tipo genérico (p. ej. `"T"`): vincula puertos de entrada y salida con el mismo `type_var` para que las salidas se especialicen automáticamente al subtipo conectado aguas arriba mediante `lowest_common_supertype`. |
+| `dynamic` | `bool` | `False` | Permite que una ranura de entrada opcional final se clone automáticamente conforme se conectan más cables (con tope `MAX_DYNAMIC_PORTS = 8`). |
+
+#### Tipos de puerto personalizados con `PORT_TYPE_DEFS`
+
+Declara tipos de puerto personalizados a nivel de módulo en `PORT_TYPE_DEFS` (una `list` o `tuple` de `dict` literales). `ast_meta()` los lee durante el descubrimiento sin importar tu módulo.
 
 ```python
-try:
-    import cv2
-except ImportError:
-    raise RuntimeError(
-        "Image Filter needs OpenCV, which is not bundled: "
-        "pip install opencv-python-headless or vendor cv2 next to this file"
-    )
+PORT_TYPE_DEFS = [
+    {
+        "id": "acme.image",
+        "display_name": "Image",
+        "color": "#7dd3a8",
+        "compatible": ("acme.image",),
+        "viewer_kind": "image",
+    },
+]
 ```
 
-## 2. Tu primer nodo en 10 minutos (nodo de procesamiento barrier)
+Claves exactas reconocidas por `ast_meta()` y `_seed_ports_from_meta()` (`lynceus/plugins/registry.py`):
 
-Un nodo **barrier** corre una vez por corrida (sin tiling): lee
-entradas, escribe productos, devuelve un payload. Copia este skeleton —
-está completo y corre:
+| Clave | Tipo | Obligatoria | Descripción |
+| :--- | :--- | :--- | :--- |
+| `"id"` | `str` | **Sí** | Identificador único en cadena (prefija con el ID de tu pack, p. ej. `"demo.image"`). |
+| `"display_name"` | `str` | **Sí** | Etiqueta legible del tipo. |
+| `"color"` | `str` | **Sí** | Color hexadecimal `"#rrggbb"` (7 caracteres). |
+| `"compatible"` | `tuple[str, ...]` o `list[str]` | **Sí\*** | IDs de puertos de entrada a los que pueden conectarse las salidas de este tipo (inclúyete a ti mismo, p. ej. `("acme.image",)`). |
+| `"parent"` | `str` | Opcional\* | ID de puerto supertipo para herencia (p. ej. `"raster"`). |
+| `"traits"` | `tuple[str, ...]` o `list[str]` | Opcional\* | IDs de puerto de capacidad adicional (p. ej. `("table",)`). |
+| `"viewer_kind"` | `str` | Opcional | Visor de vista previa integrado a usar: `"raster"`, `"image"`, `"vector"`, `"table_csv"`, `"point_cloud"`, `"mesh_3d"` o `"json"`. |
+
+*\*Nota:* `ast_meta()` acepta cualquier entrada que tenga al menos una de `"compatible"`, `"parent"` o `"traits"`, **pero `extension_tool validate` exige explícitamente `"compatible"`** en cada diccionario de `PORT_TYPE_DEFS`. Incluye siempre `"compatible"` (p. ej. `("my.type",)`). Además, declara cada ID de puerto personalizado **una sola vez** dentro de tu pack (en su módulo productor principal) para evitar advertencias de puerto duplicado o errores de definición conflictiva.
+
+### 3.3 Tareas de procesamiento (`tile_task` vs. `barrier_task`) y aislamiento de sesión
+
+Un nodo puede implementar:
+- **Solo `tile_task`**: transforma una nube de puntos por tile (p. ej. nodos de limpieza/filtrado) o genera archivos por tile.
+- **Solo `barrier_task`**: opera una sola vez sobre entradas completas (p. ej. procesamiento ráster/vectorial/tabular, nodos de entrada de archivo o consultas a APIs).
+- **Tanto `tile_task` como `barrier_task`**: procesa tiles en paralelo (`tile_task`) y luego fusiona o resume todos los resultados parciales cuando todas las tiles han terminado (`barrier_task`).
+
+#### Firmas exactas de función
+
+```python
+def tile_my_node(tile: dict, ctx: dict) -> dict:
+    ...
+
+def barrier_my_node(ctx: dict) -> dict:
+    ...
+```
+
+> [!CAUTION]
+> `barrier_task` recibe **un único argumento `(ctx: dict)`** — nunca `(upstream_results, ctx)`. Los archivos provenientes de nodos anteriores se resuelven mediante claves de ruta en `ctx` (`ctx["<port>_path"]`, `ctx["in0_path"]`, etc.).
+
+#### Claves del diccionario `tile` (pasado a `tile_task`)
+
+| Clave | Tipo | Significado |
+| :--- | :--- | :--- |
+| `"tile_id"` | `str` | Identificador único de la tile (p. ej. `"0_0"`). |
+| `"file"` | `str` | Ruta absoluta al archivo LAS/LAZ crudo generado por el tiler. |
+| `"point_count"` | `int` | Total de puntos en el archivo de la tile (incluyendo buffer). |
+| `"x_min"`, `"y_min"`, `"x_max"`, `"y_max"` | `float` | Límites completos de la tile (incluyendo buffer). |
+| `"core_x_min"`, `"core_y_min"`, `"core_x_max"`, `"core_y_max"` | `float` | Límites del núcleo (sin solape) de la tile. Usa `lynceus.processing.raster.core_mask(x, y, tile)` para excluir duplicados del buffer. |
+| `"buffer_m"` | `float` | Ancho del buffer de tile en metros. |
+| `"grid_ox"`, `"grid_oy"` | `float` | Coordenadas globales de anclaje de la grilla de tiling para alinear rásteres. |
+| `"col"`, `"row"`, `"sub_level"`, `"sub_row"`, `"sub_col"`, `"span"` | `int` | Índices de la grilla de tiles. |
+
+#### Claves del diccionario `ctx` (pasado a `tile_task` y `barrier_task`)
+
+| Clave | Tipo | Significado |
+| :--- | :--- | :--- |
+| `"session_dir"` | `str` | Directorio `artifacts/` de la corrida. **Escribe todas las salidas dentro de este directorio.** |
+| `"crs"` | `str` | Cadena CRS de la sesión (puede ser `"Unknown"` — normalízala con `clean_crs(ctx.get("crs"))` de `lynceus.nodes._point_source`). |
+| `"node_iid"` | `str` | ID de instancia en el lienzo de este nodo. |
+| `"module_id"` | `str` | El `NODE_ID` de este nodo. |
+| `"tile_scope"` | `str` | Ámbito de aislamiento de rama (`""` cuando no hay bifurcaciones paralelas, o el scope de instancia cuando existen ramas paralelas del mismo módulo). |
+| `"intermediate_ext"` | `str` | Extensión intermedia para nubes de puntos (`"laz"` o `"las"`). |
+| `"point_source_dir"` | `str` | (Opcional) `point_cloud_dir` del proveedor inmediatamente anterior. Es preferible usar `point_src(tile, ctx)` para resolver el LAZ/LAS de la tile a leer. |
+| `"file_path"` | `str` | Ruta de archivo elegida (presente en nodos de entrada que declaren `"input_file_key": "file_path"`). |
+| `"<port_id>_path"` | `str` | Ruta del producto aguas arriba indexada por ID de puerto (p. ej. `ctx["raster_path"]`, `ctx["vector_path"]`, `ctx["table_path"]`, `ctx["demo.image_path"]`). |
+| `"in<pos>_path"` / `"in<pos>_type"` | `str` | Ruta posicional de entrada y tipo de puerto concreto recibido (`"in0_path"`, `"in0_type"`, `"in1_path"`, ...). Esencial para nodos multi-entrada o polimórficos. |
+| `"<config_key>"` | `Any` | Valor resuelto del parámetro (`default` de `config_schema` sobrescrito por el Inspector). |
+| `"<flag>"` | `Any` | Banderas de contrato resueltas aguas arriba (`"classified"`, etc.). |
+| `"_raster_grid_memory_budget_bytes"` | `int` | Presupuesto de RAM por worker para operaciones ráster grandes por ventanas. |
+| `"provenance"` | `dict` | Plantilla de procedencia de la ejecución para `lynceus.processing.provenance.build_provenance(ctx, filename)`. |
+| `"acceleration"` | `dict` | `{"device": ..., "backend": ..., "available": ...}`. |
+| `"meta"` | `dict` | Diccionario de metadatos de origen del tiler. |
+
+#### Convenciones del diccionario de retorno
+
+- **Desde `tile_task`:**
+  ```python
+  return {
+      "tile_id": tile["tile_id"],
+      "node": NODE_ID,
+      "output": str(out_path),
+      # Opcionales:
+      # "warnings": ["Non-fatal per-tile warning"],
+      # "skipped": True,
+  }
+  ```
+- **Desde `barrier_task`:**
+  ```python
+  return {
+      "file": str(out_path),            # Producto principal mostrado en la galería Outputs
+      "kind": "Summary",                # Etiqueta breve del producto en inglés
+      "node": NODE_ID,
+      # Extras opcionales:
+      # "file_2": str(extra_path),      # Cualquier ruta string con extensión visualizable (.tif, .gpkg, .csv, .png, .json, ...) se expone automáticamente
+      # "display_name": "My Product",   # Etiqueta personalizada en la galería
+      # "warnings": ["Notice text"],    # Mostrado en los logs/advertencias de la UI
+      # "count": len(rows),             # Metadatos (no se trata como ruta de archivo)
+  }
+  ```
+
+#### Reglas críticas de aislamiento de sesión (`clean_out_path`, `scoped_file`, `node_iid`)
+
+Varias instancias del mismo nodo en el lienzo pueden ejecutarse en ramas paralelas (`_branch_scope_map`). Usa siempre el helper de ruta correcto para tu patrón de nodo:
+
+1. **`tile_task` que escribe tiles `POINT_CLOUD` transformadas:**
+   - Declara `"point_cloud_dir": "<folder>"` y `"output_globs": ("<folder>/**/*.laz",)` (o `"<folder>/**/*"`).
+   - Lee la entrada con `point_src(tile, ctx)` y calcula la salida con **`clean_out_path(tile, ctx, "<folder>")`** (`lynceus.nodes._point_source`), que gestiona tanto el aislamiento por `tile_scope` como `ctx["intermediate_ext"]`.
+2. **`tile_task` que escribe rásteres por tile o archivos parciales `.npz`:**
+   - Escribe bajo `scoped_dir(ctx, "<subdir>")` o `tile_raster_path(tile, ctx, "<subdir>")` de `lynceus.nodes._paths`.
+3. **`barrier_task` de procesamiento (tiene entradas aguas arriba, declara `output_files`):**
+   - Escribe cada archivo final usando **`scoped_file(ctx, "<filename>")`** (`lynceus.nodes._paths`), p. ej.:
+     ```python
+     from lynceus.nodes._paths import scoped_file
+     out_path = Path(scoped_file(ctx, "summary.csv"))
+     ```
+   - Declara `"output_files": {"<out_port>": "summary.csv"}` y `"output_globs": ("summary.csv", "*/summary.csv")` (o `("summary.*", "*/summary.*")`) para que tanto ejecuciones sin ramas como ejecuciones con ámbito por rama encuentren la caché de reúso.
+4. **`barrier_task` de entrada de archivo (declara `input_file_key` + `session_file`, SIN `output_files`):**
+   - **¡NUNCA llames a `scoped_file()`!** `extension_tool validate` falla explícitamente con un **error** si un nodo declara `session_file` sin `output_files` y llama a `scoped_file()`, porque el motor resuelve `session_file` bajo `session_dir/<fs_safe_scope(src_iid)>/<session_file>`, mientras que `scoped_file()` escribe en la raíz de la sesión cuando no hay bifurcación.
+   - Delega en `barrier_input_file(ctx, target)` (`lynceus.nodes._product_input`), o escribe directamente en:
+     ```python
+     from lynceus.nodes._paths import node_dir_name
+     out_path = Path(ctx["session_dir"]) / node_dir_name(ctx) / "image.png"
+     out_path.parent.mkdir(parents=True, exist_ok=True)
+     ```
+
+### 3.4 Referencia completa de `PROCESSING_SPECS`
+
+A continuación se listan únicamente las claves leídas realmente por `lynceus/processing/steps.py`, `lynceus/plugins/registry.py` y `lynceus/ui/inspector.py`:
+
+#### Ejecución, puertos, archivos y reúso
+
+| Clave | Tipo | Descripción |
+| :--- | :--- | :--- |
+| `"tile_task"` | `str` | Nombre de la función de nivel superior `(tile, ctx) -> dict`. |
+| `"barrier_task"` | `str` | Nombre de la función de nivel superior `(ctx) -> dict`. |
+| `"visual_task"` | `str` | Nombre opcional de función de tarea visual. |
+| `"consolidator"` | `bool` | Establece `True` solo para nodos diferidos de consolidación en sesión final. |
+| `"consolidate_task"` | `str` | Nombre de la función de consolidación `(ctx) -> dict`. |
+| `"triggers_tiling"` | `bool` | Establece `True` para fuentes de tiling LAS/LAZ crudas. |
+| `"input_ports"` / `"input_port"` | `tuple[str, ...]` / `str` | Cadena(s) de ID de puertos de entrada declarados. |
+| `"output_ports"` / `"output_port"` | `tuple[str, ...]` / `str` | Cadena(s) de ID de puertos de salida declarados. |
+| `"output_files"` | `dict[str, str]` | Mapa `{out_port_id: basename}` (o respaldo `"*"`) para salidas escritas con `scoped_file(ctx, basename)`. |
+| `"session_file"` | `str` | Nombre base canónico escrito bajo `session_dir/<node_dir_name(ctx)>/<session_file>` por barriers de entrada de archivo. |
+| `"output_globs"` | `tuple[str, ...]` | Patrones glob relativos a `session_dir` para verificar salidas escritas y copiar artefactos al reutilizar caché. Evita declarar globs que nunca coincidan con ningún archivo escrito (genera advertencias de telemetría). |
+| `"input_globs"` | `tuple[str, ...]` | Patrones glob opcionales para estimación de admisión de RAM en barriers de fragmentos por tile. |
+| `"point_cloud_dir"` | `str` | Subcarpeta bajo `session_dir` para salidas transformadas de tiles `POINT_CLOUD`. |
+| `"point_cloud_export"` | `bool` | Inyecta `_point_cloud_sources` en el `ctx` del barrier para exportación multi-tile de nubes de puntos. |
+
+#### Convención de interfaz para nodos de entrada de archivo
+
+| Clave | Tipo | Descripción |
+| :--- | :--- | :--- |
+| `"input_file_key"` | `str` | Pon `"file_path"` para mostrar un botón **Browse…** y una etiqueta de archivo en el nodo del lienzo (leído por AST). |
+| `"file_filters"` | `str` | Cadena de filtro del diálogo de archivo de Qt (p. ej. `"CSV tables (*.csv *.tsv)"`). |
+| `"kind_group"` | `str` | Usado por `barrier_input_file`: `"raster"`, `"multispectral"`, `"table_gpkg"`, `"table"`, o `"none"`/`"custom"`. |
+| `"kind_label"` | `str` | Etiqueta de tipo mostrada (p. ej. `"Image"`). |
+
+#### Banderas de contrato y planificación de memoria
+
+| Clave | Tipo | Descripción |
+| :--- | :--- | :--- |
+| `"provides"` | `dict[str, Any]` | Banderas de contrato suministradas a nodos aguas abajo (p. ej. `{"classified": True}`). |
+| `"requires"` | `dict[str, Any]` | Banderas consultivas esperadas desde aguas arriba (registra una advertencia y degrada con elegancia si no se cumplen; nunca bloquea). |
+| `"passes_flags"` | `tuple[str, ...]` | Banderas aguas arriba propagadas a través de este nodo (p. ej. `("classified",)`). |
+| `"memory_factor"` | `float` | Multiplicador de RAM en barrier sobre los bytes de entrada en disco (`0.0` = valor por defecto del motor). |
+| `"tile_weight_factor"` | `float` | Multiplicador de RAM por punto para `tile_task` (`0.0` = `1.0` por defecto). |
+| `"grid_bytes_per_cell"` | `float` | Bytes de RAM de grilla por celda para tareas de tile que escalan por área. |
+| `"grid_resolution_keys"` | `tuple[str, ...]` | Claves de configuración consultadas para la resolución de grilla (por defecto `("resolution", "cell_size")`). |
+| `"merge_copies"` | `float` | Copias de celdas en modo directo para barriers de fusión. |
+| `"merge_cell_bytes"` | `int` | Bytes por celda para el modelo de fusión (`0` = `4`, float32). |
+
+#### Estilos para QGIS (`"qml"`)
+
+Asocia nombre base del archivo de salida -> especificación de estilo (`lynceus/processing/qml_style.py`):
+- **Rampa ráster integrada:** `{"dtm_mosaic.tif": "dtm"}` o `{"out.tif": {"ramp": "chm", "reversed": False}}`
+- **Paradas ráster personalizadas:** `{"out.tif": {"name": "My Ramp", "stops": [...], "discrete": False, "min": 0.0, "max": 10.0}}`
+- **Clases vectoriales graduadas:** `{"treetops.gpkg": {"field": "height_m", "name": "Tree Height", "classes": [(0.0, 5.0, "#ffffb2", "0 - 5 m"), ...]}}`
+- **Autoestilado:** `{"out.tif": {"self_styled": True}}` (el nodo genera su propio sidecar `.qml`).
+
+#### Esquema de parámetros (`"config_schema"`)
+
+Cada clave dentro de `"config_schema"` se convierte en un widget en el **Inspector** (`lynceus/ui/inspector.py`):
+
+```python
+"config_schema": {
+    "method": {
+        "type": "str",
+        "default": "mean",
+        "label": "Summary statistic",
+        "options": [
+            ("Mean value", "mean"),
+            ("Median value", "median"),
+        ],
+        "option_hints": {
+            "mean": "Arithmetic mean across valid pixels.",
+            "median": "Robust to extreme outliers.",
+        },
+        "description": "Statistic computed across valid raster cells.",
+        "impact": "Median avoids skew from isolated canopy spikes.",
+        "group": "Statistics",
+    },
+    "nodata_value": {
+        "type": "float",
+        "default": -9999.0,
+        "minimum": -99999.0,
+        "maximum": 99999.0,
+        "step": 1.0,
+        "label": "Fallback NoData value",
+        "description": "Value used when the input raster lacks a NoData tag.",
+        "group": "Advanced",
+        "advanced": True,
+        "visible_when": {"use_custom_nodata": True},
+    },
+}
+```
+
+Claves admitidas en `config_schema`:
+- `"type"`: `"str"`, `"int"`, `"float"`, `"bool"` (nota: `"list"` también se usa en esquemas y se renderiza como caja de texto salvo que se indique `"options"`).
+- `"default"`: valor por defecto coherente con `"type"`.
+- `"label"`: etiqueta legible (si falta, usa `key.replace("_", " ")`).
+- `"description"`: tooltip y texto de ayuda de respaldo.
+- `"impact"`: texto guía mostrado debajo del widget.
+- `"group"`: encabezado visual / colapsable de grupo en el Inspector.
+- `"advanced"`: `bool` — ubica el campo bajo **Advanced options**.
+- `"minimum"` / `"min"`, `"maximum"` / `"max"`, `"step"`: límites numéricos e incremento del spinbox (`float` muestra 3 decimales).
+- `"options"` (o `"enum"`): lista de valores o tuplas de 2 elementos `(label, data)` (renderiza un `QComboBox`).
+- `"option_hints"`: `dict[str, str]` que asocia el valor `data` de cada opción con un texto guía dinámico bajo el desplegable.
+- `"visible_when"`: `dict[str, Any]` que evalúa el valor de otro parámetro (escalar, `bool` o `list`/`tuple`/`set` de valores permitidos) para mostrar u ocultar el campo dinámicamente.
+
+### 3.5 Internacionalización (sidecars `.i18n.json`)
+
+Para cada archivo de nodo `<stem>.py`, puedes colocar un archivo `<stem>.i18n.json` justo al lado (o declarar `NODE_TRANSLATIONS` en línea dentro del módulo `.py`; el sidecar tiene prioridad sobre `NODE_TRANSLATIONS`):
+
+```json
+{
+  "es": {
+    "Raster Summary": "Resumen de ráster",
+    "Compute basic statistics (min, max, mean, std) for a GeoTIFF raster.": "Calcula estadísticas básicas (mín., máx., media, desv. est.) para un ráster GeoTIFF.",
+    "Statistics": "Estadísticas",
+    "Ignore NoData pixels": "Ignorar píxeles NoData"
+  }
+}
+```
+
+- Las claves son las **cadenas originales exactas en inglés** de `NODE_NAME`, `NODE_CATEGORY`, `NODE_SUBCATEGORY`, `NODE_DESCRIPTION`, `PortDef(..., name=...)` y `config_schema` (`label`, `description`, `impact`, `group`, etiquetas de `options`, `option_hints`).
+- **Importante (`lynceus/plugins/locale.py`):** Los sidecars de nodo únicamente complementan idiomas ya habilitados por un **pack de idioma (`kind: "locale"`)** instalado. Un sidecar de nodo por sí solo nunca agrega un idioma nuevo al selector de Preferencias.
+
+### 3.6 Ejemplo completo funcional de extremo a extremo (`acme_tools`)
+
+A continuación se muestra un pack `node` completo, mínimo e idiomático (`acme_tools`) que pasa `extension_tool validate` con **cero errores y cero advertencias**.
+
+Estructura de carpetas:
+
+```text
+acme_tools/
+├── manifest.json
+└── nodes/
+    ├── raster_summary.py
+    └── raster_summary.i18n.json
+```
+
+#### `acme_tools/manifest.json`
+
+```json
+{
+  "schema_version": 2,
+  "id": "acme_tools",
+  "version": "1.0.0",
+  "kind": "node",
+  "display_name": "Acme Raster Tools",
+  "description": "Compute basic summary statistics from any GeoTIFF raster.",
+  "author": "Jane Doe",
+  "license": "GPL-3.0-or-later",
+  "min_app_version": "0.1.0b6",
+  "payload": {
+    "nodes": [
+      {
+        "id": "acme_tools.raster_summary",
+        "file": "nodes/raster_summary.py"
+      }
+    ]
+  }
+}
+```
+
+#### `acme_tools/nodes/raster_summary.py`
 
 ```python
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Copyright (c) 2026 Jane Doe <jane@example.com>
-"""Node - Uppercase CSV (stack example)."""
+# Copyright (c) 2026 Jane Doe
+"""Node -- Raster Summary (basic valid-pixel statistics to CSV)."""
 
-from lynceus.nodes.ports import PortType
+from __future__ import annotations
 
-NODE_ID = "acme.uppercase"
-NODE_NAME = "Uppercase CSV"
-NODE_CATEGORY = "Table"
+from pathlib import Path
+
+from lynceus.nodes.ports import PortDef, PortType
+
+NODE_ID = "acme_tools.raster_summary"
+NODE_NAME = "Raster Summary"
+NODE_CATEGORY = "Geospatial/Raster"
+NODE_SUBCATEGORY = "Analysis"
 NODE_AUTHOR = "Jane Doe"
-NODE_FOLDER = "acme"
+NODE_FOLDER = "acme_tools"
 NODE_LICENSE = "GPL-3.0-or-later"
+NODE_DESCRIPTION = (
+    "<b>Raster Summary</b> -- Valid-Pixel Statistics Table<br><br>"
+    "Reads band 1 of any connected raster (DTM, DSM, CHM, or imagery) and "
+    "writes a CSV table with valid pixel count, min, max, mean, and std."
+)
 
-INPUTS = (PortType.TABLE_CSV,)
-OUTPUTS = (PortType.TABLE_CSV,)
+INPUTS = (PortDef(PortType.RASTER, name="Raster"),)
+OUTPUTS = (PortType.TABLE,)
 
 PROCESSING_SPECS = {
-    "barrier_task": "barrier_uppercase",
-    "input_ports": ("table_csv",),
-    "output_files": {"table_csv": "upper.csv"},
-    "output_port": "table_csv",
-    "output_globs": ("upper.csv",),
+    "barrier_task": "barrier_raster_summary",
+    "input_ports": ("raster",),
+    "output_ports": ("table",),
+    "output_files": {"table": "raster_summary.csv"},
+    "output_globs": ("raster_summary.csv", "*/raster_summary.csv"),
     "config_schema": {
-        "column": {
-            "type": "str",
-            "default": "name",
-            "description": "Column to uppercase.",
-            "impact": "Only this column is rewritten; the rest passes through.",
-            "group": "Options",
+        "band": {
+            "type": "int",
+            "default": 1,
+            "minimum": 1,
+            "maximum": 64,
+            "label": "Band index (1-based)",
+            "description": "1-based raster band number to summarize.",
+            "group": "Input",
+        },
+        "ignore_nodata": {
+            "type": "bool",
+            "default": True,
+            "label": "Ignore NoData pixels",
+            "description": "Exclude NoData and non-finite pixels from statistics.",
+            "group": "Statistics",
         },
     },
 }
 
 
-def get_config_defaults():
-    return {"column": "name"}
-
-
-def barrier_uppercase(ctx):
+def barrier_raster_summary(ctx: dict) -> dict:
+    """Compute band summary statistics and write raster_summary.csv."""
     import csv
-    from pathlib import Path
+    import numpy as np
+    import rasterio
+    from rasterio.windows import Window
 
     from lynceus.nodes._paths import scoped_file
     from lynceus.processing import provenance
 
-    src = Path(ctx.get("table_csv_path", ""))
-    if not src.is_file():
-        raise RuntimeError("Uppercase CSV needs a table on its input")
-    column = ctx.get("column", "name")
-    out_path = Path(scoped_file(ctx, "upper.csv"))
-    with open(src, newline="", encoding="utf-8-sig") as handle:
-        rows = list(csv.DictReader(handle))
-    for row in rows:
-        if column in row and row[column]:
-            row[column] = row[column].upper()
-    with open(out_path, "w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
-        writer.writeheader()
-        writer.writerows(rows)
-    prov_doc = provenance.build_provenance(ctx, "upper.csv")
-    provenance.write_sidecar(out_path, prov_doc, {"column": column})
+    src_raw = ctx.get("raster_path") or ctx.get("in0_path") or ""
+    src_path = Path(src_raw)
+    if not src_raw or not src_path.is_file():
+        raise RuntimeError("Raster Summary requires a connected Raster input.")
+
+    band_idx = int(ctx.get("band", 1))
+    ignore_nodata = bool(ctx.get("ignore_nodata", True))
+
+    count = 0
+    total_sum = 0.0
+    total_sq = 0.0
+    min_val = float("inf")
+    max_val = float("-inf")
+
+    with rasterio.open(src_path) as ds:
+        if band_idx < 1 or band_idx > ds.count:
+            raise RuntimeError(
+                f"Raster Summary: band {band_idx} out of range (1..{ds.count})."
+            )
+        nodata = ds.nodata
+        strip = 1024
+        for r0 in range(0, ds.height, strip):
+            bh = min(strip, ds.height - r0)
+            arr = ds.read(band_idx, window=Window(0, r0, ds.width, bh)).astype(
+                np.float64
+            )
+            if ignore_nodata:
+                valid = np.isfinite(arr)
+                if nodata is not None and np.isfinite(float(nodata)):
+                    valid &= arr != float(nodata)
+                vals = arr[valid]
+            else:
+                vals = arr.ravel()
+            if vals.size == 0:
+                continue
+            count += int(vals.size)
+            total_sum += float(vals.sum())
+            total_sq += float(np.square(vals).sum())
+            min_val = min(min_val, float(vals.min()))
+            max_val = max(max_val, float(vals.max()))
+
+    mean_val = (total_sum / count) if count > 0 else float("nan")
+    var_val = max(0.0, (total_sq / count) - mean_val * mean_val) if count > 0 else float("nan")
+    std_val = float(np.sqrt(var_val)) if count > 0 else float("nan")
+
+    out_csv = Path(scoped_file(ctx, "raster_summary.csv"))
+    with out_csv.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["metric", "value"])
+        writer.writerow(["band", band_idx])
+        writer.writerow(["valid_pixels", count])
+        writer.writerow(["min", f"{min_val:.6f}" if count else ""])
+        writer.writerow(["max", f"{max_val:.6f}" if count else ""])
+        writer.writerow(["mean", f"{mean_val:.6f}" if count else ""])
+        writer.writerow(["std", f"{std_val:.6f}" if count else ""])
+
+    prov_doc = provenance.build_provenance(ctx, out_csv.name)
+    provenance.write_sidecar(out_csv, prov_doc, {"node_id": NODE_ID, "band": band_idx})
+
     return {
-        "file": str(out_path),
-        "kind": "Table",
+        "file": str(out_csv),
+        "kind": "Raster Summary",
         "node": NODE_ID,
-        "rows": len(rows),
     }
 ```
 
-Después:
-
-```
-python -m lynceus.tools.extension_tool validate acme_uppercase.py
-python -m lynceus.tools.extension_tool pack acme_uppercase.py -o uppercase.lxpkg
-```
-
-Importa `uppercase.lxpkg` vía Archivo → Extensiones → *Importar
-extensión...* (o drag & drop). Aterriza en `extensions/nodes/acme/`,
-aparece en la librería bajo Table, se cablea a cualquier salida de
-tabla, y su CSV abre en el visor de tablas de la galería.
-
-## 3. Referencia de metadata del nodo
-
-Literales a nivel de módulo (leídos por AST;
-`lynceus/plugins/registry.py`):
-
-| Constante | Requerida | Significado |
-|---|---|---|
-| `NODE_ID` | **sí** | Id único estable, convención `<carpeta>.<nodo>`. Renombrarlo huérfana proyectos guardados. |
-| `NODE_NAME` | **sí** | Etiqueta visible (traducible, §9). |
-| `NODE_AUTHOR` | **sí** | Atribución. Import rechaza archivos sin él. Debe ser un nombre real — placeholders (`Test`, `todo`, `xxx`, `your name`…) fallan revisión y `validate` avisa. |
-| `NODE_CATEGORY` | no | Nivel superior de librería (`"LiDAR"`, `"Raster"`, `"Table"`, `"Flow"`, o la tuya). |
-| `NODE_SUBCATEGORY` | no | Segundo nivel de librería. |
-| `NODE_DESCRIPTION` | no | HTML mostrado en la librería (traducible, conserva el marcado `<b>/<i>/<code>`). |
-| `NODE_FOLDER` | no | Subcarpeta de instalación; por defecto el prefijo de `NODE_ID`. |
-| `NODE_LICENSE` | no | Id SPDX; omitido ⇒ `GPL-3.0-or-later`. |
-| `NODE_EULA` | no | Texto de consentimiento mostrado una vez antes del primer uso (queda en inglés). |
-| `NODE_DISCLAIMER` | no | Texto corto estampado en la proveniencia de cada producto (§6). Queda en inglés. |
-| `NODE_HOMEPAGE` / `NODE_REPOSITORY` / `NODE_ISSUES` / `NODE_DOCUMENTATION` / `NODE_DONATE` / `NODE_COPYRIGHT` / `NODE_CONTRIBUTORS` / `NODE_TAGS` / `NODE_CHANGELOG` | no | Metadata blanda de confianza/atribución mostrada en el diálogo de Extensiones. |
-| `NODE_TRANSLATIONS` | no | Dict `{"lang": {"origen": "traducción"}}` de traducciones fallback (§9). |
-| `INPUTS` / `OUTPUTS` | — | Tuplas de `PortType`, strings de id custom, `(PortType, "etiqueta")` o `PortDef(...)` (§4). `INPUTS = ()` significa fuente. |
-| `PORT_TYPE_DEFS` | no | Tipos de puerto custom (§4). |
-| `PROCESSING_SPECS` | — | Dict de abajo; solo valores literales son visibles a la UI. |
-| `get_config_defaults()` | no | Devuelve `{clave: default}`; los defaults del motor salen del schema mismo. |
-
-## 4. Puertos
-
-Los ids de puerto builtin viven en el enum `PortType`
-(`lynceus/nodes/ports.py`): `point_cloud`, `tiles`, `dtm_tile`,
-`dsm_tile`, `dtm_mosaic`, `dsm_mosaic`, `chm_mosaic`, `grid_metrics`,
-`grid_vegetation`, `canopy_penetration`, `coverage_raster`,
-`intensity_ortho`, `strata_raster`, `vector`, `table_csv`, `table_gpkg`,
-`table`, `raster` (más `classified_point_cloud` por compatibilidad).
-
-Declarar un extremo:
-
-```python
-from lynceus.nodes.ports import PortDef, PortType
-
-INPUTS = (
-    PortType.CHM_MOSAIC,                            # entrada requerida
-    PortDef(PortType.POINT_CLOUD, required=False),  # opcional: silencio si suelta
-    PortDef(PortType.TABLE, name="Table A"),        # etiquetado (traducible)
-    PortDef(PortType.TABLE, name="Table B", group="tables"),  # grupo exclusivo
-)
-```
-
-- `required=False` hace el puerto opcional (un cable faltante es
-  silencio, nunca error). Entradas requeridas bloquean la corrida con
-  mensaje legible.
-- `group="..."` declara exclusión mutua: solo un puerto del grupo puede
-  cablearse a la vez (el canvas rechaza el segundo cable).
-- Dos entradas del **mismo** tipo llegan posicionalmente como
-  `ctx["in0_path"]`, `ctx["in1_path"]`, ... Una entrada única de un tipo
-  llega como `ctx["<port_type>_path"]` (p. ej. `ctx["table_csv_path"]`).
-  Los ids custom conservan sus puntos verbatim: el puerto `demo.image`
-  llega como `ctx["demo.image_path"]`. Cuando varios proveedores
-  podrían matchear, gana el primero — lee la clave, con `in0_path` como
-  fallback posicional.
-
-Tipos de puerto custom (sin cambios al núcleo):
-
-```python
-PORT_TYPE_DEFS = [
-    {"id": "acme.image", "display_name": "Image", "color": "#7dd3a8",
-     "compatible": ("acme.image", "raster"), "viewer_kind": "raster"},
-]
-```
-
-- `id`: string único. `display_name`: etiqueta en inglés (clave
-  traducible, §9). `color`: color `#rrggbb` de cable/plug.
-  `compatible`: tupla de ids de entrada que esta salida puede alimentar
-  (ids builtin o del mismo archivo).
-- `viewer_kind` (opcional): reusa un visor existente — `raster`
-  (GeoTIFFs con CRS), `image` (PNG/JPG/BMP/GIF/WEBP planos, sin
-  georreferencia), `vector`, `table_csv`, `point_cloud`, `json`. Hoy
-  **no hay forma** de agregar una clase de visor nueva desde una
-  extensión; elige la existente más cercana (un PNG con `viewer_kind:
-  "raster"` previsualiza como raster).
-- Ids desconocidos degradan con gracia (gris `#888888`, sin conexiones).
-- `validate` chequea forma de entradas, formato `#rrggbb`, y avisa sobre
-  ids `compatible` que no matchean builtins ni el mismo archivo (typos).
-- Declara cada id custom **una vez** entre tus archivos: el registro es
-  last-wins en orden de discovery, así que un duplicado *conflictivo*
-  recablea en silencio (`validate` lo falla entre packs y bundles, y
-  avisa en repeticiones idénticas). Productor + consumidor compartiendo
-  un tipo es el caso normal — duplica solo el acuerdo, nunca copias
-  divergentes. Validar un archivo solo avisa sobre ids declarados en sus
-  hermanos; ese aviso desaparece al validar carpeta, pack o bundle
-  juntos.
-
-## 5. Contratos de procesamiento
-
-### 5a. Tareas barrier (empieza acá — cubre inputs, combinadores, exports)
-
-Firma: `def barrier_<nombre>(ctx: dict) -> dict`. Corre **una vez por
-corrida**, después de todo el trabajo tile del que depende. Úsala para
-todo lo que no sea trabajo paralelo por tile.
-
-Claves de `ctx` en las que puedes contar:
-
-| Clave | Significado |
-|---|---|
-| `session_dir` | Dir absoluto de artifacts de la sesión. **Escribe solo bajo él** (vía `scoped_file`, nunca `session/<nombre>` hardcodeado). |
-| `node_iid` | Id de esta instancia (scoping de ramas, subcarpetas por instancia). |
-| `module_id` | Tu `NODE_ID`. |
-| `file_path` | Archivo elegido en un widget file-input (§7), o `""`. |
-| `<port_type>_path` | Salida del proveedor para una entrada de tipo único. |
-| `in0_path`, `in1_path`, ... | Salidas de proveedores para entradas repetidas del mismo tipo, en orden de declaración. |
-| `<config_key>` | Valores de tu `config_schema`, planos (defaults del schema pre-aplicados). |
-| `tile_scope` | String de scope de rama; pásalo por `scoped_file`, nunca a fingerprints. |
-
-Payload de retorno (contrato de galería + reuso):
-
-```python
-{
-    "file": str(out_path),   # DEBE existir: archivos anunciados-pero-ausentes
-                              # son error fuerte, nunca fantasma silencioso.
-    "kind": "Table",         # etiqueta humana (agrupado de galería).
-    "node": NODE_ID,
-    "warnings": [...],       # opcional; se muestran ámbar, quedan en inglés.
-    "display_name": ...,     # etiqueta opcional de hoja; default basename.
-}
-```
-
-- Claves string extra `file_2`, `csv`, ... apuntando a archivos
-  existentes se vuelven productos extra de galería. `node`/`kind`/
-  `source_file`/`warnings`/`count` y amigas son metadata, nunca productos.
-- Errores: lanza `RuntimeError("...")` con mensaje en inglés plano (la UI
-  lo muestra sobre el nodo). Todo lo que el usuario pueda rodear con
-  config va a `warnings` — los warnings **quedan en inglés por diseño**.
-- Determinismo es propiedad de corrección: mismos inputs + misma config
-  deben producir bytes idénticos (sin timestamps, sin azar,
-  estructuras ordenadas). Reuso, proveniencia y galería lo asumen.
-  (Formatos comprimidos pueden diferir byte a byte entre OS/zlib — el
-  reuso clavea fingerprints, nunca comparación de bytes — pero mantén
-  tus salidas deterministas igual.)
-
-Dónde escribir (esta regla es load-bearing — errarla rompe aguas abajo
-en silencio):
-
-- **Barrier de procesamiento/combinador** (final compartido estilo
-  mosaico): declara `output_files: {"<puerto>": "<basename>"}` y escribe
-  exactamente ese basename vía `scoped_file(ctx, "<basename>")`.
-  Aguas abajo resuelve `session/<basename>` (o el dir de scope de rama).
-- **Barrier file-input** (producto por instancia, §7): declara
-  `session_file: "<basename>"` (nombre fijo, convierte formatos cuando
-  toque) y escribe exactamente
-  `Path(ctx["session_dir"]) / ctx["node_iid"] / "<basename>"`.
-  Aguas abajo resuelve `session/<src_iid>/<basename>`, así dos inputs
-  de la misma clase conviven. `scoped_file` está **mal acá**: escribe la
-  raíz de sesión mientras el motor mira dentro de la carpeta de
-  instancia, y el consumidor recibe un path colgando.
-- Nunca hardcodees paths `session/<nombre>` a mano en ningún caso; nunca
-  escribas fuera de `session_dir`.
-
-### 5b. Tareas tile (trabajo paralelo por tile)
-
-Firma: `def tile_<nombre>(tile: dict, ctx: dict) -> dict`. Solo para
-trabajo que particiona espacialmente (nubes de puntos, rasters). Si tu
-algoritmo lee archivos enteros y escribe un producto, usa barrier (§5a)
-— el tiling es por archivo LiDAR; fuentes teseladas custom deben
-resolver a archivos point-cloud que el motor pueda teselar.
-
-Declara `"tile_task": "tile_<nombre>"` en `PROCESSING_SPECS` y lee
-entradas tile igual (paths de `ctx`). Parciales mergean en tu
-`barrier_task` o un `consolidator`.
-
-Trabajo tile pesado en memoria: el estimado de admisión asume 64 B por
-punto; declara tu working set real cuando lo excedas —
-`PROCESSING_SPECS["tile_weight_factor"]` (p. ej. 3.0 para una etapa con
-KD-tree), o `"grid_bytes_per_cell"` + `"grid_resolution_keys"` para
-grillas que escalan con el **área** del tile (ver §18).
-
-### 5c. `config_schema` (formulario del Inspector)
-
-```python
-"res_m": {
-    "type": "float",        # str | int | float | bool | str+options
-    "default": 0.5,         # debe matchear el tipo; fuente de defaults del motor
-    "minimum": 0.05, "maximum": 100.0,   # solo numéricos (int/float)
-    "options": [("Label", "value"), ...],# o "enum": [...]; pares label/data
-    "description": "...",   # qué hace (traducible, §9)
-    "impact": "...",        # cuándo subir/bajar + efectos (traducible)
-    "group": "Grid",        # header libre de sección (traducible)
-    "advanced": True,       # oculta la línea inline de impacto (el tooltip queda)
-},
-```
-
-- Tipos: `str` (también fallback para tipos faltantes/desconocidos),
-  `int` (±2³¹), `float` (3 decimales en UI — nunca cuentes con más
-  precisión editada), `bool`, select vía `options`/`enum` (los data
-  deben ser `str`/`int`/`float`).
-- Labels renderizan como `key.replace("_", " ")`; `description` +
-  `impact` van a tooltips. Los grupos son libres; reusa nombres
-  hermanos (`Grid`, `Output`, `Advanced`, `Behavior`...).
-- Restricciones: valores **JSON-serializables** (`str/int/float/bool` y
-  listas planas) — los fingerprints hacen `json.dumps` de la config sin
-  fallback. La clave `strategy` está reservada para familias estrategia
-  (§8).
-
-### 5d. Reuso (por qué importan `output_files` / `output_globs`)
-
-```python
-"output_files": {"table_csv": "upper.csv"},  # {out_port_id: basename}
-"output_port": "table_csv",
-"output_globs": ("upper.csv",),
-```
-
-Declaran el layout de sesión para que re-corridas con fingerprints
-idénticos hardlinkeen tus productos en vez de recomputar. Reglas: solo
-anuncia archivos que escribas de verdad; mantén basenames estables entre
-configs; nunca escribas fuera del dir de sesión.
-
-Extensiones variables (`.jpg` hoy, `.png` mañana): NO preserves la
-extensión fuente. Normaliza cada corrida a un `session_file` fijo
-(convierte el formato cuando toque) y declara globs literales cubriendo
-el producto **y** su sidecar, p. ej. `"session_file": "image.png"` más
-`output_globs = ("image.png", "image.meta.json")`. Rationale, verificado
-contra el motor:
-- Sin `output_files`/`session_file`, nodos aguas abajo no reciben **ningún
-  path** (el injector salta proveedores que no puede ubicar) —
-  `validate` avisa.
-- El reuso matchea globs contra basenames reales: un glob que no
-  matchea nada (p. ej. `input_image.*` para un producto guardado como
-  `photo.jpg`) deshabilita el reuso de ese nodo en silencio, para
-  siempre recomputando.
-- Los sidecars viajan solo cuando un glob matchea su basename
-  (`image.*` cubre `image.meta.json`; si no, lístalo explícito).
-- Los streams intermedios de nube cambian de formato por corrida (`.laz`
-  normal, `.las` en corridas muy grandes): declara los globs de stream
-  como `/**/*.laz` (el motor los remapea) y nunca fijes la extensión en
-  los paths que recibes (`ctx["intermediate_ext"]` la nombra).
-
-Qué cubre el fingerprint (para razonar sobre reuso): el string de id de
-módulo, los **bytes del archivo fuente del módulo** (editar tu `.py` —
-o el archivo de variante activa — siempre recomputa), tu config de
-instancia como JSON (claves ordenadas), fingerprints aguas arriba, el
-scope del lote, y la identidad del operador cuando hay. **No** incluye
-sidecars: los timestamps `generated_at` difieren legítimo entre
-corridas, así que compara bytes de producto para determinismo, nunca
-sidecars. Mantén basenames estables y salidas deterministas.
-
-### 5e. Ciclo de vida de config (renombres, bajas, versiones)
-
-- Los proyectos guardados guardan tu config como `{clave: valor}`
-  plano. Al restaurar, claves desconocidas las **ignora la UI** (solo
-  renderizan claves del schema actual) pero viajan sin daño; una clave
-  renombrada cambia el fingerprint, así el nodo recomputa seguro en vez
-  de reusar productos rancios.
-- Reglas: nunca reuses un nombre de clave dado de baja con distinto
-  significado o tipo; mantén defaults tipo-estables; `NODE_VERSION`
-  está reservado para migraciones futuras (decláralo hoy si planeas
-  cambios rompientes, la maquinaria lo honrará después).
-- Familias estrategia: el valor `strategy` viaja dentro de la config,
-  así cambiar producto/método siempre recomputa — las variantes nunca
-  comparten reuso entre claves.
-
-## 6. Proveniencia y estilos (haz lo estándar)
-
-```python
-from lynceus.processing import provenance
-
-prov_doc = provenance.build_provenance(ctx, "upper.csv")
-provenance.write_sidecar(out_path, prov_doc, {"column": column})
-```
-
-- `build_provenance` tolera claves `ctx` faltantes (cae a constantes de
-  sistema; operador solo si configurado). `write_sidecar` mergea en
-  `<stem>.meta.json` — el path del producto con su extensión
-  **reemplazada** (`Path("image.png").with_suffix(".meta.json")` →
-  `image.meta.json`, nunca `image.png.meta.json`) — sin pisar claves del
-  nodo.
-- GeoTIFF/GPKG/LAZ reciben tags embebidos automáticamente **solo** en
-  las ramas core de validación; clases custom conservan el sidecar
-  (alcanza para galería + lectura sidecar de QGIS).
-- `NODE_DISCLAIMER` (si defines uno) se embebe como `node_disclaimer`
-  en cada producto: corto, en inglés, factual.
-- Estilos QGIS: `PROCESSING_SPECS["qml"] = {"upper.csv": ...}` — id de
-  rampa raster (`"dtm"`, `"chm"`, `"ndvi"`, `"generic"`...), nombre de
-  campo vectorial, o `{"field", "classes": [...]}` / `{"name", "stops":
-  [...]}` explícito; `{"self_styled": True}` cuando escribes el `.qml`
-  tú. Sin datos válidos ⇒ se salta en silencio, nunca error.
-
-## 7. Nodos file-input por convención (sin edits al núcleo)
-
-Cualquier nodo con `input_file_key` en `PROCESSING_SPECS` recibe
-automático el item Browse + label de archivo (filtros de diálogo desde
-`file_filters`; el path elegido siempre llega como
-`ctx["file_path"]`). El barrier reusa el framework compartido con su
-**propio** dict target — sin filas de registro. `barrier_input_file`
-escribe `session/<node_iid>/<session_file>` internamente, así usarlo
-cumple la regla de layout §5a automático; solo barriers a mano deben
-replicar ese layout:
-
-```python
-PROCESSING_SPECS = {
-    "barrier_task": "barrier_input_txt",
-    "input_file_key": "file_path",
-    "file_filters": "Text files (*.txt)",
-    "output_port": "table_csv",
-    "session_file": "words.csv",
-    "kind_group": "none",     # sin rama core de validación: copia fiel
-    "kind_label": "Text",
-}
-
-def barrier_input_txt(ctx):
-    from lynceus.nodes._product_input import barrier_input_file
-    return barrier_input_file(ctx, {
-        "node_id": NODE_ID, "node_name": NODE_NAME,
-        "output_port": "table_csv", "session_file": "words.csv",
-        "kind_label": "Text", "kind_group": "none",
-    })
-```
-
-- `kind_group` elige validación: `"raster"` (aviso monobanda),
-  `"multispectral"` (chequeo multibanda), `"table_gpkg"` (SQLite),
-  cualquier otro (rama CSV), `"none"`/`"custom"`/`""` (sin opiniones —
-  para clases de producto sin rama core).
-- Cola incluida: cualquier nodo con `input_file_key` hereda también la
-  cola de archivos compartida (Browse multi-selección + *Gestionar
-  cola...*, respaldada por `lynceus/nodes/_file_queue.py`) — los
-  archivos encolados corren desatendidos, una sesión limpia por archivo,
-  y cada corrida recibe su archivo como `ctx["file_path"]`. Nada que
-  implementar de tu lado.
-- Sin `input_file_key`, un barrier corre headless sobre
-  `ctx["file_path"]` (widget genérico, sin Browse). Familias estrategia
-  con file inputs conservan registro explícito de widget (edit core) —
-  nodos planos nunca lo necesitan.
-
-## 8. Familias estrategia (variantes)
-
-Para un nodo con productos/métodos conmutables (como Input Raster con
-`strategy=dtm|dsm|chm` o Classify Ground con `pmf|csf|smrf|mcc|atin`):
-
-- **Base**: nodo normal con `NODE_ID`, `INPUTS = ()`, `OUTPUTS = ()`, y
-  un campo `strategy` en `config_schema` (default `""`) más
-  `get_config_defaults() -> {"strategy": ""}`. Sin estrategia elegida
-  el nodo es **inerte** (0 puertos) y corridas cableadas bloquean con
-  *"Select a product strategy in node(s): …"*.
-- **Variante**: un módulo **sin `NODE_ID`** declarando `VARIANT_OF`
-  (= id base), `VARIANT_KEY`, `VARIANT_LABEL`, más sus propios
-  `INPUTS`/`OUTPUTS`/`PROCESSING_SPECS`/funciones task. `requires`/
-  `provides`/puertos de la variante reemplazan los de la base; solo
-  `config_schema` mergea (la base conserva `strategy` para el
-  dropdown). El valor `strategy` viaja en el fingerprint, así las
-  variantes nunca comparten reuso.
-- Limitación (honesta): los widgets selectores Producto/Método/Merge
-  están registrados explícito en el núcleo — una familia de terceros
-  renderiza con el item genérico salvo que el núcleo la mapee. Inputs
-  standalone (§7) no necesitan registro alguno.
-
-## 9. Traducciones (tu nodo multilingüe)
-
-La app traduce por **match exacto de inglés**; claves faltantes caen a
-inglés, así traducciones parciales distribuyen seguro. Solo idiomas
-habilitados por un pack `locale` instalado se ofrecen — tus
-traducciones nunca pueden dejar la app a medio traducir solas.
-
-Qué es traducible en tu archivo (todo leído por AST):
-
-- `NODE_NAME`, `NODE_CATEGORY`, `NODE_SUBCATEGORY`, `NODE_DESCRIPTION`
-  (conserva `\n` y el marcado `<b>/<i>/<code>` intactos en
-  traducciones).
-- `config_schema`: labels (`param_name` con `_` → espacio),
-  `description`, `impact`, `group`, y labels de `options` (los data
-  quedan).
-- Etiquetas de puerto: `PortDef(..., name="Table A")` explícito o tuplas
-  `(PortType, "etiqueta")` — y `display_name`s de `PORT_TYPE_DEFS`.
-- `VARIANT_LABEL`s.
-
-Provéelas vía sidecar junto a tu archivo (`<nodo>.i18n.json`, viaja en
-`.lxpkg` automático, gana sobre todo):
+#### `acme_tools/nodes/raster_summary.i18n.json`
 
 ```json
-{"es": {"Uppercase CSV": "CSV en mayúsculas", "Table A": "Tabla A"}}
+{
+  "es": {
+    "Raster Summary": "Resumen de ráster",
+    "Band index (1-based)": "Índice de banda (desde 1)",
+    "Ignore NoData pixels": "Ignorar píxeles NoData",
+    "Statistics": "Estadísticas"
+  }
+}
 ```
 
-o vía dict `NODE_TRANSLATIONS = {"es": {...}}` en el `.py`
-(precedencia: catálogo del pack < `NODE_TRANSLATIONS` < sidecar).
+---
 
-Queda en inglés por diseño (nunca traduzcas): `NODE_ID`, warnings,
-`NODE_EULA`/`NODE_DISCLAIMER`, y tokens técnicos (`CHM`, `NODATA`,
-`LAI`, unidades, `Ctrl+…`, `JSON`/`CSV`…). Traduce sentido, no
-palabras: los impactos deben explicar qué hacer y qué se rompe, en
-lenguaje natural — una traducción palabra-por-palabra que el usuario no
-pueda accionar es peor que el inglés.
+## 4. Creación de packs de idioma (`locale`) y temas (`theme`)
 
-## 10. Packs de idioma (nuevos idiomas)
+### 4.1 Packs de idioma (`kind: "locale"`)
 
-```
-my-lang/
-  manifest.json   {"schema_version": 2, "id": "fr", "version": "0.1.0",
-                   "kind": "locale", "display_name": "...",
-                   "author": "...", "payload": {"catalog": "fr.json"}}
-  fr.json         {"fr": {"Source English string": "Translation", ...}}
+Un pack de idioma consta de `manifest.json` (`"kind": "locale"`, `"payload": {"catalog": "<lang>.json"}`) y `<lang>.json`:
+
+```json
+{
+  "es": {
+    "File": "Archivo",
+    "Run Pipeline": "Ejecutar flujo",
+    "- {n} node(s) added": "- {n} nodo(s) añadido(s)"
+  }
+}
 ```
 
-- La clave del catálogo es el código de idioma; el **set de claves
-  debería espejar el catálogo de referencia** (copia uno y traduce
-  valores — `validate` avisa sobre valores vacíos y mismatches de
-  placeholders (`{x}`)).
-- Importar el pack solo **habilita** el idioma (Preferencias →
-  General); nunca lo activa solo. El inglés siempre es fallback.
+Reglas (`lynceus/plugins/locale.py` y `lynceus/tools/extension_tool.py`):
+- La clave de nivel superior es el código de idioma (convertido a minúsculas internamente para búsqueda, p. ej. `"es"`, `"pt-br"`, `"ja"`).
+- Las claves internas son las **cadenas originales exactas en inglés**; los valores son las traducciones.
+- **Paridad de marcadores (`placeholders`):** Todo token de formato `{...}` presente en la clave en inglés (p. ej. `{n}`, `{name}`) debe aparecer con el mismo conteo de `{` / `}` en la traducción. `extension_tool validate` emite advertencias ante valores vacíos o desajustes de marcadores.
+- **Claves faltantes:** Caen silenciosamente a la cadena original en inglés.
+- **Soporte RTL:** `RTL_LANGS = ("ar",)` invierte automáticamente la disposición de Qt cuando `"ar"` está activo.
+- Catálogo base de referencia: consulta `extensions/locales/es/es.json` en el repositorio para ver el inventario completo de cadenas de la interfaz y el núcleo.
 
-## 11. Packs de tema
+### 4.2 Packs de tema (`kind: "theme"`)
 
-```
-my-theme/
-  manifest.json   {... "kind": "theme", "payload": {"palette": "theme.json"}}
-  theme.json      {"background": "#...", ...}   // 12 roles fijos abajo
-```
+Un pack de tema consta de `manifest.json` (`"kind": "theme"`, `"payload": {"palette": "theme.json"}`) y `theme.json` con cualquier subconjunto de los **12 roles fijos** (`THEME_ROLES` en `lynceus/plugins/theme.py`):
 
-| Rol | Default | Usado para |
-|---|---|---|
-| `background` | `#0b0f1a` | Ventana, lienzo, splash |
-| `surface` | `#1c2333` | Paneles, menús, relleno de nodo |
-| `border` | `#2f3a4f` | Bordes, borde de nodo |
-| `border_strong` | `#3a465c` | Hovers, selección, selección de árbol |
-| `text` | `#e6e9f0` | Texto primario, títulos, lockup del splash |
-| `text_body` | `#aeb7c6` | Texto de cuerpo/labels |
-| `muted` | `#8a93a6` | Texto secundario, cables, categorías |
-| `accent` | `#7d9fd4` | Selección, foco, progreso, links |
-| `danger` | `#e08a8a` | Hover de cerrar, errores |
-| `amber` | `#c9a86a` | Valores modificados, warnings |
-| `canvas_bg` | `#0b0f1a` | Fondo del lienzo de nodos |
-| `wire` | `#8a93a6` | Cables de conexión |
+| Rol | Hex por defecto | Propósito en QSS / QPalette / Lienzo (`lynceus/ui/theming.py`) |
+| :--- | :--- | :--- |
+| `background` | `#0b0f1a` | Fondo profundo de aplicación y ventana |
+| `surface` | `#1c2333` | Paneles, vistas de árbol, menús y relleno de nodos |
+| `border` | `#2f3a4f` | Bordes de paneles, estado hover y borde de nodos |
+| `border_strong` | `#3a465c` | Hover de botones y selección en árboles |
+| `text` | `#e6e9f0` | Texto principal (encabezados, títulos de nodos, recolor del logo) |
+| `text_body` | `#aeb7c6` | Texto de cuerpo (etiquetas de puertos/nodos) |
+| `muted` | `#8a93a6` | Texto secundario, pistas y subtítulos de categorías |
+| `accent` | `#7d9fd4` | Selección, anillos de foco y barra de progreso |
+| `danger` | `#e08a8a` | Hover de cierre y estados de error |
+| `amber` | `#c9a86a` | Resaltado de parámetros modificados y advertencias |
+| `canvas_bg` | `#0b0f1a` | Fondo del lienzo del editor de nodos |
+| `wire` | `#8a93a6` | Cables de conexión entre puertos |
 
-- Cualquier subset vale (roles faltantes caen a defaults); roles
-  desconocidos y `#rrggbb` malformados se ignoran con warning y nunca
-  tumban el arranque. Colores semánticos (verdes/rojos de estado, chips
-  de aviso, viewport 3D) quedan fijos por diseño.
-- Importar habilita el tema en Preferencias → General (aplica en vivo);
-  nunca lo activa solo.
+Ejemplo `extensions/themes/nord/theme.json`:
 
-## 12. Fuentes (setting hoy, packs mañana)
-
-Las fuentes de interfaz se eligen de **familias del sistema** en
-Preferencias → General (default = default del sistema); cada `QFont()`
-en widgets e items pintados del canvas sigue la fuente de la
-aplicación, así un setting re-skinea todo el texto. Solo se ofrecen
-faces escalables con cobertura Latin (las bitmap/símbolo/display fallan
-o rompen layouts). Nunca hardcodees una familia en un nodo o widget.
-Los packs de fuentes (`kind=font` con TTF) registrarán familias en el
-mismo selector después — hoy no escribas nada font-específico en
-extensiones.
-
-## 13. Confianza, licencia, nodos experimentales
-
-- `NODE_LICENSE`: id SPDX, omitido ⇒ `GPL-3.0-or-later`. Las
-  extensiones cargan in-process (obra derivada) y heredan GPL — la ley
-  es el límite, no el código.
-- `NODE_EULA`: texto de consentimiento mostrado **una vez** antes del
-  primer uso (queda en inglés). Úsalo para lo que el usuario deba
-  aceptar activamente.
-- `NODE_DISCLAIMER`: texto corto **estampado en cada producto** (queda
-  en inglés). Forma recomendada para trabajo no verificado/experimental
-  (algoritmos asistidos por IA, precisión sin medir): estado
-  experimental + requisito de validación profesional + responsabilidad
-  del usuario, p. ej. el gate forestal. Nunca prometas precisión que no
-  mediste.
-
-## 14. Referencia de tooling
-
-```
-# Nuevo skeleton de pack (node|locale|theme; --author requerido)
-python -m lynceus.tools.extension_tool scaffold my-pack --kind node --author "Jane Doe"
-# Distribuir: un .lxpkg por nodo (.py + sidecar viajan juntos)
-python -m lynceus.tools.extension_tool pack mynode.py -o mynode.lxpkg
-# Chequear sin instalar (errores fallan, warnings aconsejan)
-python -m lynceus.tools.extension_tool validate mynode.py
-python -m lynceus.tools.extension_tool validate mynode.lxpkg
-python -m lynceus.tools.extension_tool validate my-pack/
+```json
+{
+  "background": "#2e3440",
+  "surface": "#3b4252",
+  "border": "#434c5e",
+  "border_strong": "#4c566a",
+  "text": "#eceff4",
+  "text_body": "#d8dee9",
+  "muted": "#a2b0d0",
+  "accent": "#88c0d0",
+  "danger": "#bf616a",
+  "amber": "#ebcb8b",
+  "canvas_bg": "#2e3440",
+  "wire": "#7c8aa5"
+}
 ```
 
-En app: Archivo → Extensiones → *Importar extensión...* (abre en
-filtro Package), *Importar carpeta de pack...*, o drag & drop de
-archivos sobre el diálogo. Importa un archivo a la vez: con dos `.py`
-(p. ej. un input más su nodo de proceso), importa el primero, después
-el segundo — cada uno aterriza junto a sus hermanos por `NODE_FOLDER` y
-ambos registran en el próximo discovery. Ids `PORT_TYPE_DEFS`
-compartidos entre tus archivos están bien si son idénticos (declara una
-vez si puedes; conflictos fallan `validate`). Un `.lxpkg` de pack (con
-`manifest.json`) de clase `theme`/`locale` se extrae a
-`extensions/themes/<id>/` / `extensions/locales/<id>/` — el mismo
-layout que importar la carpeta; packs clase `node` siguen copiados
-legacy. Re-importar un pack extraído sin `force` se rechaza;
-`force=True` re-extrae encima. Import es idempotente; sobreescribir
-contenido distinto se rechaza con error salvo importado con
-`force=True` vía API. Por fila *Disable* (queda listado, fuera de
-librería/pipeline), *Remove* (borra archivos, pregunta antes), *Open
-folder*. Packs deshabilitados nunca registran — deshabilitar el
-idioma/tema activo cae a inglés / default.
+- Todos los valores deben cumplir `^#[0-9a-fA-F]{6}$`.
+- Los roles ausentes heredan la paleta oscura por defecto (las paletas parciales son válidas, aunque `extension_tool validate` advierte si se proveen menos de 12 roles). Los roles desconocidos o cadenas hexadecimales inválidas se ignoran con una advertencia.
 
-### 14b. Sin CLI (sin checkout fuente)
+---
 
-Cada artefacto de arriba es escribible a mano; el CLI solo acelera:
+## 5. Flujo de trabajo con la CLI (`lynceus.tools.extension_tool`)
 
-- **Nodo**: copia el skeleton §2 en un `.py`. Sin manifest: el diálogo
-  de importación acepta un `.py` suelto directo (chequea `NODE_ID` +
-  `NODE_AUTHOR` al entrar y reporta errores en message box).
-- **`.lxpkg` es un ZIP**: pack = archivos en la raíz del archive. Un
-  bundle no trae `manifest.json` (`.py` de nodos + sidecars
-  `<nodo>.i18n.json`); un pack completo trae `manifest.json` + payload
-  en raíz. Cualquier zip tool sirve — renombra `.zip` a `.lxpkg`.
-  Entradas unsafe (`..`, paths absolutos) se rechazan al importar.
-- **Locale/theme**: escribe a mano las formas JSON de §10/§11; importa
-  la carpeta vía *Importar carpeta de pack...* o zipeala como `.lxpkg`.
-- **`validate` no disponible**: confía en los mensajes del diálogo de
-  importación (los mismos cheques corren al entrar) más el checklist
-  §15.
+Ejecútalo desde la raíz del repositorio usando el entorno virtual del proyecto:
 
-## 15. Checklist de testing (antes de distribuir)
+### 5.1 `scaffold` — Crear un esqueleto de pack
 
-1. `validate` sobre el `.py` **y** sobre el `.lxpkg` terminado: cero errores.
-2. Importa en la app, cablea el nodo, corre: productos en galería con
-   el visor correcto; re-corrida reusa (fingerprint estable).
-3. Disable/re-enable desde el diálogo; remove y re-import limpio.
-4. Si multilingüe: claves del sidecar matchean las fuentes inglesas
-   exacto (placeholders intactos).
-5. Determinismo: corre dos veces, `diff` a los productos (bytes deben
-   matchear; sidecars pueden diferir en `generated_at`, productos no).
-6. Verifica el path real en disco de cada producto tras la primera
-   corrida (debe estar donde §5a dice que aguas abajo lo buscará).
-7. Corre dos veces y compara hashes de sidecars: idénticos salvo timestamps.
+```powershell
+# Pack de nodos
+.venv\Scripts\python -m lynceus.tools.extension_tool scaffold my_pack --kind node --author "Jane Doe"
 
-## 16. Distribución
+# Pack de idioma
+.venv\Scripts\python -m lynceus.tools.extension_tool scaffold pt-PT --kind locale --lang pt-PT --author "Jane Doe"
 
-- Un `.lxpkg` por nodo (`.py` + sidecar `<nodo>.i18n.json`, sin bundle),
-  o carpeta de pack con `manifest.json` para packs locale/theme.
-- Versión en `manifest.json` (`version` + `compatibility` con versiones
-  de app testeadas); `author` requerido, `homepage`/`repository`/
-  `issues`/`documentation`/`donate`/`changelog`/`tags`/`contributors`/
-  `copyright` opcionales pero recomendados. Los `NODE_ID`s son para
-  siempre: renombrar huérfana proyectos guardados y anula reuso.
-- Comparte vía Releases/drive/web: usuarios importan con *Importar
-  extensión...*.
+# Pack de tema
+.venv\Scripts\python -m lynceus.tools.extension_tool scaffold my_theme --kind theme --author "Jane Doe"
+```
 
-## 17. Troubleshooting
+Flags verificados para `scaffold`:
+- `path`: carpeta de destino
+- `--author` (**obligatorio**): atribución de autoría del pack
+- `--kind {node,locale,theme}` (por defecto: `node`)
+- `--name`: ID del pack (por defecto toma el nombre de la carpeta destino)
+- `--lang` (por defecto: `es`): código de idioma del catálogo (`--kind locale`)
+- `--homepage`, `--repository`, `--issues`, `--documentation`, `--donate`, `--tags` (separados por comas), `--contributors` (separados por comas) — *nota: para `--kind locale`, solo `--repository` es aceptado entre estos flags opcionales de metadatos*
+- `--force`: sobrescribe un `manifest.json` existente (conserva los archivos existentes de nodo, catálogo o paleta)
 
-| Síntoma | Causa → fix |
-|---|---|
-| Import dice "no NODE_ID / no NODE_AUTHOR" | Literales faltantes o computados — declara ambos como strings planos. |
-| El nodo nunca aparece en la librería | Pack deshabilitado; `INPUTS`/`OUTPUTS` inparseables; archivo sin `NODE_ID` se ignora (helpers). Corre `validate`. |
-| Nodo estrategia inerte (0 puertos), corrida bloqueada | Sin estrategia elegida: elige Producto/Método/Merge en el nodo. |
-| Error fantasma de barrier (`file` no escrito) | El barrier anunció un producto que nunca escribió — escribe cada archivo anunciado, siempre. |
-| Puertos no conectan | Mismatch `compatible` (chequea ids de ambos lados) o conflicto `group` en destino (un cable por grupo exclusivo). |
-| Producto sin preview | Extensión de archivo desconocida (la galería rutea: `.tif` raster, imágenes `.png/.jpg/.jpeg/.bmp/.gif/.webp`, `.gpkg` vector, `.csv/.txt` tabla, `.las/.laz` nube, `.json` árbol) o `viewer_kind` faltante en puerto custom. |
-| Idioma/tema no ofrecido | Sin pack habilitante instalado (traducciones solas nunca habilitan); pack deshabilitado. |
-| Re-corrida recomputa todo | `output_files`/`output_globs` mal o basenames inestables; config no-JSON; bytes no deterministas. |
-| Texto UI trabado en inglés | Mismatch de clave con la fuente inglesa (match exacto incl. `\n`/marcado) o idioma sin pack habilitante. |
-| `validate` avisa `input_file_key` sin `barrier_task` | El Browse mostraría pero nada corre — cablea el task o saca la clave. |
-| Aguas abajo lee paths vacíos/ausentes | El productor omitió `output_files`/`session_file`: no se inyecta path (avisa en `validate`). Normaliza a un `session_file` fijo. |
-| Aguas abajo vacío AUNQUE `session_file` declarado | El productor escribió en otro lado: los inputs deben escribir exactamente `session/<own_iid>/<session_file>` (un `scoped_file` suelto aterriza en la raíz de sesión, donde nadie mira). Chequea en disco que el archivo exista en el path inyectado. |
-| `validate` falla en port ids conflictivos | Dos archivos declaran el mismo id de puerto distinto — unifica a una definición; last-wins recablearía en silencio. |
+### 5.2 `validate` — Comprobación estática (sin ejecución de código)
 
-## 18. Modelo de ejecución (diseña nodos pesados alrededor de esto)
+```powershell
+.venv\Scripts\python -m lynceus.tools.extension_tool validate my_pack
+.venv\Scripts\python -m lynceus.tools.extension_tool validate my_pack\nodes\my_node.py
+.venv\Scripts\python -m lynceus.tools.extension_tool validate my_pack.lxpkg
+.venv\Scripts\python -m lynceus.tools.extension_tool validate my_pack\theme.json
+```
 
-- **Workers, no la app**: tareas tile y barrier corren en procesos
-  worker `spawn` separados (pool por defecto: todos los núcleos menos
-  uno, para que la GUI y el SO sigan respondiendo; conteos explícitos de
-  Preferencias/CLI se respetan), nunca en el proceso GUI. Mantén tasks
-  autocontenidas como funciones de `(tile, ctx)` / `(ctx)`: **todo lo
-  que toquen debe ser picklable** (dicts/listas/strings/números/
-  paths-como-strings planos — sin QObjects, sin file handles abiertos,
-  sin lambdas, sin cachés mutables a nivel de módulo compartidas con la
-  UI).
-- **Envelope de memoria**: el despacho se throttlea predictivo contra
-  ~70% de RAM — los tiles se estiman por puntos (64 B/punto × el
-  `tile_weight_factor` del módulo) más sus términos de grilla
-  (`grid_bytes_per_cell` × celdas a la resolución resuelta), y las
-  barreras por sus entradas en disco (× el `memory_factor` del módulo,
-  4× por defecto; derivadas numpy-pesadas declaran 10×) — y reactivo
-  (muestreo RSS achicando workers); el tiler pagina por bucket bajo
-  presupuesto en bytes. **Declara tu working set real cuando excedas los
-  defaults** (ver §5b); y diseña para el presupuesto igual: streamea
-  archivos, prefiere generadores sobre listas materializadas, cierra
-  archivos explícito.
-- **Ejecución acotada (datos grandes)**: el motor no abandona en
-  silencio productos oversized — los helpers core corren por ventanas o
-  chunks según el presupuesto de memoria y son importables para tus
-  barreras: `lynceus.processing.raster` `finish_mosaic` /
-  `stack_mosaic` / `dem_mosaic` (merges + derivadas raster por ventana,
-  byte-idénticos a la vía directa, rehusando honesto con motivo legible
-  solo cuando ni por ventanas entra) y
-  `lynceus.processing.chunked_merge` `concat_csv` / `concat_gpkg` /
-  `stream_keyed_groups` (merges de tablas por append/agrupado). Los
-  avisos de modo acotado que los helpers registran en
-  `ctx["_bounded_notes"]` llegan solos al `warnings` del payload. Tu
-  propio código de merge debería seguir la misma forma: streamear,
-  chequear fit primero, fallar legible, nunca swapear la máquina.
-- **Fallas**: cualquier excepción marca el task fallido y cascadea a
-  dependientes; el mensaje llega al nodo en el canvas y el motivo queda
-  persistido en la sesión (`error` en `provenance.json`,
-  `failure_reasons` en `session_meta.json` — el informe de cierre nombra
-  cada nodo fallido con su causa). `RuntimeError` con mensaje plano es
-  la convención; `MemoryError`/`KeyError`/crashes nativos se comportan
-  igual (fallido, nunca zombi) pero testéalos — un segfault mata solo su
-  worker.
-- **Cancel/pause**: el motor pollea flags de cancel/pausa entre tasks;
-  barriers largos deberían checkpointear a disco periódico para que una
-  corrida cancelada retome barato en re-corrida (el reuso clavea
-  archivos terminados).
-- **Orden de discovery**: `extensions/` camina ordenado y recursivo,
-  determinista — último registro gana para port ids duplicados (de ahí
-  la regla de definición única §4).
-- **Corridas headless**: `python -m lynceus.cli run proyecto.lynx`
-  maneja el mismo motor sin GUI (`validate` / `nodes list` incluidos) —
-  cómodo para testear por script.
+Acepta: un archivo `.py` de nodo, una carpeta de nodos, una carpeta de pack o `manifest.json`, un archivo `.lxpkg`/`.lxext`, o un archivo `.json` de payload (`theme.json` / `<lang>.json`). Los errores terminan con código de salida distinto de cero; las advertencias muestran recomendaciones.
 
-## 19. Sandbox y capacidades (la política honesta)
+### 5.3 `pack` — Empaquetar en `.lxpkg`
 
-- No hay **sandbox**: las extensiones cargan in-process bajo GPL (obra
-  derivada) con los mismos privilegios OS que la app — archivos, red,
-  subprocesos. Diseña tu nodo en consecuencia y di lo que hace: si toca
-  la red, spawnea procesos, o lee fuera del session dir + archivos
-  elegidos, decláralo en `NODE_DESCRIPTION` y gatea lo irreversible
-  tras el `NODE_EULA`.
-- Nunca escribas fuera de `session_dir` salvo la lectura de la fuente
-  elegida; nunca llames a casa en silencio; nunca bloquees el worker en
-  input interactivo. Los usuarios otorgan confianza por pack/nodo al
-  importar + EULA — mantenlo auditable: archivos chicos, metadata
-  literal, sin ofuscación.
+```powershell
+# Modo pack (carpeta con manifest.json, o manifest.json directamente)
+.venv\Scripts\python -m lynceus.tools.extension_tool pack my_pack -o my_pack.lxpkg
+
+# Modo paquete de nodo independiente (uno o más .py, o carpeta sin manifest.json; incluye automáticamente <stem>.i18n.json)
+.venv\Scripts\python -m lynceus.tools.extension_tool pack nodes\my_node.py -o my_node.lxpkg
+```
+
+Nombres por defecto de `-o` / `--output`: `<pack_id>.lxpkg` para un pack con `manifest.json`, `<folder>.lxpkg` para una única carpeta sin manifiesto, o `extensions.lxpkg` para múltiples archivos `.py`. Excluye `.*`, `cache/`, `__pycache__/` y `*.pyc`.
+
+---
+
+## 6. Dependencias en tiempo de ejecución y lista de verificación para agentes de IA
+
+### 6.1 Paquetes de terceros garantizados
+
+Los siguientes paquetes están verificados explícitamente en `tests/test_packaging.py` (`test_guaranteed_third_party_imports`) y fijados en `requirements.txt` para el instalador de Windows:
+
+| Nombre de importación | Paquete (`requirements.txt`) | Notas |
+| :--- | :--- | :--- |
+| `numpy` | `numpy==2.5.2` | Arreglos y cálculo vectorizado |
+| `laspy` (+ `lazrs`) | `laspy[lazrs]==2.7.0` | Lectura/escritura de nubes LAS/LAZ |
+| `rasterio` | `rasterio==1.5.1` | Lectura/escritura GeoTIFF/VRT (GDAL/PROJ incluidos) |
+| `scipy` | `scipy==1.18.1` | Árboles KD espaciales, filtros y rutinas científicas |
+| `shapely` | `shapely==2.1.2` | Operaciones de geometría vectorial |
+| `geopandas` | `geopandas==1.1.4` | GeoDataFrames (motor `pyogrio`) |
+| `psutil` | `psutil==7.2.2` | Inspección de RAM y CPU |
+| `PIL` | `Pillow==12.3.0` | Codificación/decodificación de imágenes ráster |
+| `PySide6` | `PySide6[Essentials,Addons]==6.11.2` | Solo GUI (**no importar en nodos**) |
+| `OpenGL` | `PyOpenGL==3.1.10` | Solo visor 3D (**no importar en nodos**) |
+
+Paquetes adicionales fijados en `requirements.txt` y empaquetados en `build/LynceusScan.spec`: `pandas==3.0.5`, `pyogrio==0.13.0`, `affine==3.0.0`, `contourpy==1.3.3`, `openpyxl==3.1.5`, `ezdxf==1.4.5` (además de la biblioteca estándar de Python 3.13).
+
+**NO garantizados (no asumas que están instalados):** `matplotlib` (excluido explícitamente en `LynceusScan.spec`), `scikit-learn`, `torch`, `cv2`, `pdal`, `open3d`, `requests`, ni ningún paquete de PyPI no listado. Si tu nodo usa paquetes opcionales, envuelve la importación en `try / except ImportError` y lanza un `RuntimeError` claro.
+
+### 6.2 Lista de verificación (Do / Don't) para agentes de IA y autores
+
+- **HAZ (`DO`)** mantener `NODE_*`, `INPUTS`, `OUTPUTS` y `PORT_TYPE_DEFS` como literales simples evaluables por AST a nivel de módulo.
+- **HAZ (`DO`)** validar con `python -m lynceus.tools.extension_tool validate <target>` antes de dar el trabajo por terminado.
+- **HAZ (`DO`)** usar `scoped_file(ctx, filename)` en barriers de procesamiento, `clean_out_path(tile, ctx, folder)` en `tile_task` de `POINT_CLOUD`, `scoped_dir(ctx, subdir)` para rásteres/parciales por tile, y `node_dir_name(ctx)` / `barrier_input_file()` para barriers de entrada de archivo (`input_file_key` + `session_file`).
+- **HAZ (`DO`)** incluir `"*/<filename>"` junto a `"<filename>"` en `output_globs` al usar `scoped_file()` para que las ejecuciones con ámbito por rama coincidan limpiamente con la caché de reúso.
+- **HAZ (`DO`)** comprobar `str(raw_path)` antes de envolver en `Path(...)` (¡porque `Path("")` equivale a `Path(".")`, que sí existe!).
+- **HAZ (`DO`)** respetar `ctx["_raster_grid_memory_budget_bytes"]` y lecturas por ventanas con `rasterio` al procesar mosaicos completos para evitar errores de falta de memoria (OOM).
+- **HAZ (`DO`)** usar `lynceus.resources.resource_path(...)` para recursos del núcleo si fuera necesario, y resolver datos propios de la extensión respecto a `Path(__file__).resolve().parent`, nunca respecto a `Path.cwd()`.
+- **NO (`DON'T`)** importes `PySide6`, `OpenGL` ni ningún módulo de interfaz gráfica dentro del `.py` de un nodo.
+- **NO (`DON'T`)** definas `barrier_task` con dos parámetros `(upstream_results, ctx)` — el motor siempre llama a `barrier_task(ctx)`.
+- **NO (`DON'T`)** llames a `scoped_file()` en un nodo que declare `session_file` sin `output_files` (`extension_tool validate` lo rechaza).
+- **NO (`DON'T`)** uses valores de marcador en `NODE_AUTHOR` (`"Your Name"`, `"test"`, `"todo"`).
+- **NO (`DON'T`)** escribas fuera de `ctx["session_dir"]` ni modifiques los archivos de entrada en su lugar.
+
+---
+
+## 7. Distribución e instalación
+
+### 7.1 Instalar en LynceusScan (usuarios)
+
+1. Abre LynceusScan y ve a **File → Extensions...** (o **Archivo → Extensiones...** si usas el pack de idioma español).
+2. Instala mediante cualquiera de estas opciones:
+   - Haz clic en **Import extension...** (**Importar extensión...**) y selecciona un archivo `.lxpkg` (o `.lxext` / `.py` / `manifest.json`),
+   - Haz clic en **Import pack folder...** (**Importar carpeta de pack...**) y selecciona una carpeta descomprimida que contenga `manifest.json`, o
+   - **Arrastra y suelta** un `.lxpkg` / `.py` / carpeta de pack directamente sobre el diálogo de Extensiones.
+3. Si el pack o el nodo declara `eula` / `NODE_EULA`, revísalo y acéptalo en el diálogo de Extensiones antes de añadir el nodo al lienzo o ejecutar un flujo.
+
+### 7.2 Compartir con la comunidad
+
+Publica tu `.lxpkg` o carpeta de pack validada en el repositorio comunitario del catálogo de extensiones:  
+<https://github.com/Danico19827/LynceusScan-Extensions>

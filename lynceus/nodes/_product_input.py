@@ -33,11 +33,25 @@ import each other. `kind_group` selects the validation branch.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
+
+_MASK_BLOCK = 2048
+
+
+def _raster_band_count(path: Path) -> int:
+    """Best-effort band count of ``path`` (defaults to 1 on error)."""
+    import rasterio
+
+    try:
+        with rasterio.open(str(path)) as ds:
+            return int(ds.count)
+    except Exception:
+        return 1
 
 
 def _raster_validation_warnings(
-    path: Path, multiband: bool = False, product: str = "raster"
+    path: Path, multiband: bool | None = False, product: str = "raster"
 ) -> list[str]:
     """Validation notices for rasters (CRS, georeferencing, bands)."""
     import rasterio
@@ -46,6 +60,7 @@ def _raster_validation_warnings(
     warnings: list[str] = []
     try:
         with rasterio.open(str(path)) as ds:
+            count = int(ds.count)
             if ds.crs is None:
                 warnings.append(
                     "Imported raster has no coordinate reference system (CRS); "
@@ -56,12 +71,12 @@ def _raster_validation_warnings(
                     "Imported raster has no geotransform; cells cannot be "
                     "projected to ground coordinates."
                 )
-            if ds.count > 1 and not multiband:
+            if multiband is False and count > 1:
                 warnings.append(
-                    f"Imported {product} has {ds.count} bands; "
+                    f"Imported {product} has {count} bands; "
                     "only band 1 is used."
                 )
-            if multiband and ds.count < 2:
+            if multiband is True and count < 2:
                 warnings.append(
                     f"Expected a multiband {product} with 2+ bands; this file "
                     "has only 1 band — check the selected product."
@@ -75,9 +90,11 @@ def _table_validation_warnings(path: Path) -> list[str]:
     """Validation notices for CSV tables (header + readable rows)."""
     import csv
 
+    from lynceus.processing.tabular_io import open_csv_text
+
     warnings: list[str] = []
     try:
-        with open(path, newline="", encoding="utf-8-sig") as handle:
+        with open_csv_text(path) as handle:
             reader = csv.DictReader(handle)
             header = reader.fieldnames or []
             _first = next(reader, None)
@@ -92,31 +109,204 @@ def _table_validation_warnings(path: Path) -> list[str]:
 
 def _gpkg_validation_warnings(path: Path) -> list[str]:
     """Validation notices for GeoPackages (readable SQLite + attribute tables)."""
-    import sqlite3
+    from lynceus.processing.tabular_io import gpkg_user_tables
 
     warnings: list[str] = []
     try:
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        try:
-            tables = [
-                row[0]
-                for row in con.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' "
-                    "AND name NOT LIKE 'gpkg_%' AND name NOT LIKE 'sqlite_%' "
-                    "AND name NOT LIKE 'rtree_%' ORDER BY name"
-                ).fetchall()
-            ]
-            if not tables:
-                warnings.append(
-                    "Imported GeoPackage has no attribute tables to join."
-                )
-        finally:
-            con.close()
+        tables = gpkg_user_tables(path)
+        if not tables:
+            warnings.append(
+                "Imported GeoPackage has no attribute tables to join."
+            )
     except Exception as exc:
         raise RuntimeError(
             f"Not a valid GeoPackage: {path.name} ({exc})"
         ) from exc
     return warnings
+
+
+def _parse_nodata_override(raw: str) -> list[float]:
+    """Parse comma-separated finite extra NODATA sentinel values."""
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    values: list[float] = []
+    for part in text.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            val = float(tok)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Input Raster: invalid nodata_override value {tok!r}"
+            ) from exc
+        if not math.isfinite(val):
+            raise RuntimeError(
+                f"Input Raster: non-finite nodata_override value {tok!r}"
+            )
+        if val not in values:
+            values.append(val)
+    return values
+
+
+def _detect_zero_void_collar(path: Path) -> tuple[bool, float | None]:
+    """Detect untagged 0.0 void margins separated by >= 20 m from real elevation."""
+    import numpy as np
+    import rasterio
+    from rasterio.windows import Window
+
+    with rasterio.open(str(path)) as src:
+        nodata = src.nodata
+        dtype_obj = np.dtype(src.dtypes[0])
+        width, height = int(src.width), int(src.height)
+        tag = None
+        if nodata is not None and not (
+            isinstance(nodata, float) and math.isnan(nodata)
+        ):
+            tag = dtype_obj.type(nodata)
+
+        if width * height <= 2_000_000:
+            row_starts = range(0, height, 1024)
+            windows = (
+                Window(0, start, width, min(1024, height - start))
+                for start in row_starts
+            )
+            col_stride = 1
+        else:
+            col_stride = max(1, (width + 65535) // 65536)
+            eff_w = max(1, (width + col_stride - 1) // col_stride)
+            target_rows = max(32, min(64, 1_000_000 // eff_w))
+            rows = np.unique(
+                np.linspace(0, height - 1, min(height, target_rows), dtype=int)
+            )
+            windows = (Window(0, int(r), width, 1) for r in rows)
+
+        has_zero = False
+        min_abs_nonzero = math.inf
+        for win in windows:
+            band = src.read(1, window=win)
+            if col_stride > 1:
+                band = band[:, ::col_stride]
+            valid = np.isfinite(band)
+            if tag is not None:
+                valid &= band != tag
+            vals = band[valid]
+            if vals.size == 0:
+                continue
+            if not has_zero and bool((vals == 0).any()):
+                has_zero = True
+            nz = vals[vals != 0]
+            if nz.size:
+                local_min = float(np.min(np.abs(nz)))
+                if local_min < min_abs_nonzero:
+                    min_abs_nonzero = local_min
+
+        if has_zero and math.isfinite(min_abs_nonzero) and min_abs_nonzero >= 20.0:
+            return True, min_abs_nonzero
+        return False, None
+
+
+def _resolve_masked_nodata(src, mask_values: tuple[float, ...]) -> float | int:
+    """Resolve an appropriate output NODATA sentinel matching ``src.dtypes[0]``."""
+    import numpy as np
+
+    if src.nodata is not None:
+        return src.nodata
+    dtype_obj = np.dtype(src.dtypes[0])
+    if dtype_obj.kind == "f":
+        return -9999.0
+    if dtype_obj.kind == "i":
+        return -9999 if dtype_obj.itemsize >= 2 else -128
+    info = np.iinfo(dtype_obj)
+    first = int(round(mask_values[0]))
+    if info.min <= first <= info.max:
+        return first
+    return 0
+
+
+def _stream_copy_mask_nodata(
+    src_path: Path,
+    tmp_path: Path,
+    *,
+    mask_values: tuple[float, ...],
+    prov_doc: dict | None,
+) -> int:
+    """Copy a raster in 2048x2048 sparse windows while masking ``mask_values`` to NODATA."""
+    import numpy as np
+    import rasterio
+    from rasterio.windows import Window
+
+    from lynceus.processing.raster_io import _open_tiled_output, _stamp_provenance_tag
+
+    masked_total = 0
+    tmp_path.parent.mkdir(parents=True, exist_ok=True)
+    with rasterio.open(str(src_path)) as src:
+        dtype_str = str(src.dtypes[0])
+        dtype_obj = np.dtype(dtype_str)
+        out_nodata = _resolve_masked_nodata(src, mask_values)
+        out_fill = (
+            float("nan")
+            if isinstance(out_nodata, float) and math.isnan(out_nodata)
+            else dtype_obj.type(out_nodata)
+        )
+        src_tag = None
+        if src.nodata is not None and not (
+            isinstance(src.nodata, float) and math.isnan(src.nodata)
+        ):
+            src_tag = dtype_obj.type(src.nodata)
+        typed_masks = tuple(dtype_obj.type(v) for v in mask_values)
+
+        width, height = int(src.width), int(src.height)
+        count = int(src.count)
+        descriptions = tuple(src.descriptions or ())
+
+        try:
+            with _open_tiled_output(
+                tmp_path,
+                width,
+                height,
+                src.transform,
+                src.crs,
+                out_nodata,
+                count,
+                dtype_str,
+            ) as dst:
+                _stamp_provenance_tag(dst, prov_doc)
+                for band_idx, desc in enumerate(descriptions, start=1):
+                    if desc:
+                        dst.set_band_description(band_idx, desc)
+
+                for br0 in range(0, height, _MASK_BLOCK):
+                    bh = min(_MASK_BLOCK, height - br0)
+                    for bc0 in range(0, width, _MASK_BLOCK):
+                        bw = min(_MASK_BLOCK, width - bc0)
+                        win = Window(bc0, br0, bw, bh)
+                        data = src.read(window=win)
+
+                        valid = np.isfinite(data)
+                        if src_tag is not None:
+                            valid &= data != src_tag
+                        if not valid.any():
+                            continue
+
+                        extra_drop = np.zeros_like(valid, dtype=bool)
+                        for mv in typed_masks:
+                            extra_drop |= valid & (data == mv)
+                        if extra_drop.any():
+                            masked_total += int(extra_drop.sum())
+                            data = data.copy()
+                            data[~valid | extra_drop] = out_fill
+                            valid &= ~extra_drop
+
+                        if not valid.any():
+                            continue
+                        dst.write(data, window=win)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+    return masked_total
 
 
 def barrier_input_file(ctx: dict, target: dict) -> dict:
@@ -144,37 +334,125 @@ def barrier_input_file(ctx: dict, target: dict) -> dict:
     warnings: list[str] = []
     kind_group = target.get("kind_group", "raster")
     kind_label = target.get("kind_label", "raster")
+    mask_values: list[float] = []
+    band_count = 1
     if kind_group in ("none", "custom", ""):
         # Third-party product kinds without a core validation branch:
         # copy faithfully, no format opinions.
         pass
     elif kind_group == "raster":
-        warnings.extend(_raster_validation_warnings(src, product=kind_label))
+        mb_mode = None if target.get("allow_multiband") else False
+        warnings.extend(
+            _raster_validation_warnings(
+                src, multiband=mb_mode, product=kind_label
+            )
+        )
+        band_count = _raster_band_count(src)
     elif kind_group == "multispectral":
         warnings.extend(
-            _raster_validation_warnings(src, multiband=True, product=kind_label)
+            _raster_validation_warnings(
+                src, multiband=True, product=kind_label
+            )
         )
+        band_count = _raster_band_count(src)
     elif kind_group == "table_gpkg":
         warnings.extend(_gpkg_validation_warnings(src))
     else:
         warnings.extend(_table_validation_warnings(src))
 
-    dst = session / str(ctx.get("node_iid") or "") / target["session_file"]
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic copy: a crash mid-copy must never leave a half-written
-    # product behind (the next run would reuse a corrupt file).
-    import os
-
-    tmp = dst.with_name(dst.name + ".tmp")
-    shutil.copy2(str(src), str(tmp))
-    os.replace(str(tmp), str(dst))
-
-    prov_doc = provenance.build_provenance(ctx, str(dst.name))
+    style_preset = str(ctx.get("style_preset") or "auto").strip().lower()
     if kind_group in ("raster", "multispectral"):
-        provenance.embed_tiff_tags(dst, prov_doc)
-    elif kind_group == "table_gpkg":
-        provenance.embed_gpkg_metadata(dst, prov_doc)
-    provenance.write_sidecar(dst, prov_doc, {"source_file": str(src)})
+        mask_values = _parse_nodata_override(str(ctx.get("nodata_override", "") or ""))
+        zero_mode = str(ctx.get("mask_zero_collars", "auto") or "auto").strip().lower()
+        if zero_mode not in {"auto", "always", "off"}:
+            raise RuntimeError(
+                f"Input Raster: invalid mask_zero_collars mode {zero_mode!r}"
+            )
+        if zero_mode == "always":
+            if 0.0 not in mask_values:
+                mask_values.append(0.0)
+        elif (
+            zero_mode == "auto"
+            and band_count == 1
+            and style_preset != "chm"
+            and kind_label in ("DTM", "DSM", "Raster")
+            and 0.0 not in mask_values
+        ):
+            detected, near_elev = _detect_zero_void_collar(src)
+            if detected and near_elev is not None:
+                mask_values.append(0.0)
+                warnings.append(
+                    f"Detected untagged 0.0 void margins on {kind_label} "
+                    f"(non-zero elevations start near {near_elev:.1f}); "
+                    "masked 0.0 as NODATA."
+                )
+
+    from lynceus.nodes._paths import node_dir_name
+
+    dst = session / node_dir_name(ctx) / target["session_file"]
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    prov_doc = provenance.build_provenance(ctx, str(dst.name))
+
+    if kind_group in ("raster", "multispectral") and mask_values:
+        try:
+            masked_cells = _stream_copy_mask_nodata(
+                src,
+                tmp,
+                mask_values=tuple(mask_values),
+                prov_doc=prov_doc,
+            )
+            tmp.replace(dst)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+        provenance.write_sidecar(
+            dst,
+            prov_doc,
+            {
+                "source_file": str(src),
+                "masked_nodata_values": mask_values,
+                "masked_cells": masked_cells,
+            },
+        )
+    else:
+        # Atomic copy: a crash mid-copy must never leave a half-written
+        # product behind (the next run would reuse a corrupt file).
+        try:
+            shutil.copy2(str(src), str(tmp))
+            tmp.replace(dst)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+        if kind_group in ("raster", "multispectral"):
+            provenance.embed_tiff_tags(dst, prov_doc)
+        elif kind_group == "table_gpkg":
+            provenance.embed_gpkg_metadata(dst, prov_doc)
+        provenance.write_sidecar(dst, prov_doc, {"source_file": str(src)})
+
+    if kind_group in ("raster", "multispectral"):
+        src_bands = src.with_suffix(".bands.json")
+        if src_bands.is_file():
+            try:
+                dst.with_suffix(".bands.json").write_bytes(src_bands.read_bytes())
+            except OSError:
+                pass
+        if target.get("self_styled"):
+            from lynceus.processing.qml_style import (
+                generate_qml,
+                style_passthrough_raster,
+            )
+
+            src_qml = src.with_suffix(".qml")
+            if style_preset in ("dtm", "dsm", "chm", "generic"):
+                generate_qml(str(dst), ramp_key=style_preset)
+            elif src_qml.is_file() and not mask_values:
+                try:
+                    dst.with_suffix(".qml").write_bytes(src_qml.read_bytes())
+                except OSError:
+                    style_passthrough_raster(dst, in_path=src)
+            else:
+                style_passthrough_raster(dst, in_path=src)
 
     payload = {
         "file": str(dst),

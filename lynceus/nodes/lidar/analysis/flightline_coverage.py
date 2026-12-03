@@ -15,32 +15,33 @@ from lynceus.nodes.ports import PortType
 
 NODE_ID = "lynceus.nodes.lidar.analysis.flightline_coverage"
 NODE_NAME = "Flightline Coverage"
-NODE_CATEGORY = "LiDAR"
+NODE_CATEGORY = "Geospatial/LiDAR"
 
 NODE_SUBCATEGORY = "Analysis"
 
 NODE_DESCRIPTION = (
-    "<b>Flightline Coverage</b> -- Unique Lines Per Cell<br><br>"
-    "Quality-control map of how many flight lines cover each cell. Useful to "
-    "spot swath edges, drop-outs or overlapping strips in the survey.<br><br>"
-    "<b>Process:</b> Counts distinct <i>point_source_id</i> values per cell "
-    "(coverage mode) or the point density per cell (density mode). If the "
-    "source has no <i>point_source_id</i> dimension, the map is NODATA with a "
-    "warning.<br><br>"
-    "<b>Tips:</b> Cells with a single line are prone to gaps and edge "
-    "effects; plan extra strips there. Use <i>density</i> mode to check where "
-    "point density falls below requirements."
+    "<b>Flightline Coverage</b> -- Swath Overlap Quality Check<br><br>"
+    "Creates a quality-control raster showing how many distinct flight passes "
+    "(swaths) covered each part of the survey, helping you spot strip seams, "
+    "coverage gaps, or heavy overlap.<br><br>"
+    "<b>How it works:</b> Counts unique flight-line IDs "
+    "(<i>point_source_id</i>) inside each grid cell, or switches to simple "
+    "point density per pixel.<br><br>"
+    "<b>Tips:</b> Areas with only 1 flight line are more vulnerable to missing "
+    "returns or scan-edge distortion. Note: requires <i>point_source_id</i> to "
+    "be populated in the source file for line counting."
 )
 
 INPUTS = (PortType.POINT_CLOUD,)
-OUTPUTS = (PortType.COVERAGE_RASTER,)
+OUTPUTS = (PortType.RASTER,)
 
 PROCESSING_SPECS = {
     "tile_task": "tile_flightline_coverage",
     "barrier_task": "barrier_flightline_coverage",
+    "tile_weight_factor": 0.25,
     "input_port": "point_cloud",
-    "output_files": {"coverage_raster": "coverage_mosaic.tif"},
-    "output_port": "coverage_raster",
+    "output_files": {"raster": "coverage_mosaic.tif"},
+    "output_port": "raster",
     "input_globs": ("coverage/**/*.tif",),
     "output_globs": ("coverage/**/*.tif", "coverage_mosaic.tif"),
     # CountAccumulator (int32 count + float32 sum): the tile grid scales
@@ -55,18 +56,27 @@ PROCESSING_SPECS = {
         "resolution": {
             "type": "float",
             "default": 1.0,
-            "minimum": 0.1,
+            "minimum": 0.01,
             "maximum": 10.0,
-            "description": "Grid cell size in meters for the coverage raster.",
-            "impact": "Smaller cells reveal finer strip details but increase noise from point sparsity. Larger cells smooth coverage over the swath.",
+            "label": "Grid cell size (m)",
+            "description": "Pixel resolution of the quality-control map in meters.",
+            "impact": "Smaller pixels show narrow swath seams accurately; 1-2 m is fast and clear for full-survey coverage checks.",
             "group": "Grid",
         },
         "mode": {
             "type": "str",
             "default": "coverage",
-            "options": ["coverage", "density"],
-            "description": "Output metric: unique lines per cell or point density per cell.",
-            "impact": "coverage counts distinct flight lines (0-65535). density counts points per cell, useful to check point distribution intensity.",
+            "label": "Output metric",
+            "options": [
+                ("Unique flight lines per cell", "coverage"),
+                ("Total points per cell (density check)", "density"),
+            ],
+            "option_hints": {
+                "coverage": "Counts how many distinct flight passes overlap at each pixel (1 = single swath, 2+ = overlap zone).",
+                "density": "Counts raw returns per pixel to highlight double-dense overlap strips visually.",
+            },
+            "description": "Whether each pixel counts distinct flight passes or total points.",
+            "impact": "Use Unique flight lines to verify swath geometry; switch to Total points to check where overlap doubles point density.",
             "group": "Output",
         },
         "nodata_value": {
@@ -74,8 +84,9 @@ PROCESSING_SPECS = {
             "default": -9999.0,
             "minimum": -99999.0,
             "maximum": 99999.0,
-            "description": "Value written to cells with no data in the GeoTIFF.",
-            "impact": "Should match the convention of your GIS software. Almost always -9999.0.",
+            "label": "Empty-cell value (NoData)",
+            "description": "Numeric code written to pixels with zero points or missing flight-line IDs.",
+            "impact": "Standard GIS convention is -9999.0. Change only to match an external specification.",
             "group": "Advanced",
             "advanced": True,
         },
@@ -83,8 +94,6 @@ PROCESSING_SPECS = {
 }
 
 
-def get_config_defaults() -> dict:
-    return {k: v["default"] for k, v in PROCESSING_SPECS["config_schema"].items()}
 
 
 def tile_flightline_coverage(tile: dict, ctx: dict) -> dict:
@@ -94,12 +103,18 @@ def tile_flightline_coverage(tile: dict, ctx: dict) -> dict:
 
     from lynceus.processing import provenance
     from lynceus.processing.raster import (
+        RASTER_GRID_BYTES_PER_CELL,
         CountAccumulator,
+        tile_grid_fits,
+        tile_grid_geometry,
         write_geotiff,
+        write_windowed_tile_raster,
     )
     from lynceus.processing.tiler import _laz_backend
 
-    out_path = _raster_path(tile, ctx)
+    from lynceus.nodes._paths import tile_raster_path
+
+    out_path = tile_raster_path(tile, ctx, "coverage")
     if Path(out_path).exists():
         return {"tile_id": tile["tile_id"], "node": NODE_ID, "output": out_path}
 
@@ -109,42 +124,87 @@ def tile_flightline_coverage(tile: dict, ctx: dict) -> dict:
     nodata = float(ctx.get("nodata_value", -9999.0))
 
     src = point_src(tile, ctx)
-    acc = CountAccumulator(
-        tile,
-        cell_size,
-        memory_budget_bytes=ctx.get("_raster_grid_memory_budget_bytes"),
-    )
+    grid_budget = ctx.get("_raster_grid_memory_budget_bytes")
+    transform, cols, rows = tile_grid_geometry(tile, cell_size)
+    fits, _ = tile_grid_fits(cols, rows, RASTER_GRID_BYTES_PER_CELL, grid_budget)
+    backend = _laz_backend()
     needs_source = mode == "coverage"
     has_source = False
-    with laspy.open(src, laz_backend=_laz_backend()) as reader:
-        has_source = (
-            "point_source_id"
-            in list(reader.header.point_format.dimension_names)
+
+    if fits:
+        acc = CountAccumulator(
+            tile,
+            cell_size,
+            memory_budget_bytes=grid_budget,
         )
-        if has_source or not needs_source:
-            for chunk in reader.chunk_iterator(2_000_000):
-                x = np.asarray(chunk.x)
-                y = np.asarray(chunk.y)
-                mask = acc.extent_mask(x, y)
-                if not mask.any():
-                    continue
-                if needs_source:
-                    # Native dtype (uint16 per LAS): no upcast copy.
-                    sid = np.asarray(chunk.point_source_id)
-                    acc.add_unique(x[mask], y[mask], sid[mask])
-                else:
-                    acc.add(x[mask], y[mask])
+        with laspy.open(src, laz_backend=backend) as reader:
+            has_source = (
+                "point_source_id"
+                in list(reader.header.point_format.dimension_names)
+            )
+            if has_source or not needs_source:
+                for chunk in reader.chunk_iterator(2_000_000):
+                    x = np.asarray(chunk.x)
+                    y = np.asarray(chunk.y)
+                    mask = acc.extent_mask(x, y)
+                    if not mask.any():
+                        continue
+                    if needs_source:
+                        # Native dtype (uint16 per LAS): no upcast copy.
+                        sid = np.asarray(chunk.point_source_id)
+                        acc.add_unique(x[mask], y[mask], sid[mask])
+                    else:
+                        acc.add(x[mask], y[mask])
 
-    result_mode = "unique" if needs_source else "count"
-    grid, transform = acc.result(result_mode, nodata=nodata)
-    degrade = needs_source and not has_source
-    if degrade:
-        grid = np.full_like(grid, nodata, dtype=np.float32)
+        result_mode = "unique" if needs_source else "count"
+        grid, transform = acc.result(result_mode, nodata=nodata)
+        degrade = needs_source and not has_source
+        if degrade:
+            grid = np.full_like(grid, nodata, dtype=np.float32)
 
-    write_geotiff(
-        out_path, grid, transform, crs=ctx.get("crs"), nodata=nodata,
-        metadata=prov_doc,
-    )
+        write_geotiff(
+            out_path, grid, transform, crs=ctx.get("crs"), nodata=nodata,
+            metadata=prov_doc,
+        )
+    else:
+        state = {"has_source": False}
+
+        def _cov_chunks(extent_fn):
+            state["has_source"] = False
+            with laspy.open(src, laz_backend=backend) as reader:
+                has_src = (
+                    "point_source_id"
+                    in list(reader.header.point_format.dimension_names)
+                )
+                state["has_source"] = has_src
+                if needs_source and not has_src:
+                    return
+                for chunk in reader.chunk_iterator(2_000_000):
+                    x = np.asarray(chunk.x)
+                    y = np.asarray(chunk.y)
+                    mask = extent_fn(x, y)
+                    if not mask.any():
+                        continue
+                    if needs_source:
+                        yield x[mask], y[mask], np.asarray(chunk.point_source_id)[mask]
+                    else:
+                        yield x[mask], y[mask], None
+
+        write_windowed_tile_raster(
+            out_path,
+            transform,
+            cols,
+            rows,
+            _cov_chunks,
+            reducer=("unique" if needs_source else "count"),
+            crs=ctx.get("crs"),
+            nodata=nodata,
+            metadata=prov_doc,
+            memory_budget_bytes=grid_budget,
+        )
+        has_source = state["has_source"]
+        degrade = needs_source and not has_source
+
     result = {"tile_id": tile["tile_id"], "node": NODE_ID, "output": out_path}
     if degrade:
         result["warnings"] = [
@@ -176,7 +236,3 @@ def barrier_flightline_coverage(ctx: dict) -> dict:
     return {"file": out_path, "kind": "coverage_raster", "node": NODE_ID}
 
 
-def _raster_path(tile: dict, ctx: dict) -> str:
-    from lynceus.nodes._paths import scoped_dir
-
-    return str(scoped_dir(ctx, "coverage") / f"{tile['tile_id']}.tif")

@@ -70,66 +70,31 @@ def concat_csv(files, out_path, *, delimiter: str = ",") -> dict:
     Two bounded passes (headers, then rows); row dicts never accumulate.
     Returns ``{"file", "rows", "headers"}``.
     """
+    from lynceus.processing.tabular_io import open_csv_text, table_headers
+
     files = [str(p) for p in files]
     headers: list[str] = []
     seen: set[str] = set()
-
-    def _headers_of(path: str) -> None:
-        with open(path, newline="", encoding="utf-8-sig") as handle:
-            reader = csv.DictReader(handle, delimiter=delimiter)
-            for key in list(reader.fieldnames or []):
-                if key not in seen:
-                    seen.add(key)
-                    headers.append(key)
-            for record in reader:
-                for key in record:
-                    if key not in seen:
-                        seen.add(key)
-                        headers.append(key)
-
     for path in files:
-        _headers_of(path)
+        for key in table_headers(path, delimiter):
+            if key not in seen:
+                seen.add(key)
+                headers.append(key)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     total = 0
-    with open(out_path, "w", newline="", encoding="utf-8") as handle:
+    with out_path.open("w", newline="", encoding="utf-8") as handle:
         if headers:
             writer = csv.DictWriter(handle, fieldnames=headers,
                                     extrasaction="ignore", delimiter=delimiter)
             writer.writeheader()
             for path in files:
-                with open(path, newline="", encoding="utf-8-sig") as fh:
+                with open_csv_text(path) as fh:
                     for record in csv.DictReader(fh, delimiter=delimiter):
                         writer.writerow(
                             {k: record.get(k, "") for k in headers})
                         total += 1
     return {"file": str(out_path), "rows": total, "headers": headers}
-
-
-def _gpkg_first_table(path: str) -> str | None:
-    return gpkg_first_table(path)
-
-
-def gpkg_first_table(path: str) -> str | None:
-    """First data table of a GPKG (validated identifier, None when none)."""
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    try:
-        tables = [
-            row[0]
-            for row in con.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name NOT LIKE 'gpkg_%' AND name NOT LIKE 'sqlite_%' "
-                "AND name NOT LIKE 'rtree_%' ORDER BY name"
-            ).fetchall()
-        ]
-    finally:
-        con.close()
-    import re
-
-    for name in tables:
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            return name
-    return None
 
 
 def concat_gpkg(files, out_path, *, chunk_features: int = 200_000) -> dict:
@@ -204,7 +169,7 @@ def stream_keyed_groups(files, *, key: str, columns: dict, reader,
     import pandas as pd
 
     names = list(columns.keys())
-    for name, (kind, reducer) in columns.items():
+    for _name, (kind, reducer) in columns.items():
         if kind not in _COLUMN_KINDS:
             raise ValueError(f"stream_keyed_groups: bad kind {kind!r}")
         if reducer not in _REDUCERS:
@@ -254,13 +219,13 @@ def stream_keyed_groups(files, *, key: str, columns: dict, reader,
             f'SELECT "{key}", {selects} FROM rows '
             f'GROUP BY "{key}" ORDER BY "{key}"'
         )
-        for batch in pd.read_sql(query, con, chunksize=batch_rows):
+        for batch in pd.read_sql(query, con, chunksize=batch_rows):  # noqa: UP028  # yield from would iterate DataFrame columns
             yield batch
     finally:
         try:
             con.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("SQLite connection close skipped: %s", exc)
         if holder is not None:
             holder.cleanup()
 

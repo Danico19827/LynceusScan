@@ -9,25 +9,25 @@ very high saturated returns can be tagged as noise or removed.
 
 from __future__ import annotations
 
-from lynceus.nodes._point_source import run_clean
+from lynceus.nodes._point_source import run_range_clean
 from lynceus.nodes.ports import PortType
 
 NODE_ID = "lynceus.nodes.lidar.clean.intensity_range"
 NODE_NAME = "Intensity Range"
-NODE_CATEGORY = "LiDAR"
+NODE_CATEGORY = "Geospatial/LiDAR"
 
 NODE_SUBCATEGORY = "Cleaning"
 
 NODE_DESCRIPTION = (
     "<b>Intensity Range</b> -- Return Strength Filter<br><br>"
-    "Keeps points whose intensity (returned signal strength) falls inside "
-    "the configured range. Extremely weak returns are usually atmospheric "
-    "noise or edge hits with unreliable geometry; saturated returns "
-    "may bias metrics on reflective surfaces.<br><br>"
-    "<b>Tips:</b> Inspect the intensity histogram first (Intensity Ortho "
-    "viewer) and set the bounds slightly inside the real signal peak. "
-    "Over-aggressive filtering of low intensity can remove real returns from "
-    "dark or wet surfaces. <i>classify</i> (default) keeps the cloud intact."
+    "Filters points by returned laser signal strength (intensity), tagging or "
+    "removing extremely faint atmospheric noise or saturated bright glints.<br><br>"
+    "<b>How it works:</b> Compares each point's intensity value against your "
+    "minimum and maximum bounds and tags or deletes points outside that "
+    "window.<br><br>"
+    "<b>Tips:</b> Intensity units depend on your LiDAR sensor (often 0-255 or "
+    "0-65535). Preview an <i>Intensity Orthophoto</i> or check <i>File Info</i> "
+    "before raising the minimum so dark water or asphalt roads are not removed."
 )
 
 INPUTS = (PortType.POINT_CLOUD,)
@@ -46,66 +46,75 @@ PROCESSING_SPECS = {
             "default": 0,
             "minimum": 0,
             "maximum": 65535,
-            "description": "Lowest accepted intensity (counts). Points below are tagged.",
-            "impact": "Raises to cut atmospheric noise and weak edge returns. Be careful: dark surfaces (asphalt, water) legitimately return low intensity.",
-            "group": "Range",
+            "label": "Minimum intensity",
+            "description": "Lowest valid signal intensity; fainter points are marked as outliers.",
+            "impact": "Raises the floor to catch faint mist/edge noise, though cutting too aggressively can drop dark asphalt, wet soil, or calm water.",
+            "group": "Intensity Range",
         },
         "max_intensity": {
             "type": "int",
             "default": 65535,
             "minimum": 0,
             "maximum": 65535,
-            "description": "Highest accepted intensity (counts). Points above are tagged.",
-            "impact": "Lowers to remove saturated returns that compress into a single reflectance bin, which can bias intensity-based metrics.",
-            "group": "Range",
+            "label": "Maximum intensity",
+            "description": "Highest valid signal intensity; brighter saturated returns are marked as outliers.",
+            "impact": "Lower slightly if shiny roofs, traffic signs, or solar panels saturate the receiver and skew intensity maps.",
+            "group": "Intensity Range",
         },
         "action": {
             "type": "str",
             "default": "classify",
-            "options": ["classify", "remove"],
-            "description": "How to handle out-of-range points.",
-            "impact": "classify (default) tags them with the target class keeping the cloud complete and reversible; ground (class 2) is never overwritten while protect ground is on. remove physically deletes the points.",
+            "label": "Action on out-of-range points",
+            "options": [
+                ("Tag as noise class (keep points)", "classify"),
+                ("Delete out-of-range points permanently", "remove"),
+            ],
+            "option_hints": {
+                "classify": "Assigns a classification tag safely without losing any points.",
+                "remove": "Deletes out-of-range points permanently from the stream.",
+            },
+            "description": "Whether weak or saturated returns are only tagged or removed permanently.",
+            "impact": "Tagging lets you check affected points visually before deciding whether to delete them.",
             "group": "Behavior",
         },
         "protect_ground": {
             "type": "bool",
             "default": True,
-            "description": "Keep ground points (class 2) untouched when tagging.",
-            "impact": "On (default) preserves current behavior: ground is never retagged, even outside the range. Off lets the node retag ground as noise so a later remove can delete it — bare-earth products lose those points and degrade with a warning.",
+            "label": "Protect existing ground (class 2)",
+            "description": "Keeps previously classified ground points (class 2) untouched even if dark or bright.",
+            "impact": "Recommended whenever filtering intensity on ground-classified data so dark asphalt roads are preserved.",
             "group": "Behavior",
+            "visible_when": {"action": "classify"},
         },
         "target_class": {
             "type": "int",
             "default": 7,
             "minimum": 0,
             "maximum": 31,
-            "description": "LAS class assigned to out-of-range points when action=classify.",
-            "impact": "Class 7 (low point/noise) is the standard tag for intensity outliers.",
+            "label": "Assigned class ID",
+            "description": "ASPRS classification number assigned to out-of-range points.",
+            "impact": "Class 7 (low point / noise) is the standard ASPRS tag for weak intensity outliers.",
             "group": "Output",
+            "advanced": True,
+            "visible_when": {"action": "classify"},
         },
     },
 }
 
 
-def get_config_defaults() -> dict:
-    return {k: v["default"] for k, v in PROCESSING_SPECS["config_schema"].items()}
 
 
 def tile_intensity_range(tile: dict, ctx: dict) -> dict:
     """Filter points by intensity (weak/saturated return tagging or removal)."""
-    import numpy as np
-
-    def mask_fn(record) -> np.ndarray:
-        # Native uint16 compare: no int64 upcast (4x bandwidth for nothing).
-        intensity = np.asarray(record.intensity)
-        lo = int(ctx.get("min_intensity", 0))
-        hi = int(ctx.get("max_intensity", 65535))
-        lo = max(0, min(65535, lo))
-        hi = max(0, min(65535, hi))
-        return (intensity >= lo) & (intensity <= hi)
-
-    return run_clean(
-        tile, ctx, NODE_ID, "clean_intensity", mask_fn,
-        cls_value=int(ctx.get("target_class", 7)),
-        protect_ground=bool(ctx.get("protect_ground", True)),
+    return run_range_clean(
+        tile,
+        ctx,
+        NODE_ID,
+        "clean_intensity",
+        "intensity",
+        "min_intensity",
+        "max_intensity",
+        0,
+        65535,
+        clamp_bounds=(0, 65535),
     )

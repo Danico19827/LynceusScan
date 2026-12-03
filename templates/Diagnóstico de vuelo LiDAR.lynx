@@ -71,12 +71,159 @@
     "cx": 34.95358649789029,
     "cy": -86.46413502109705
   },
-  "name": "Diagnostico de vuelo LiDAR",
+  "name": "LiDAR Flight Diagnostic",
   "template": {
-    "name": "Diagnóstico de vuelo LiDAR",
-    "description": "Auditoría rápida de un archivo LiDAR (.las/.laz) antes de procesarlo: el File Info escribe el informe JSON (CRS, densidades USGS, banderas QA y consistencia entre franjas) y la rama Classify + Grid Metrics muestra densidad y suelo por celda. Elige tu archivo LiDAR en el Load y corre: si el veredicto QA es bueno y la grilla cubre sin huecos, el vuelo sirve.",
+    "name": "LiDAR Flight Diagnostic",
+    "description": "Quick audit of a LiDAR file (.las/.laz) before full processing: File Info writes the JSON QA report (CRS, USGS densities, QA flags and inter-swath consistency) while Classify + Grid Metrics maps cell density and ground coverage. Pick your LiDAR file in Load and run: if the QA verdict passes and the grid covers the site without gaps, the flight is ready.",
     "author": "Taritolay, Nicolás Daniel",
     "version": "0.1",
-    "tags": ["lidar", "diagnostico", "auditoria", "calidad"]
+    "tags": [
+      "lidar",
+      "diagnostic",
+      "audit",
+      "quality"
+    ],
+    "i18n": {
+      "ar": {
+        "name": "تشخيص رحلة LiDAR",
+        "description": "تدقيق سريع لملف LiDAR (.las/.laz) قبل المعالجة الكاملة: يكتب File Info تقرير QA بصيغة JSON (نظام الإحداثيات CRS، وكثافات USGS، ومؤشرات QA واتساق الشرائح المتداخلة)، بينما يرسم Classify + Grid Metrics خريطة كثافة الخلايا وتغطية الأرض. اختر ملف LiDAR في Load وشغّل المسار: إذا اجتاز فحص QA وغطّت الشبكة الموقع دون فجوات، فالبيانات جاهزة للمعالجة.",
+        "tags": [
+          "lidar",
+          "تشخيص",
+          "تدقيق",
+          "جودة"
+        ]
+      },
+      "bn": {
+        "name": "LiDAR ফ্লাইট ডায়াগনস্টিক",
+        "description": "সম্পূর্ণ প্রসেসিংয়ের আগে LiDAR ফাইল (.las/.laz)-এর দ্রুত অডিট: File Info JSON QA রিপোর্ট (CRS, USGS ঘনত্ব, QA ফ্ল্যাগ এবং সোয়াথের মধ্যকার সামঞ্জস্য) তৈরি করে, আর Classify + Grid Metrics সেল ঘনত্ব ও গ্রাউন্ড কভারেজ ম্যাপ করে। Load-এ আপনার LiDAR ফাইল নির্বাচন করে চালান: QA ফলাফল উত্তীর্ণ হলে এবং গ্রিড কোনো ফাঁক ছাড়াই এলাকা ঢাকলে ফ্লাইটটি প্রস্তুত।",
+        "tags": [
+          "lidar",
+          "ডায়াগনস্টিক",
+          "অডিট",
+          "মান"
+        ]
+      },
+      "de": {
+        "name": "LiDAR-Flugdiagnose",
+        "description": "Schnelle Prüfung einer LiDAR-Datei (.las/.laz) vor der vollständigen Verarbeitung: File Info erstellt den JSON-QA-Bericht (CRS, USGS-Dichten, QA-Flags und Streifenkonsistenz), während Classify + Grid Metrics Zelldichte und Bodenabdeckung kartiert. Wählen Sie Ihre LiDAR-Datei in Load aus und starten Sie den Lauf: Fällt das QA-Urteil positiv aus und deckt das Raster das Gebiet lückenlos ab, ist der Flug einsatzbereit.",
+        "tags": [
+          "lidar",
+          "diagnose",
+          "pruefung",
+          "qualitaet"
+        ]
+      },
+      "es": {
+        "name": "Diagnóstico de vuelo LiDAR",
+        "description": "Auditoría rápida de un archivo LiDAR (.las/.laz) antes del procesamiento completo: File Info genera el reporte QA en JSON (CRS, densidades USGS, banderas de calidad y consistencia entre pasadas) mientras Clasificar + Métricas por grilla mapean densidad por celda y cobertura del suelo. Elige tu archivo LiDAR en Cargar y ejecuta: si el veredicto QA aprueba y la grilla cubre el sitio sin huecos, el vuelo está listo.",
+        "tags": [
+          "lidar",
+          "diagnóstico",
+          "auditoría",
+          "calidad"
+        ]
+      },
+      "fr": {
+        "name": "Diagnostic de vol LiDAR",
+        "description": "Audit rapide d'un fichier LiDAR (.las/.laz) avant un traitement complet : File Info génère le rapport QA en JSON (CRS, densités USGS, indicateurs QA et cohérence inter-bandes) tandis que Classify + Grid Metrics cartographie la densité par cellule et la couverture du sol. Choisissez votre fichier LiDAR dans Load et exécutez : si le verdict QA est valide et que la grille couvre le site sans trous, le vol est prêt.",
+        "tags": [
+          "lidar",
+          "diagnostic",
+          "audit",
+          "qualite"
+        ]
+      },
+      "hi": {
+        "name": "LiDAR उड़ान निदान",
+        "description": "पूर्ण प्रोसेसिंग से पहले LiDAR फ़ाइल (.las/.laz) का त्वरित ऑडिट: File Info JSON QA रिपोर्ट (CRS, USGS घनत्व, QA फ़्लैग और अंतर-स्वाथ संगति) लिखता है जबकि Classify + Grid Metrics सेल घनत्व और ग्राउंड कवरेज का मानचित्रण करता है। Load में अपनी LiDAR फ़ाइल चुनें और चलाएँ: यदि QA निर्णय सफल रहता है और ग्रिड बिना किसी अंतराल के क्षेत्र को ढकता है, तो उड़ान डेटा तैयार है।",
+        "tags": [
+          "lidar",
+          "निदान",
+          "ऑडिट",
+          "गुणवत्ता"
+        ]
+      },
+      "id": {
+        "name": "Diagnostik Penerbangan LiDAR",
+        "description": "Audit cepat file LiDAR (.las/.laz) sebelum pemrosesan penuh: File Info menulis laporan QA JSON (CRS, kepadatan USGS, penanda QA, dan konsistensi antar-jalur sapuan) sementara Classify + Grid Metrics memetakan kepadatan sel serta cakupan titik tanah. Pilih file LiDAR Anda di Load lalu jalankan: jika hasil QA lolos dan grid menutupi area tanpa celah, data penerbangan siap diproses.",
+        "tags": [
+          "lidar",
+          "diagnostik",
+          "audit",
+          "kualitas"
+        ]
+      },
+      "it": {
+        "name": "Diagnostica di volo LiDAR",
+        "description": "Verifica rapida di un file LiDAR (.las/.laz) prima dell'elaborazione completa: File Info scrive il report QA in JSON (CRS, densità USGS, flag QA e coerenza tra strisciate) mentre Classify + Grid Metrics mappa la densità per cella e la copertura del terreno. Seleziona il file LiDAR in Load ed esegui: se il responso QA è positivo e la griglia copre l'area senza lacune, il volo è pronto.",
+        "tags": [
+          "lidar",
+          "diagnostica",
+          "verifica",
+          "qualita"
+        ]
+      },
+      "ja": {
+        "name": "LiDAR フライト診断",
+        "description": "本処理前に行う LiDAR ファイル (.las/.laz) の迅速な品質監査です：File Info が JSON 形式の QA レポート（CRS、USGS 密度基準、QA フラグ、コース間整合性）を出力し、Classify + Grid Metrics がセル密度と地盤被覆を可視化します。Load で LiDAR ファイルを選択して実行してください：QA 判定が合格し、グリッドが欠損なく対象地をカバーしていればフライトデータは準備完了です。",
+        "tags": [
+          "lidar",
+          "診断",
+          "監査",
+          "品質"
+        ]
+      },
+      "ko": {
+        "name": "LiDAR 비행 데이터 진단",
+        "description": "전체 처리를 시작하기 전에 LiDAR 파일(.las/.laz)을 빠르게 점검합니다: File Info가 JSON QA 보고서(CRS, USGS 밀도 기준, QA 플래그 및 스트립 간 일관성)를 생성하고 Classify + Grid Metrics가 셀 밀도와 지면 커버리지를 매핑합니다. Load에서 LiDAR 파일을 선택해 실행하세요: QA 판정이 통과하고 격자가 누락 없이 대상지를 덮으면 비행 데이터가 준비된 것입니다.",
+        "tags": [
+          "lidar",
+          "진단",
+          "점검",
+          "품질"
+        ]
+      },
+      "pl": {
+        "name": "Diagnostyka nalotu LiDAR",
+        "description": "Szybki audyt pliku LiDAR (.las/.laz) przed pełnym przetwarzaniem: File Info zapisuje raport QA w formacie JSON (CRS, gęstości USGS, flagi QA i spójność między szeregami), a Classify + Grid Metrics mapuje gęstość komórek oraz pokrycie punktami gruntu. Wskaż plik LiDAR w Load i uruchom: jeśli wynik QA jest pozytywny, a siatka pokrywa obszar bez luk, nalot jest gotowy.",
+        "tags": [
+          "lidar",
+          "diagnostyka",
+          "audyt",
+          "jakosc"
+        ]
+      },
+      "pt-BR": {
+        "name": "Diagnóstico de Voo LiDAR",
+        "description": "Auditoria rápida de um arquivo LiDAR (.las/.laz) antes do processamento completo: File Info grava o relatório QA em JSON (CRS, densidades USGS, sinalizadores de QA e consistência entre faixas), enquanto Classify + Grid Metrics mapeia a densidade por célula e a cobertura de solo. Selecione seu arquivo LiDAR em Load e execute: se o veredito de QA passar e a grade cobrir o local sem lacunas, o voo está pronto.",
+        "tags": [
+          "lidar",
+          "diagnostico",
+          "auditoria",
+          "qualidade"
+        ]
+      },
+      "ru": {
+        "name": "Диагностика залёта LiDAR",
+        "description": "Быстрая проверка файла LiDAR (.las/.laz) перед полной обработкой: узел File Info формирует QA-отчёт в JSON (CRS, плотности по USGS, флаги QA и согласованность между маршрутами), а Classify + Grid Metrics строит карту плотности по ячейкам и покрытия земной поверхности. Выберите файл LiDAR в узле Load и запустите расчёт: если проверка QA пройдена и сетка покрывает участок без разрывов, данные залёта готовы к работе.",
+        "tags": [
+          "lidar",
+          "диагностика",
+          "аудит",
+          "качество"
+        ]
+      },
+      "zh": {
+        "name": "LiDAR 航飞诊断",
+        "description": "在开展全量处理前对 LiDAR 文件 (.las/.laz) 进行快速核查：File Info 输出 JSON 格式的 QA 报告（包含 CRS、USGS 密度指标、QA 标记及航带间一致性），同时 Classify + Grid Metrics 绘制像元密度与地面点覆盖分布。在 Load 中选择您的 LiDAR 文件并运行：若 QA 判定通过且格网无缝覆盖测区，即说明航测数据已就绪。",
+        "tags": [
+          "lidar",
+          "诊断",
+          "核查",
+          "质量"
+        ]
+      }
+    }
   }
 }

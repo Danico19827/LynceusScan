@@ -23,6 +23,8 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QSizePolicy,
+    QSplitter,
+    QTabWidget,
     QToolButton,
     QWidget,
 )
@@ -33,6 +35,7 @@ from lynceus.plugins.registry import manager
 from lynceus.plugins.store import ConsentStore
 from lynceus.resources import resource_path
 from lynceus.processing.controller import default_output_root
+from lynceus.ui.ai_assistant import AIAssistantPanel, AISettingsDialog
 from lynceus.ui.dialogs import (
     ask_save_discard_cancel,
     ask_yes_no,
@@ -44,6 +47,14 @@ from lynceus.ui.extensions_dialog import (
     build_ui_gate,
     build_worker_gate,
 )
+from lynceus.ui.frameless_resize import (
+    MIN_WINDOW_SIZE,
+    RESIZE_MARGIN,
+    _EDGE_CURSORS,
+    apply_edge_resize,
+    edge_at_point,
+    update_edge_cursor,
+)
 from lynceus.ui.node_library import apply_library_filter, populate_library
 from lynceus.ui.settings_keys import (
     RECENT_KEY,
@@ -54,26 +65,15 @@ from lynceus.ui.settings_keys import (
     SPLITTER_LEFT_KEY,
     SPLITTER_MAIN_KEY,
     SPLITTER_RIGHT_KEY,
+    TERMINAL_HEIGHT_DEFAULT,
+    TERMINAL_HEIGHT_KEY,
 )
 from lynceus.ui.start_dialog import TemplateMetaDialog, TemplatePickerDialog
 from lynceus.ui.translate import language_changed, translate_widget
 from lynceus.ui.ui_loader import load_ui_inplace
 
 MAINWINDOW_UI_PATH = str(resource_path("lynceus/ui/mainwindow.ui"))
-
-RESIZE_MARGIN = 8
-MIN_WINDOW_SIZE = (400, 300)
-
-_EDGE_CURSORS = {
-    "left": Qt.CursorShape.SizeHorCursor,
-    "right": Qt.CursorShape.SizeHorCursor,
-    "top": Qt.CursorShape.SizeVerCursor,
-    "bottom": Qt.CursorShape.SizeVerCursor,
-    "topleft": Qt.CursorShape.SizeFDiagCursor,
-    "bottomright": Qt.CursorShape.SizeFDiagCursor,
-    "topright": Qt.CursorShape.SizeBDiagCursor,
-    "bottomleft": Qt.CursorShape.SizeBDiagCursor,
-}
+_FRAMELESS_REEXPORTS = (MIN_WINDOW_SIZE, RESIZE_MARGIN, _EDGE_CURSORS)
 
 
 class MainWindow(QMainWindow):
@@ -108,6 +108,12 @@ class MainWindow(QMainWindow):
         self.canvasView.outputs_updated.connect(
             self.outputDock.set_products
         )
+        self.canvasView.qgis_project_ready.connect(
+            self.outputDock.set_qgis_project
+        )
+        self.canvasView.pipeline_started.connect(
+            self.outputDock.clear_qgis_project
+        )
         self.canvasView.node_preview_requested.connect(self._on_node_preview)
         self.canvasView.open_preferences_requested.connect(
             self.show_preferences
@@ -121,6 +127,7 @@ class MainWindow(QMainWindow):
         self._install_preview_action()
         self._install_tools_menu()
         self._install_menu_logo()
+        self._install_ai_tab()
         self.canvasView.set_consent_gates(
             build_ui_gate(self._store, self),
             build_worker_gate(self._store),
@@ -173,6 +180,7 @@ class MainWindow(QMainWindow):
         QApplication.instance().installEventFilter(self)
 
         self._init_metrics_display()
+        self._init_terminal_panel()
         self._setup_language()
 
     # ---------- language ----------
@@ -285,6 +293,7 @@ class MainWindow(QMainWindow):
         runs = getattr(self, "runsPanel", None)
         if runs is not None:
             runs.refresh()
+        self._refresh_terminal_badge_text()
 
     def _on_extensions_changed(self) -> None:
         from lynceus.plugins.theme import theme_manager
@@ -367,22 +376,23 @@ class MainWindow(QMainWindow):
         select_all = edit.addAction(t("Select All"))
         select_all.setProperty("origText_en", "Select All")
         select_all.triggered.connect(self.canvasView.select_all)
+        self.actionAutoLayout = edit.addAction(t("Auto-Layout"))
+        self.actionAutoLayout.setProperty("origText_en", "Auto-Layout")
+        self.actionAutoLayout.triggered.connect(self.canvasView.auto_layout)
         edit.addSeparator()
         delete = edit.addAction(t("Delete"))
         delete.setProperty("origText_en", "Delete")
         delete.triggered.connect(self.canvasView.delete_selected)
 
-        file_menu = getattr(self, "fileMenu", None)
-        if file_menu is not None:
-            menubar.insertMenu(file_menu.menuAction(), edit)
+        view_menu = getattr(self, "viewMenu", None)
+        if view_menu is not None:
+            menubar.insertMenu(view_menu.menuAction(), edit)
         else:
             menubar.addMenu(edit)
 
     def _on_inspector_bulk_action(self, action: str) -> None:
         """Batch buttons from the multi-selection Inspector panel."""
-        if action == "assign_files":
-            self.canvasView.assign_files_to_selection()
-        elif action == "delete":
+        if action == "delete":
             self.canvasView.delete_selected()
 
     def _on_history_changed(self, can_undo: bool, can_redo: bool) -> None:
@@ -452,7 +462,6 @@ class MainWindow(QMainWindow):
             return
         action = QAction("Extensions...", self)
         action.triggered.connect(self.show_extensions_dialog)
-        self.file_extensions_action = action
         before = getattr(self, "actionExit", None)
         if before is not None:
             file_menu.insertAction(before, action)
@@ -485,7 +494,6 @@ class MainWindow(QMainWindow):
         action.setProperty("origText_en", "Open Preview...")
         action.setShortcut(QKeySequence("Ctrl+Shift+O"))
         action.triggered.connect(self.open_preview_file)
-        self.file_preview_action = action
         before = getattr(self, "actionExit", None)
         if before is not None:
             file_menu.insertAction(before, action)
@@ -530,7 +538,7 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard():
             return
         infos = templates_io.list_templates()
-        if not [i for i in infos if i.valid]:
+        if not [i for i in infos if getattr(i, "loadable", i.valid)]:
             show_info(
                 self,
                 t("New From Template"),
@@ -592,8 +600,99 @@ class MainWindow(QMainWindow):
         prefs.setProperty("origText_en", "Preferences...")
         prefs.triggered.connect(self.show_preferences)
         tools_menu.addAction(prefs)
+        ai_act = QAction(t("AI Assistant Settings..."), self)
+        ai_act.setProperty("origText_en", "AI Assistant Settings...")
+        ai_act.triggered.connect(self._open_ai_settings)
+        tools_menu.addAction(ai_act)
         menubar.addMenu(tools_menu)
         self._install_help_menu(menubar)
+
+    def _install_ai_tab(self) -> None:
+        """Mount Inspector + optional AI Assistant as tabs in the top-right dock."""
+        import weakref
+
+        from lynceus.ui.icons import _disconnect_quiet
+        from lynceus.ui.theming import theme_changed
+
+        splitter = getattr(self, "rightSplitter", None)
+        inspector = getattr(self, "inspectorPanel", None)
+        if splitter is None or inspector is None:
+            return
+        idx = splitter.indexOf(inspector)
+        if idx < 0:
+            return
+        tabs = QTabWidget()
+        tabs.setObjectName("rightInspectorTabs")
+        tabs.setDocumentMode(True)
+        tabs.setMovable(False)
+        tabs.setIconSize(QSize(13, 13))
+        tab_bar = tabs.tabBar()
+        tab_bar.setExpanding(True)
+        tab_bar.setDrawBase(False)
+        tab_bar.setElideMode(Qt.TextElideMode.ElideRight)
+        tab_bar.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self._ai_panel = AIAssistantPanel(self, tabs)
+        splitter.replaceWidget(idx, tabs)
+        tabs.addTab(inspector, t("Inspector"))
+        tabs.addTab(self._ai_panel, t("AI Assistant"))
+        tabs.setProperty("origTab0_en", "Inspector")
+        tabs.setProperty("origTab1_en", "AI Assistant")
+        self.rightTabs = tabs
+
+        self._refresh_right_tab_icons()
+        tabs.currentChanged.connect(lambda _idx: self._refresh_right_tab_icons())
+        mw_ref = weakref.ref(self)
+
+        def _on_theme(_tid: str = "") -> None:
+            mw = mw_ref()
+            if mw is None:
+                _disconnect_quiet(theme_changed, _on_theme)
+                return
+            try:
+                mw._refresh_right_tab_icons()
+            except RuntimeError:
+                _disconnect_quiet(theme_changed, _on_theme)
+
+        theme_changed.connect(_on_theme)
+        tabs.destroyed.connect(
+            lambda _obj=None: _disconnect_quiet(theme_changed, _on_theme)
+        )
+
+    def _refresh_right_tab_icons(self) -> None:
+        from lynceus.ui.branding import THEME_COLORS
+        from lynceus.ui.icons import ICON_SLIDERS, ICON_SPARKLES, svg_icon
+
+        tabs = getattr(self, "rightTabs", None)
+        if tabs is None or tabs.count() < 2:
+            return
+        active = tabs.currentIndex()
+        tabs.setTabIcon(
+            0,
+            svg_icon(
+                ICON_SLIDERS,
+                THEME_COLORS["text"] if active == 0 else THEME_COLORS["muted"],
+                13,
+            ),
+        )
+        tabs.setTabIcon(
+            1,
+            svg_icon(
+                ICON_SPARKLES,
+                THEME_COLORS["text"] if active == 1 else THEME_COLORS["muted"],
+                13,
+            ),
+        )
+
+    def _open_ai_settings(self) -> None:
+        dlg = AISettingsDialog(self)
+        if dlg.exec():
+            panel = getattr(self, "_ai_panel", None)
+            if panel is not None:
+                panel._refresh_badge()
+                tabs = getattr(self, "rightTabs", None)
+                if tabs is not None:
+                    tabs.setCurrentWidget(panel)
 
     def _install_help_menu(self, menubar) -> None:
         """Help menu: outbound links to the website, docs and trackers."""
@@ -602,8 +701,7 @@ class MainWindow(QMainWindow):
         help_menu = QMenu(t("Help"), menubar)
         help_menu.menuAction().setProperty("origText_en", "Help")
         for label, url in (
-            ("Documentation", links.DOCS_URL),
-            ("Get Extensions", links.EXTENSIONS_CATALOG_URL),
+            ("Get Extensions", links.EXTENSIONS_REPO_URL),
             ("Report Issue", links.ISSUES_URL),
         ):
             action = QAction(t(label), self)
@@ -612,6 +710,11 @@ class MainWindow(QMainWindow):
                 lambda _=False, u=url: QDesktopServices.openUrl(QUrl(u))
             )
             help_menu.addAction(action)
+        help_menu.addSeparator()
+        about_action = QAction(t("About LynceusScan..."), self)
+        about_action.setProperty("origText_en", "About LynceusScan...")
+        about_action.triggered.connect(lambda: self.show_preferences("About"))
+        help_menu.addAction(about_action)
         menubar.addMenu(help_menu)
 
     def _install_menu_logo(self) -> None:
@@ -627,9 +730,9 @@ class MainWindow(QMainWindow):
         logo.setIconSize(QSize(22, 22))
         logo.setFixedSize(28, 28)
         logo.setCursor(Qt.CursorShape.PointingHandCursor)
-        logo.setToolTip(t("Open website"))
+        logo.setToolTip(t("Repository"))
         logo.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl(links.WEBSITE_URL))
+            lambda: QDesktopServices.openUrl(QUrl(links.CORE_REPO_URL))
         )
         menubar.setCornerWidget(logo, Qt.Corner.TopLeftCorner)
         self._menu_logo = logo
@@ -882,15 +985,13 @@ class MainWindow(QMainWindow):
                 t("Could not open project: {exc}").format(exc=exc),
             )
             return
-        warnings = self.canvasView.restore_graph(data)
         if from_template:
             # Untitled copy: the template file itself is never overwritten;
             # the first save prompts Save As.
             self._project_path = None
-            meta = data.get(templates_io.TEMPLATE_META_KEY) or {}
-            self._template_name = str(
-                meta.get("name") or data.get("name") or Path(path).stem
-            )
+            self._template_name = templates_io.template_metadata(
+                data, Path(path)
+            )["name"]
         else:
             self._project_path = str(Path(path).resolve())
             self._template_name = None
@@ -993,10 +1094,18 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard():
             event.ignore()
             return
+        pipeline = getattr(getattr(self, "canvasView", None), "_pipeline", None)
+        if pipeline is not None and hasattr(pipeline, "shutdown"):
+            pipeline.shutdown(timeout=5.0)
         runs = getattr(self, "runsPanel", None)
         shutdown = getattr(runs, "shutdown", None)
         if callable(shutdown):
             shutdown()
+        terminal = getattr(self, "terminalPanel", None)
+        if terminal is not None:
+            if terminal.isVisible():
+                self._save_terminal_height()
+            terminal.shutdown()
         self._save_splitter_states()
         super().closeEvent(event)
 
@@ -1233,6 +1342,7 @@ class MainWindow(QMainWindow):
         stretch the frameless window beyond the screen.
         """
         self._status_kind = "idle"
+        self._run_active = False
         self._status_dot = QLabel("")
         self._status_dot.setFixedSize(10, 10)
         self._status_dot.setObjectName("statusDot")
@@ -1256,8 +1366,17 @@ class MainWindow(QMainWindow):
         )
 
     def _on_status_message(self, message: str, kind: str = "info") -> None:
+        # During an active run, keep live progress/action updates flowing in the
+        # status bar even if a warning arrived (warnings persist in the tray).
+        live_progress_override = (
+            getattr(self, "_run_active", False)
+            and kind in ("info", "action")
+            and self._status_kind != "error"
+        )
         priority = self._KIND_PRIORITY.get(kind, 1)
-        if priority < self._KIND_PRIORITY.get(self._status_kind, 0):
+        if not live_progress_override and priority < self._KIND_PRIORITY.get(
+            self._status_kind, 0
+        ):
             return  # keep the higher-priority message visible
         self._status_kind = kind
         color = self._KIND_COLORS.get(kind, self._COLOR_IDLE)
@@ -1306,9 +1425,14 @@ class MainWindow(QMainWindow):
     def _on_session_deleted(self, path) -> None:
         """Clears the output panel ONLY if the deleted session is the one being
         displayed (the last run processed, session_dir)."""
+        deleted = Path(path)
+        project = self.outputDock.current_qgis_project()
+        if project is not None and deleted in project.parents:
+            self.outputDock.clear_outputs()
+            return
         pipe = getattr(self.canvasView, "_pipeline", None)
         if pipe is not None and pipe.session_dir is not None:
-            if Path(pipe.session_dir) == Path(path):
+            if Path(pipe.session_dir) == deleted:
                 self.outputDock.clear_outputs()
 
     def _on_session_preview(self, path) -> None:
@@ -1326,6 +1450,7 @@ class MainWindow(QMainWindow):
             )
             return
         self.outputDock.set_products(products)
+        self.outputDock.set_qgis_project(Path(path) / "lynceus.qgz")
 
     def _on_node_preview(self, path: str, node_name: str) -> None:
         """Open a floating preview from a body double-click on a node.
@@ -1368,6 +1493,7 @@ class MainWindow(QMainWindow):
 
         self.canvasView.pipeline_started.connect(self._on_pipeline_started)
         self.canvasView.pipeline_finished.connect(self._on_pipeline_finished_metrics)
+        self.canvasView.pipeline_cancelled.connect(self._on_pipeline_finished_metrics)
         self.canvasView.pipeline_progress.connect(self._on_pipeline_progress)
 
     def _create_segment(self) -> QLabel:
@@ -1395,6 +1521,7 @@ class MainWindow(QMainWindow):
         return green
 
     def _on_pipeline_started(self) -> None:
+        self._run_active = True
         self._status_kind = "idle"
         self._metrics_start_time = _time.monotonic()
         self._tasks_done = 0
@@ -1406,6 +1533,7 @@ class MainWindow(QMainWindow):
         self._update_metrics_display()
 
     def _on_pipeline_finished_metrics(self, *args) -> None:
+        self._run_active = False
         self._metrics_timer.stop()
         self._update_metrics_display(final=True)
         # Final segments stay visible until the next run resets them: hiding
@@ -1428,11 +1556,10 @@ class MainWindow(QMainWindow):
         self._set_segment(self._seg_timer, f" {mins:02d}:{secs:02d} ", timer_color)
 
         # --- RAM ---
-        try:
-            gui_mb = psutil.Process().memory_info().rss / (1024 * 1024)
-        except Exception:
-            gui_mb = 0.0
-        total_ram_mb = psutil.virtual_memory().total / (1024 * 1024)
+        from lynceus.processing.hardware import process_rss_mb, system_memory_bytes
+
+        gui_mb = process_rss_mb()
+        total_ram_mb = system_memory_bytes() / (1024 * 1024)
 
         if final:
             metrics = getattr(self.canvasView._pipeline, "last_metrics", {})
@@ -1482,6 +1609,148 @@ class MainWindow(QMainWindow):
         else:
             self._set_segment(self._seg_pool, "", self._COLOR_IDLE)
 
+    # ---------- Python Terminal (hidden until toggled) ----------
+
+    def _init_terminal_panel(self) -> None:
+        """Mount the hidden-by-default Python Terminal drawer and toggle button."""
+        from lynceus.ui.terminal_panel import TerminalPanel
+        from lynceus.ui.theming import theme_changed
+
+        self._terminal_unread_errors = 0
+        self.terminalPanel = TerminalPanel(self)
+        self.terminalPanel.setVisible(False)
+        self.terminalPanel.close_requested.connect(lambda: self.toggle_terminal(False))
+        self.terminalPanel.unread_errors_changed.connect(
+            self._on_terminal_unread_errors
+        )
+
+        layout = self.centralwidget.layout()
+        if layout is not None and getattr(self, "splitter", None) is not None:
+            workspace = QSplitter(Qt.Orientation.Vertical, self.centralwidget)
+            workspace.setObjectName("workspaceSplitter")
+            workspace.setChildrenCollapsible(False)
+            layout.removeWidget(self.splitter)
+            workspace.addWidget(self.splitter)
+            workspace.addWidget(self.terminalPanel)
+            workspace.setStretchFactor(0, 1)
+            workspace.setStretchFactor(1, 0)
+            layout.addWidget(workspace, 0, 0)
+            self.workspaceSplitter = workspace
+        else:
+            self.workspaceSplitter = None
+
+        self.btn_terminal = QToolButton(self)
+        self.btn_terminal.setObjectName("btnTerminalToggle")
+        self.btn_terminal.setCheckable(True)
+        self.btn_terminal.setChecked(False)
+        self.btn_terminal.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.btn_terminal.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_terminal.setText(t("Terminal"))
+        self.btn_terminal.setProperty("origText_en", "Terminal")
+        self.btn_terminal.setToolTip(t("Show or hide Python terminal"))
+        self.btn_terminal.setProperty("origTip_en", "Show or hide Python terminal")
+        self.btn_terminal.toggled.connect(self.toggle_terminal)
+        self.statusbar.addPermanentWidget(self.btn_terminal)
+        self._refresh_terminal_button_icon()
+        theme_changed.connect(lambda _tid: self._refresh_terminal_button_icon())
+
+        view_menu = getattr(self, "viewMenu", None)
+        if view_menu is not None:
+            view_menu.addSeparator()
+            self.actionTerminal = QAction(t("Terminal"), self)
+            self.actionTerminal.setProperty("origText_en", "Terminal")
+            self.actionTerminal.setCheckable(True)
+            self.actionTerminal.setChecked(False)
+            self.actionTerminal.setShortcut(QKeySequence("Ctrl+`"))
+            self.actionTerminal.toggled.connect(self.toggle_terminal)
+            view_menu.addAction(self.actionTerminal)
+        else:
+            self.actionTerminal = None
+
+    def _refresh_terminal_button_icon(self) -> None:
+        from lynceus.ui.branding import THEME_COLORS
+        from lynceus.ui.icons import ICON_TERMINAL, svg_icon
+
+        btn = getattr(self, "btn_terminal", None)
+        if btn is None:
+            return
+        btn.setIcon(svg_icon(ICON_TERMINAL, THEME_COLORS["text"], 14))
+        btn.setIconSize(QSize(14, 14))
+
+    def _refresh_terminal_badge_text(self) -> None:
+        btn = getattr(self, "btn_terminal", None)
+        if btn is None:
+            return
+        count = getattr(self, "_terminal_unread_errors", 0)
+        label = t("Terminal")
+        btn.setText(f"{label} ({count})" if count > 0 else label)
+
+    def _set_terminal_error_badge(self, count: int) -> None:
+        self._terminal_unread_errors = max(0, int(count))
+        btn = getattr(self, "btn_terminal", None)
+        if btn is None:
+            return
+        btn.setProperty(
+            "hasErrors", "true" if self._terminal_unread_errors > 0 else "false"
+        )
+        style = btn.style()
+        if style is not None:
+            style.unpolish(btn)
+            style.polish(btn)
+        self._refresh_terminal_badge_text()
+
+    def _on_terminal_unread_errors(self, count: int) -> None:
+        if not self.terminalPanel.isVisible():
+            self._set_terminal_error_badge(count)
+
+    def _apply_terminal_height(self) -> None:
+        ws = getattr(self, "workspaceSplitter", None)
+        if ws is None or ws.count() < 2:
+            return
+        total = ws.height()
+        if total <= 0:
+            total = max(400, self.centralwidget.height())
+        try:
+            saved = int(
+                QSettings(SETTINGS_ORG, SETTINGS_APP).value(
+                    TERMINAL_HEIGHT_KEY, TERMINAL_HEIGHT_DEFAULT
+                )
+            )
+        except (TypeError, ValueError):
+            saved = TERMINAL_HEIGHT_DEFAULT
+        term_h = max(140, min(saved, max(240, total // 2)))
+        ws.setSizes([max(200, total - term_h), term_h])
+
+    def _save_terminal_height(self) -> None:
+        ws = getattr(self, "workspaceSplitter", None)
+        if ws is None or ws.count() < 2:
+            return
+        sizes = ws.sizes()
+        if len(sizes) >= 2 and sizes[1] >= 100:
+            QSettings(SETTINGS_ORG, SETTINGS_APP).setValue(
+                TERMINAL_HEIGHT_KEY, int(sizes[1])
+            )
+
+    def toggle_terminal(self, visible: bool | None = None) -> None:
+        """Show or hide the Python Terminal panel cleanly."""
+        if visible is None:
+            visible = not self.terminalPanel.isVisible()
+        visible = bool(visible)
+        was_visible = self.terminalPanel.isVisible()
+        if was_visible and not visible:
+            self._save_terminal_height()
+        self.terminalPanel.setVisible(visible)
+        if visible:
+            self._apply_terminal_height()
+            self._set_terminal_error_badge(0)
+        for ctrl in (self.btn_terminal, getattr(self, "actionTerminal", None)):
+            if ctrl is not None:
+                ctrl.blockSignals(True)
+                ctrl.setChecked(visible)
+                ctrl.blockSignals(False)
+
     # ---------- move window from menubar ----------
 
     def _menubar_item_at(self, pos: QPoint):
@@ -1493,50 +1762,25 @@ class MainWindow(QMainWindow):
     # ---------- edge resize ----------
 
     def _edge_at(self, global_pos: QPoint) -> str | None:
-        rect = self.geometry()
-        x = global_pos.x() - rect.x()
-        y = global_pos.y() - rect.y()
-        left = x <= RESIZE_MARGIN
-        right = x >= rect.width() - RESIZE_MARGIN
-        top = y <= RESIZE_MARGIN
-        bottom = y >= rect.height() - RESIZE_MARGIN
-        if top and left:
-            return "topleft"
-        if top and right:
-            return "topright"
-        if bottom and left:
-            return "bottomleft"
-        if bottom and right:
-            return "bottomright"
-        if left:
-            return "left"
-        if right:
-            return "right"
-        if top:
-            return "top"
-        if bottom:
-            return "bottom"
-        return None
+        return edge_at_point(
+            self.geometry(),
+            global_pos,
+            margin=RESIZE_MARGIN,
+            global_coords=True,
+        )
+
+    def _update_cursor_for_edge(self, edge: str | None) -> None:
+        update_edge_cursor(self, edge)
 
     def _apply_resize(self, global_pos: QPoint) -> None:
-        rect = self._resize_geometry
-        edge = self._resize_edge
-        dx = global_pos.x() - self._resize_origin.x()
-        dy = global_pos.y() - self._resize_origin.y()
-        new = QRect(rect)
-        if "left" in edge:
-            new.setLeft(rect.left() + dx)
-        if "right" in edge:
-            new.setRight(rect.right() + dx)
-        if "top" in edge:
-            new.setTop(rect.top() + dy)
-        if "bottom" in edge:
-            new.setBottom(rect.bottom() + dy)
-        if (
-            new.width() >= MIN_WINDOW_SIZE[0]
-            and new.height() >= MIN_WINDOW_SIZE[1]
-        ):
-            self.setGeometry(new)
+        apply_edge_resize(
+            self,
+            self._resize_geometry,
+            self._resize_edge,
+            self._resize_origin,
+            global_pos,
+            min_size=MIN_WINDOW_SIZE,
+        )
 
     # ---------- global event filter ----------
 
@@ -1585,12 +1829,7 @@ class MainWindow(QMainWindow):
                 event.accept()
                 return True
             if not self._window_maximized:
-                edge = self._edge_at(global_pos)
-                cursor = _EDGE_CURSORS.get(edge)
-                if cursor is not None:
-                    self.setCursor(cursor)
-                else:
-                    self.unsetCursor()
+                self._update_cursor_for_edge(self._edge_at(global_pos))
 
         elif etype == QEvent.Type.MouseButtonDblClick:
             if (

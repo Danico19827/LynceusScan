@@ -15,21 +15,20 @@ from lynceus.nodes.ports import PortType
 
 NODE_ID = "lynceus.nodes.lidar.clean.filter_qa_flags"
 NODE_NAME = "Filter by QA Flags"
-NODE_CATEGORY = "LiDAR"
+NODE_CATEGORY = "Geospatial/LiDAR"
 
 NODE_SUBCATEGORY = "Cleaning"
 
 NODE_DESCRIPTION = (
-    "<b>Filter by QA Flags</b> -- Vendor Flag Culling<br><br>"
-    "Removes points flagged by the vendor (flight-line overlap, synthetic) "
-    "or keeps only the overlap strips so they can be processed separately, "
-    "as the engine warning suggests for area metrics. Flagged points keep "
-    "their real class (LAS 1.4 flags never destroy it), so this filters by "
-    "flag, never by class.<br><br>"
-    "<b>Tips:</b> Remove overlap before area metrics (density doubles in "
-    "strips). Use only-overlap to audit or process the strips on their own "
-    "branch. This node always removes (never tags): review on a sample "
-    "before chaining deletes."
+    "<b>Filter by QA Flags</b> -- Clean Survey Overlap &amp; Flags<br><br>"
+    "Removes points marked by the data provider as flight-line overlap strips "
+    "or synthetic/post-processed points -- or keeps only those overlap strips "
+    "so you can inspect strip alignment.<br><br>"
+    "<b>How it works:</b> Filters using LAS 1.4 quality-assurance bit flags "
+    "(without changing ASPRS classification IDs); withheld points are always "
+    "excluded automatically.<br><br>"
+    "<b>Tips:</b> Removing flight-line overlap before point-density or forestry "
+    "area metrics stops double-covered strip seams from inflating counts."
 )
 
 INPUTS = (PortType.POINT_CLOUD,)
@@ -46,18 +45,27 @@ PROCESSING_SPECS = {
         "mode": {
             "type": "str",
             "default": "remove_overlap",
-            "options": ["remove_overlap", "remove_synthetic", "remove_all_qa",
-                        "only_overlap"],
-            "description": "Which flagged points to remove.",
-            "impact": "remove_overlap drops flight-line strips (density is doubled there); remove_synthetic drops post-processed points; remove_all_qa drops both; only_overlap keeps just the strips for separate processing. Dropped points are deleted permanently.",
+            "label": "Quality flag filter",
+            "options": [
+                ("Remove flight-line overlap points", "remove_overlap"),
+                ("Remove synthetic / modeled points", "remove_synthetic"),
+                ("Remove both overlap and synthetic points", "remove_all_qa"),
+                ("Keep ONLY overlap strips (strip audit)", "only_overlap"),
+            ],
+            "option_hints": {
+                "remove_overlap": "Drops redundant points along adjacent flight seams so point density stays uniform for area metrics.",
+                "remove_synthetic": "Drops synthetic filler points inserted artificially during post-processing.",
+                "remove_all_qa": "Drops both overlap and synthetic flagged points, leaving only clean single-pass laser hits.",
+                "only_overlap": "Keeps solely overlap zone points on a separate branch to compare elevation agreement between flight lines.",
+            },
+            "description": "Which LAS quality-assurance flags to filter.",
+            "impact": "Matching points are dropped permanently. If a file has no overlap or synthetic flags, points pass through unchanged with a notice.",
             "group": "Flags",
         },
     },
 }
 
 
-def get_config_defaults() -> dict:
-    return {k: v["default"] for k, v in PROCESSING_SPECS["config_schema"].items()}
 
 
 def tile_filter_qa_flags(tile: dict, ctx: dict) -> dict:

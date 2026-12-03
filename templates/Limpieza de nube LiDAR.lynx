@@ -113,12 +113,159 @@
     "cx": 140.0,
     "cy": -120.0
   },
-  "name": "Limpieza de nube LiDAR",
+  "name": "LiDAR Cloud Cleaning",
   "template": {
-    "name": "Limpieza de nube LiDAR",
-    "description": "Cadena de limpieza no destructiva para un archivo LiDAR (.las/.laz): Elevation Range acota la elevación (por defecto no filtra nada: ajusta los límites a tu zona), el primer Classify Noise etiqueta el ruido alto aislado con SOR (clase 18) y el segundo el ruido bajo disperso con ROR (clase 7); Filter by Classification convierte esas etiquetas en borrado real (solo las clases 7 y 18) y Export escribe la nube limpia a LAZ. El suelo (clase 2) queda protegido en todos los pasos por defecto. Elige tu archivo LiDAR en el Load y corre.",
+    "name": "LiDAR Cloud Cleaning",
+    "description": "Non-destructive cleaning chain for a LiDAR file (.las/.laz): Elevation Range bounds altitude (no-op by default — adjust limits to your site), the first Classify Noise tags isolated high outliers with SOR (class 18) and the second tags low sparse noise with ROR (class 7); Filter by Classification removes only classes 7 and 18, and Export writes the clean LAZ. Ground points (class 2) remain protected at every step by default. Pick your LiDAR file in Load and run.",
     "author": "Taritolay, Nicolás Daniel",
     "version": "0.1",
-    "tags": ["lidar", "limpieza", "ruido", "calidad"]
+    "tags": [
+      "lidar",
+      "cleaning",
+      "noise",
+      "quality"
+    ],
+    "i18n": {
+      "ar": {
+        "name": "تنظيف سحابة نقاط LiDAR",
+        "description": "سلسلة تنظيف غير إتلافية لملف LiDAR (.las/.laz): يضبط Elevation Range حدود الارتفاع (بدون تأثير افتراضياً — عدّل الحدود حسب موقعك)، ويصنّف Classify Noise الأول القيم الشاذة المرتفعة المعزولة عبر SOR (الفئة 18) بينما يصنّف الثاني الضوضاء المنخفضة المتناثرة عبر ROR (الفئة 7)؛ يزيل Filter by Classification الفئتين 7 و18 فقط، ويكتب Export ملف LAZ النظيف. تظل نقاط الأرض (الفئة 2) محمية في كل خطوة افتراضياً. اختر ملف LiDAR في Load وشغّل المسار.",
+        "tags": [
+          "lidar",
+          "تنظيف",
+          "ضوضاء",
+          "جودة"
+        ]
+      },
+      "bn": {
+        "name": "LiDAR ক্লাউড পরিষ্কারকরণ",
+        "description": "LiDAR ফাইল (.las/.laz)-এর জন্য নন-ডেস্ট্রাকটিভ ক্লিনিং চেইন: Elevation Range উচ্চতার সীমা নির্ধারণ করে (ডিফল্টভাবে কোনো পরিবর্তন করে না — আপনার সাইট অনুযায়ী সীমা ঠিক করুন), প্রথম Classify Noise SOR দিয়ে বিচ্ছিন্ন উঁচু আউটলায়ার (ক্লাস 18) ট্যাগ করে এবং দ্বিতীয়টি ROR দিয়ে বিক্ষিপ্ত নিচু নয়েজ (ক্লাস 7) ট্যাগ করে; Filter by Classification শুধু ক্লাস 7 ও 18 সরিয়ে দেয়, এবং Export পরিষ্কার LAZ লেখে। গ্রাউন্ড পয়েন্ট (ক্লাস 2) ডিফল্টভাবে প্রতিটি ধাপে সুরক্ষিত থাকে। Load-এ আপনার LiDAR ফাইল নির্বাচন করে চালান।",
+        "tags": [
+          "lidar",
+          "পরিষ্কার",
+          "নয়েজ",
+          "মান"
+        ]
+      },
+      "de": {
+        "name": "LiDAR-Punktwolken-Bereinigung",
+        "description": "Zerstörungsfreie Bereinigungskette für eine LiDAR-Datei (.las/.laz): Elevation Range begrenzt die Höhe (standardmäßig ohne Wirkung — passen Sie die Grenzen an Ihr Gebiet an), der erste Classify Noise markiert isolierte hohe Ausreißer mit SOR (Klasse 18) und der zweite markiert dünnes tiefes Rauschen mit ROR (Klasse 7); Filter by Classification entfernt ausschließlich die Klassen 7 und 18, und Export schreibt die bereinigte LAZ-Datei. Bodenpunkte (Klasse 2) bleiben standardmäßig in jedem Schritt geschützt. Wählen Sie Ihre LiDAR-Datei in Load aus und starten Sie den Lauf.",
+        "tags": [
+          "lidar",
+          "bereinigung",
+          "rauschen",
+          "qualitaet"
+        ]
+      },
+      "es": {
+        "name": "Limpieza de nube LiDAR",
+        "description": "Cadena de limpieza no destructiva para un archivo LiDAR (.las/.laz): Rango de elevación acota la altitud (sin efecto por defecto: ajusta los límites a tu sitio), el primer Clasificar ruido etiqueta atípicos altos con SOR (clase 18) y el segundo etiqueta ruido bajo disperso con ROR (clase 7); Filtrar por clasificación elimina solo las clases 7 y 18, y Exportar escribe el LAZ limpio. Los puntos de suelo (clase 2) quedan protegidos en cada paso por defecto. Elige tu archivo LiDAR en Cargar y ejecuta.",
+        "tags": [
+          "lidar",
+          "limpieza",
+          "ruido",
+          "calidad"
+        ]
+      },
+      "fr": {
+        "name": "Nettoyage de nuage LiDAR",
+        "description": "Chaîne de nettoyage non destructive pour un fichier LiDAR (.las/.laz) : Elevation Range borne l'altitude (sans effet par défaut — ajustez les limites à votre site), le premier Classify Noise marque les points aberrants hauts isolés avec SOR (classe 18) et le second marque le bruit bas clairsemé avec ROR (classe 7) ; Filter by Classification supprime uniquement les classes 7 et 18, et Export écrit le LAZ propre. Les points de sol (classe 2) restent protégés à chaque étape par défaut. Choisissez votre fichier LiDAR dans Load et exécutez.",
+        "tags": [
+          "lidar",
+          "nettoyage",
+          "bruit",
+          "qualite"
+        ]
+      },
+      "hi": {
+        "name": "LiDAR क्लाउड सफ़ाई",
+        "description": "LiDAR फ़ाइल (.las/.laz) के लिए गैर-विनाशकारी क्लीनिंग शृंखला: Elevation Range ऊँचाई की सीमा तय करता है (डिफ़ॉल्ट रूप से निष्क्रिय — अपने क्षेत्र के अनुसार सीमाएँ समायोजित करें), पहला Classify Noise SOR से अलग-थलग ऊँचे आउटलायर (क्लास 18) टैग करता है और दूसरा ROR से विरल निचले नॉइज़ (क्लास 7) को टैग करता है; Filter by Classification केवल क्लास 7 और 18 को हटाता है, और Export साफ़ LAZ लिखता है। ग्राउंड पॉइंट (क्लास 2) डिफ़ॉल्ट रूप से हर चरण में सुरक्षित रहते हैं। Load में अपनी LiDAR फ़ाइल चुनें और चलाएँ।",
+        "tags": [
+          "lidar",
+          "सफ़ाई",
+          "नॉइज़",
+          "गुणवत्ता"
+        ]
+      },
+      "id": {
+        "name": "Pembersihan Cloud LiDAR",
+        "description": "Rantai pembersihan non-destruktif untuk file LiDAR (.las/.laz): Elevation Range membatasi rentang elevasi (tanpa perubahan secara bawaan — sesuaikan batas untuk area Anda), Classify Noise pertama menandai outlier tinggi terisolasi dengan SOR (kelas 18) dan yang kedua menandai derau rendah renggang dengan ROR (kelas 7); Filter by Classification hanya menghapus kelas 7 dan 18, lalu Export menulis LAZ bersih. Titik tanah (kelas 2) tetap terlindungi pada setiap langkah secara bawaan. Pilih file LiDAR Anda di Load lalu jalankan.",
+        "tags": [
+          "lidar",
+          "pembersihan",
+          "derau",
+          "kualitas"
+        ]
+      },
+      "it": {
+        "name": "Pulizia della nuvola LiDAR",
+        "description": "Catena di pulizia non distruttiva per un file LiDAR (.las/.laz): Elevation Range limita l'altitudine (inattivo per impostazione predefinita — adatta i limiti alla tua area), il primo Classify Noise contrassegna gli outlier alti isolati con SOR (classe 18) e il secondo contrassegna il rumore basso sparso con ROR (classe 7); Filter by Classification rimuove solo le classi 7 e 18, ed Export scrive il file LAZ pulito. I punti terreno (classe 2) restano protetti a ogni passaggio per impostazione predefinita. Seleziona il file LiDAR in Load ed esegui.",
+        "tags": [
+          "lidar",
+          "pulizia",
+          "rumore",
+          "qualita"
+        ]
+      },
+      "ja": {
+        "name": "LiDAR 点群クリーニング",
+        "description": "LiDAR ファイル (.las/.laz) 向けの非破壊クリーニングチェーンです：Elevation Range で標高範囲を制限し（既定では無変換 — 対象地に合わせて上限・下限を調整してください）、1段目の Classify Noise が SOR で孤立した高高度外れ値（クラス 18）を、2段目が ROR で疎な低高度ノイズ（クラス 7）をラベル付けします；Filter by Classification がクラス 7 と 18 のみを除去し、Export がクリーンな LAZ を書き出します。地盤点（クラス 2）は既定で全工程において保護されます。Load で LiDAR ファイルを選択して実行してください。",
+        "tags": [
+          "lidar",
+          "クリーニング",
+          "ノイズ除去",
+          "品質"
+        ]
+      },
+      "ko": {
+        "name": "LiDAR 포인트 클라우드 정제",
+        "description": "LiDAR 파일(.las/.laz)을 위한 비파괴 정제 체인입니다: Elevation Range로 고도 범위를 제한하고(기본값은 통과 — 현장에 맞게 한계를 조정하세요), 첫 번째 Classify Noise가 SOR로 고립된 상단 이상치(클래스 18)를, 두 번째 노드가 ROR로 성긴 하단 노이즈(클래스 7)를 태깅합니다; Filter by Classification은 클래스 7과 18만 제거하며, Export가 정제된 LAZ를 저장합니다. 지면 포인트(클래스 2)는 기본 설정으로 모든 단계에서 보호됩니다. Load에서 LiDAR 파일을 선택하고 실행하세요.",
+        "tags": [
+          "lidar",
+          "정제",
+          "노이즈",
+          "품질"
+        ]
+      },
+      "pl": {
+        "name": "Czyszczenie chmury LiDAR",
+        "description": "Nieniszczący łańcuch czyszczenia pliku LiDAR (.las/.laz): Elevation Range ogranicza wysokość (domyślnie bez zmian — dostosuj granice do swojego obszaru), pierwszy węzeł Classify Noise oznacza odizolowane wysokie punkty odstające metodą SOR (klasa 18), a drugi oznacza rzadki niski szum metodą ROR (klasa 7); Filter by Classification usuwa wyłącznie klasy 7 i 18, a Export zapisuje oczyszczony plik LAZ. Punkty gruntu (klasa 2) są domyślnie chronione na każdym etapie. Wskaż plik LiDAR w Load i uruchom.",
+        "tags": [
+          "lidar",
+          "czyszczenie",
+          "szum",
+          "jakosc"
+        ]
+      },
+      "pt-BR": {
+        "name": "Limpeza de Nuvem LiDAR",
+        "description": "Cadeia de limpeza não destrutiva para um arquivo LiDAR (.las/.laz): Elevation Range limita a altitude (sem efeito por padrão — ajuste os limites para o seu local), o primeiro Classify Noise marca outliers altos isolados com SOR (classe 18) e o segundo marca ruído baixo esparso com ROR (classe 7); Filter by Classification remove apenas as classes 7 e 18, e Export grava o LAZ limpo. Os pontos de solo (classe 2) permanecem protegidos em todas as etapas por padrão. Selecione seu arquivo LiDAR em Load e execute.",
+        "tags": [
+          "lidar",
+          "limpeza",
+          "ruido",
+          "qualidade"
+        ]
+      },
+      "ru": {
+        "name": "Очистка облака LiDAR",
+        "description": "Неразрушающая цепочка очистки файла LiDAR (.las/.laz): Elevation Range ограничивает диапазон высот (по умолчанию не влияет — задайте пределы под свой участок), первый узел Classify Noise помечает изолированные верхние выбросы методом SOR (класс 18), а второй помечает разреженный нижний шум методом ROR (класс 7); Filter by Classification удаляет только классы 7 и 18, а Export записывает очищенный LAZ. Точки земли (класс 2) по умолчанию защищены на каждом шаге. Выберите файл LiDAR в узле Load и запустите расчёт.",
+        "tags": [
+          "lidar",
+          "очистка",
+          "шум",
+          "качество"
+        ]
+      },
+      "zh": {
+        "name": "LiDAR 点云去噪清洗",
+        "description": "针对 LiDAR 文件 (.las/.laz) 的无损清洗流程：Elevation Range 用于限制高程范围（默认不裁剪——请按测区情况调整阈值），第一个 Classify Noise 使用 SOR 标记孤立高位离群点（类别 18），第二个使用 ROR 标记稀疏低位噪点（类别 7）；Filter by Classification 仅移除类别 7 和 18，Export 输出清洗后的 LAZ。默认情况下地面点（类别 2）在每一步均受保护。在 Load 中选择您的 LiDAR 文件并运行。",
+        "tags": [
+          "lidar",
+          "清洗",
+          "去噪",
+          "质量"
+        ]
+      }
+    }
   }
 }

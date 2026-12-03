@@ -37,7 +37,7 @@ Embedding is best-effort: a failed stamp never fails the product write.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any
 
@@ -86,7 +86,7 @@ _INTERNAL_KEYS = {
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _resolved_parameters(ctx: dict) -> dict:
@@ -106,6 +106,79 @@ def _resolved_parameters(ctx: dict) -> dict:
     return parameters
 
 
+_PATH_KEY_NAMES = frozenset(
+    {"file", "path", "dir", "tiles_dir", "session_dir", "vrt"}
+)
+
+
+def normalize_path(
+    path: str | Path | None, *, relative_to: str | Path | None = None
+) -> str:
+    """Return a POSIX-slash string, relative to ``relative_to`` when inside it."""
+    if path is None:
+        return ""
+    raw = str(path).strip()
+    if not raw:
+        return ""
+    if relative_to is not None:
+        try:
+            base = Path(relative_to)
+            target = Path(raw)
+            try:
+                return target.resolve(strict=False).relative_to(
+                    base.resolve(strict=False)
+                ).as_posix()
+            except ValueError:
+                try:
+                    return target.relative_to(base).as_posix()
+                except ValueError:
+                    pass
+        except (OSError, ValueError):
+            pass
+    return raw.replace("\\", "/")
+
+
+def _is_path_key(key: str) -> bool:
+    k = str(key).lower()
+    return k in _PATH_KEY_NAMES or k.endswith(("_path", "_file", "_dir"))
+
+
+def normalize_nested_paths(obj, *, relative_to: str | Path | None = None):
+    """Normalize nested path values to POSIX and make session paths relative."""
+    if isinstance(obj, Path):
+        return normalize_path(obj, relative_to=relative_to)
+    if isinstance(obj, str):
+        if relative_to is not None:
+            rel = normalize_path(obj, relative_to=relative_to)
+            if rel != obj:
+                return rel
+            if "\\" in obj and (
+                ":" in obj
+                or obj.startswith(("\\\\", ".\\", "..\\", "artifacts\\"))
+            ):
+                return obj.replace("\\", "/")
+        return obj
+    if isinstance(obj, list):
+        return [
+            normalize_nested_paths(item, relative_to=relative_to)
+            for item in obj
+        ]
+    if isinstance(obj, tuple):
+        return tuple(
+            normalize_nested_paths(item, relative_to=relative_to)
+            for item in obj
+        )
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if isinstance(v, (str, Path)) and _is_path_key(str(k)):
+                out[k] = normalize_path(v, relative_to=relative_to)
+            else:
+                out[k] = normalize_nested_paths(v, relative_to=relative_to)
+        return out
+    return obj
+
+
 def session_blueprint(
     session_root: str | Path, sources: list, operator: dict | None = None
 ) -> dict:
@@ -118,6 +191,15 @@ def session_blueprint(
     when at least one field is set.
     """
     root = Path(session_root).name or str(session_root)
+    norm_sources = []
+    for item in sources or ():
+        if isinstance(item, dict):
+            copied = dict(item)
+            if copied.get("file") is not None:
+                copied["file"] = normalize_path(copied["file"])
+            norm_sources.append(copied)
+        else:
+            norm_sources.append(item)
     blueprint = {
         "system": SYSTEM_NAME,
         "system_version": __version__,
@@ -128,7 +210,7 @@ def session_blueprint(
             "root": root,
             "started_at": _now_iso(),
         },
-        "sources": sources,
+        "sources": norm_sources,
     }
     if operator:
         name = str(operator.get("name") or "").strip()
@@ -202,7 +284,17 @@ def build_provenance(ctx: dict, product: str | dict | None = None) -> dict:
         doc["session"] = session
     sources = blueprint.get("sources")
     if sources:
-        doc["sources"] = sources
+        export_sources = []
+        for src in sources:
+            if isinstance(src, dict):
+                item = dict(src)
+                raw_file = item.get("file")
+                if raw_file:
+                    item["file"] = Path(str(raw_file).replace("\\", "/")).name
+                export_sources.append(item)
+            else:
+                export_sources.append(src)
+        doc["sources"] = export_sources
     if product is not None:
         doc["product"] = {"name": product} if isinstance(product, str) else product
     # The blueprint carries `started_at`, never `generated_at`: this always
@@ -248,16 +340,16 @@ def copy_header_identity(new_header: Any, header: Any) -> None:
     """
     try:
         new_header.global_encoding.value = header.global_encoding.value
-    except Exception:
+    except (AttributeError, TypeError, ValueError):
         pass
     for attr in ("file_source_id",):
         try:
             setattr(new_header, attr, getattr(header, attr))
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
             pass
     try:
         new_header.creation_date = header.creation_date
-    except Exception:
+    except (AttributeError, TypeError, ValueError):
         pass
 
 
@@ -326,14 +418,14 @@ def embed_gpkg_metadata(
     path: str | Path, doc: dict, table_name: str | None = None
 ) -> None:
     """Insert the provenance document into the GeoPackage metadata tables."""
+    from contextlib import closing
     import sqlite3
     import uuid
 
     metadata_id = str(uuid.uuid4())
     payload = json.dumps(doc, ensure_ascii=True)
     try:
-        con = sqlite3.connect(str(path))
-        try:
+        with closing(sqlite3.connect(str(path))) as con:
             con.executescript(
                 "CREATE TABLE IF NOT EXISTS gpkg_metadata (\n"
                 "  id TEXT PRIMARY KEY,\n"
@@ -376,7 +468,5 @@ def embed_gpkg_metadata(
                 (scope, table_name, metadata_id),
             )
             con.commit()
-        finally:
-            con.close()
-    except Exception:
+    except (sqlite3.Error, OSError):
         return

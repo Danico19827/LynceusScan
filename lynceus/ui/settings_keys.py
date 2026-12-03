@@ -7,13 +7,12 @@ SETTINGS_APP = "LynceusScan"
 OPERATOR_NAME_KEY = "operator_name"
 OPERATOR_ORG_KEY = "operator_org"
 RECENT_KEY = "recent_projects"
-MAX_RECENT = 10
 SHOW_START_KEY = "show_start_dialog"
 # Preferences (Tools > Preferences...): performance + general.
 CPU_PERCENT_KEY = "cpu_percent"
 CPU_PERCENT_DEFAULT = 100
 MEMORY_PERCENT_KEY = "memory_percent"
-MEMORY_PERCENT_DEFAULT = 25
+MEMORY_PERCENT_DEFAULT = 80
 ACCEL_MODE_KEY = "acceleration_mode"
 ACCEL_BACKEND_KEY = "acceleration_backend"
 ACCEL_DEVICE_KEY = "acceleration_device"
@@ -46,3 +45,11 @@ FONT_SIZE_DEFAULT = 100
 PREFLIGHT_QUIET_KEY = "preflight_advisor_disabled"
 # Configurable run output root (Preferences > General); "" = default root.
 OUTPUT_ROOT_KEY = "output_root"
+# 3D point-cloud viewer: LAS classes switched off in the classification view
+# (comma-separated class codes; "" = every class visible).
+VIEWER_HIDDEN_CLASSES_KEY = "viewer/classification_hidden"
+# Hidden-by-default Python Terminal dock height in pixels.
+TERMINAL_HEIGHT_KEY = "terminal_panel_height"
+TERMINAL_HEIGHT_DEFAULT = 240
+# Optional explicit QGIS executable path (Preferences > General); "" = OS default.
+QGIS_EXECUTABLE_KEY = "qgis_executable"

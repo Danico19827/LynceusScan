@@ -1,72 +1,50 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
-"""Node data contracts for the Qt-free domain layer.
+"""Hierarchical node data contracts for the Qt-free domain layer.
 
-Defines port types and their compatibility matrix. The UI and pipeline DAG
-share this contract so valid connections remain consistent.
+Defines port types, inheritance/trait compatibility, polymorphic union sockets
+(``accepts``), and generic type propagation (``type_var``). The UI and DAG
+share this single source of truth so valid connections stay consistent as new
+ETL domains and raster/tabular formats are added.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, Set
 
 
 class PortType(Enum):
-    """Data types flowing between nodes and defining connection contracts."""
+    """Data-model types flowing between nodes and defining connection contracts."""
 
-    # Sources.
-    TILES = "tiles"                          # Virtual tile list after tiling.
-
-    # Per-tile point clouds.
-    POINT_CLOUD = "point_cloud"              # Unclassified LAZ tile.
-    CLASSIFIED_POINT_CLOUD = "classified_point_cloud"  # Classified LAZ tile.
-
-    # Per-tile rasters.
-    DTM_TILE = "dtm_tile"
-    DSM_TILE = "dsm_tile"
-
-    # Mosaics produced by barrier tasks.
-    DTM_MOSAIC = "dtm_mosaic"
-    DSM_MOSAIC = "dsm_mosaic"
-    CHM_MOSAIC = "chm_mosaic"
-
-    # Metrics and analysis.
-    GRID_METRICS = "grid_metrics"
-    GRID_VEGETATION = "grid_vegetation"  # Per-cell vegetation stats table.
-
-    # Analysis rasters.
-    CANOPY_PENETRATION = "canopy_penetration"  # Ground/total ratio per cell.
-    COVERAGE_RASTER = "coverage_raster"        # Unique flight lines per cell.
-    INTENSITY_ORTHO = "intensity_ortho"        # Mean intensity per cell.
-
-    # Post-mosaic analysis products.
-    STRATA_RASTER = "strata_raster"          # Categorical vertical strata raster.
-    VECTOR = "vector"                        # GeoPackage geometry product.
-    TABLE_CSV = "table_csv"                  # CSV statistics table.
-    TABLE_GPKG = "table_gpkg"                # GeoPackage table.
-    TABLE = "table"                          # Generic CSV or GeoPackage table.
-    RASTER = "raster"                        # Generic combined raster.
+    DATA = "data"                  # Domain-agnostic supertype (Data).
+    POINT_CLOUD = "point_cloud"    # 3D point cloud (LAS/LAZ).
+    RASTER = "raster"              # Single- or multi-band georeferenced grid.
+    IMAGERY = "imagery"            # Optical/satellite multiband raster + .bands.json.
+    VECTOR = "vector"              # Vector geometry + attribute layer.
+    TABLE = "table"                # Tabular dataset (CSV / GeoPackage table).
 
 
-# ---------------------------------------------------------------------------
-# Canonical port registry for the Qt-free domain layer. IDs are strings; the
-# PortType enum is a convenience alias for built-in port types.
-# ---------------------------------------------------------------------------
+ANY_PORT_ID = "__any__"
+
 
 @dataclass(frozen=True, slots=True)
 class PortSpec:
-    """Specification for one port type.
+    """Specification for one port type in the inheritance/trait graph.
 
-    ``compatible`` contains input IDs that this output can feed. ``viewer_kind``
-    optionally identifies a generic viewer for the product.
+    ``parent`` declares nominal is-a inheritance (e.g. ``imagery -> raster -> data``).
+    ``traits`` declare orthogonal capabilities / safe coercions (e.g. ``vector``
+    carries ``table`` so tabular operations accept GeoPackages seamlessly).
+    ``compatible`` preserves any explicit direct edges beyond ``parent``/``traits``.
     """
 
     port_id: str
     display_name: str
     color: str
-    compatible: tuple[str, ...]
+    parent: str | None = None
+    traits: tuple[str, ...] = ()
+    compatible: tuple[str, ...] = ()
     viewer_kind: str | None = None
 
 
@@ -74,22 +52,36 @@ class PortSpec:
 class PortDef:
     """Declaration of a node input or output port.
 
-    ``required`` and ``group`` are enforced by the canvas/controller contract;
-    a group allows mutually exclusive input alternatives.
+    - ``required`` and ``group`` are enforced by the canvas/controller contract.
+    - ``accepts`` optionally restricts or widens accepted types beyond ``port_type``
+      while keeping ``port_type`` as the visual primary identity (e.g. an ``Imagery``
+      cyan socket that also accepts generic ``Raster``).
+    - ``type_var`` binds inputs and outputs sharing the same variable name (e.g.
+      ``"T"``) so generic pass-through nodes automatically specialize to the wired
+      upstream subtype without requiring per-type Strategy variants.
+    - ``dynamic`` allows an optional trailing input slot to clone automatically as
+      more connections are wired (capped by the canvas at ``MAX_DYNAMIC_PORTS``).
     """
 
     port_type: PortType | str
     name: str | None = None
     required: bool = True
     group: str | None = None
+    accepts: tuple[PortType | str, ...] | None = None
+    type_var: str | None = None
+    dynamic: bool = False
 
 
-_PORT_SPECS: Dict[str, PortSpec] = {}
+_PORT_SPECS: dict[str, PortSpec] = {}
+_REACHABLE_CACHE: dict[str, frozenset[str]] = {}
+_ANCESTOR_CACHE: dict[str, tuple[str, ...]] = {}
 
 
 def register_spec(spec: PortSpec) -> None:
-    """Register or replace a port specification."""
+    """Register or replace a port specification and clear derived caches."""
     _PORT_SPECS[spec.port_id] = spec
+    _REACHABLE_CACHE.clear()
+    _ANCESTOR_CACHE.clear()
 
 
 def get_spec(port_id: str) -> PortSpec | None:
@@ -119,100 +111,287 @@ def port_metadata(item) -> PortDef:
     return PortDef(port_type=item)
 
 
+def _seed_core_etl_ports() -> None:
+    """Seed domain-agnostic ETL port specifications (data root, tables, wildcard)."""
+    specs = (
+        PortSpec("data", "Data", "#8a93a6"),
+        PortSpec("table", "Table", "#b98c6b", parent="data"),
+        PortSpec(ANY_PORT_ID, "Add port", "#8a93a6"),
+    )
+    for spec in specs:
+        register_spec(spec)
+
+
+def _seed_geospatial_ports() -> None:
+    """Seed geospatial port specifications (point cloud, raster, imagery, vector)."""
+    specs = (
+        PortSpec("point_cloud", "Point Cloud", "#e8a33d", parent="data"),
+        PortSpec(
+            "raster",
+            "Raster",
+            "#4caf6d",
+            parent="data",
+            viewer_kind="raster",
+        ),
+        PortSpec(
+            "imagery",
+            "Imagery",
+            "#3cb4c8",
+            parent="raster",
+            viewer_kind="raster",
+        ),
+        PortSpec(
+            "vector",
+            "Vector",
+            "#4a90d9",
+            parent="data",
+            traits=("table",),
+        ),
+    )
+    for spec in specs:
+        register_spec(spec)
+
+
 def _seed_builtin_specs() -> None:
-    """Seed built-in port specifications from the canonical constants."""
-    display_names: Dict[str, str] = {
-        "tiles": "Tiles",
-        "point_cloud": "Point Cloud",
-        "classified_point_cloud": "Classified Point Cloud",
-        "dtm_tile": "DTM Tile",
-        "dsm_tile": "DSM Tile",
-        "dtm_mosaic": "DTM Mosaic",
-        "dsm_mosaic": "DSM Mosaic",
-        "chm_mosaic": "CHM Mosaic",
-        "grid_metrics": "Grid Metrics",
-        "grid_vegetation": "Grid Vegetation",
-        "canopy_penetration": "Canopy Penetration",
-        "coverage_raster": "Flightline Coverage",
-        "intensity_ortho": "Intensity Orthophoto",
-        "strata_raster": "Strata Raster",
-        "vector": "Vector",
-        "table_csv": "Table (CSV)",
-        "table_gpkg": "Table (GeoPackage)",
-        "table": "Table",
-        "raster": "Raster",
-    }
-    colors: Dict[str, str] = {
-        "tiles": "#8496ab",
-        "point_cloud": "#e8a33d",
-        "classified_point_cloud": "#e8a33d",
-        "dtm_tile": "#4caf6d",
-        "dsm_tile": "#2fbfa8",
-        "dtm_mosaic": "#4caf6d",
-        "dsm_mosaic": "#2fbfa8",
-        "chm_mosaic": "#a4d43d",
-        "grid_metrics": "#9c6bd6",
-        "grid_vegetation": "#3fae6a",
-        "canopy_penetration": "#2e8b57",
-        "coverage_raster": "#e07b39",
-        "intensity_ortho": "#a05bb5",
-        "strata_raster": "#d66bb0",
-        "vector": "#4a90d9",
-        "table_csv": "#c2956b",
-        "table_gpkg": "#bf8b5a",
-        "table": "#b98c6b",
-        "raster": "#7cc7a8",
-    }
-    compatibility: Dict[str, Set[str]] = {
-        "tiles": {"tiles"},
-        "point_cloud": {"point_cloud", "classified_point_cloud"},
-        "classified_point_cloud": {"classified_point_cloud", "point_cloud"},
-        "dtm_tile": {"dtm_tile"},
-        "dsm_tile": {"dsm_tile"},
-        "dtm_mosaic": {"dtm_mosaic"},
-        "dsm_mosaic": {"dsm_mosaic"},
-        "chm_mosaic": {"chm_mosaic"},
-        "grid_metrics": {"grid_metrics"},
-        "grid_vegetation": {"grid_vegetation"},
-        "canopy_penetration": {"canopy_penetration"},
-        "coverage_raster": {"coverage_raster"},
-        "intensity_ortho": {"intensity_ortho"},
-        "strata_raster": {"strata_raster"},
-        "vector": {"vector"},
-        "table_csv": {"table_csv", "table"},
-        "table_gpkg": {"table_gpkg", "table"},
-        "table": {"table"},
-        "raster": {"raster"},
-    }
-    viewer_kinds: Dict[str, str] = {
-        "canopy_penetration": "raster",
-        "coverage_raster": "raster",
-        "intensity_ortho": "raster",
-        "raster": "raster",
-    }
-    for port_id, display_name in display_names.items():
-        register_spec(
-            PortSpec(
-                port_id=port_id,
-                display_name=display_name,
-                color=colors[port_id],
-                compatible=tuple(compatibility.get(port_id, ())),
-                viewer_kind=viewer_kinds.get(port_id),
-            )
-        )
+    """Seed built-in port specifications grouped by domain."""
+    _seed_core_etl_ports()
+    _seed_geospatial_ports()
 
 
 _seed_builtin_specs()
 
 
+def _reachable_targets(port_id: str) -> frozenset[str]:
+    """Transitive closure of supertypes/traits/compatible targets for ``port_id``."""
+    cached = _REACHABLE_CACHE.get(port_id)
+    if cached is not None:
+        return cached
+    visited: set[str] = set()
+    queue: deque[str] = deque([port_id])
+    while queue:
+        cur = queue.popleft()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        spec = get_spec(cur)
+        if spec is None:
+            continue
+        if spec.parent and spec.parent not in visited:
+            queue.append(spec.parent)
+        for tr in spec.traits:
+            if tr not in visited:
+                queue.append(tr)
+        for comp in spec.compatible:
+            if comp not in visited:
+                queue.append(comp)
+    res = frozenset(visited)
+    _REACHABLE_CACHE[port_id] = res
+    return res
+
+
+def ancestor_chain(port_id: str) -> tuple[str, ...]:
+    """Ordered specificity chain from ``port_id`` up through parents then traits."""
+    port_id = _normalize_id(port_id)
+    cached = _ANCESTOR_CACHE.get(port_id)
+    if cached is not None:
+        return cached
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    cur: str | None = port_id
+    while cur and cur not in seen:
+        seen.add(cur)
+        ordered.append(cur)
+        spec = get_spec(cur)
+        cur = spec.parent if spec is not None else None
+
+    queue: deque[str] = deque(ordered)
+    while queue:
+        cid = queue.popleft()
+        spec = get_spec(cid)
+        if spec is None:
+            continue
+        for nxt in (*spec.traits, *spec.compatible):
+            if nxt in seen or nxt == ANY_PORT_ID:
+                continue
+            seen.add(nxt)
+            ordered.append(nxt)
+            queue.append(nxt)
+            nspec = get_spec(nxt)
+            p = nspec.parent if nspec is not None else None
+            while p and p not in seen:
+                seen.add(p)
+                ordered.append(p)
+                queue.append(p)
+                ps = get_spec(p)
+                p = ps.parent if ps is not None else None
+
+    res = tuple(ordered)
+    _ANCESTOR_CACHE[port_id] = res
+    return res
+
+
 def can_connect(output_port: PortType | str, input_port: PortType | str) -> bool:
-    """Return whether an output port can connect to an input port."""
+    """Return whether an output port type can feed an input port type."""
     out_id = _normalize_id(output_port)
     in_id = _normalize_id(input_port)
-    spec = get_spec(out_id)
-    if spec is not None:
-        return in_id in spec.compatible
+    if out_id == ANY_PORT_ID or in_id == ANY_PORT_ID:
+        return True
+    if get_spec(out_id) is None and out_id != in_id:
+        return False
+    return in_id in _reachable_targets(out_id)
+
+
+def can_connect_port(output_port: PortType | str, input_port_def) -> bool:
+    """Return whether ``output_port`` satisfies a full ``PortDef`` (incl. ``accepts``)."""
+    out_id = _normalize_id(output_port)
+    meta = port_metadata(input_port_def)
+    in_id = _normalize_id(meta.port_type)
+    if out_id == ANY_PORT_ID or in_id == ANY_PORT_ID:
+        return True
+    if meta.accepts:
+        return any(can_connect(out_id, acc) for acc in meta.accepts)
+    return can_connect(out_id, in_id)
+
+
+def is_subtype(child_port: PortType | str, ancestor_port: PortType | str) -> bool:
+    """Return whether ``child_port`` is ``ancestor_port`` or one of its subtypes."""
+    c_id = _normalize_id(child_port)
+    a_id = _normalize_id(ancestor_port)
+    if c_id == ANY_PORT_ID or a_id == ANY_PORT_ID:
+        return False
+    return can_connect(c_id, a_id)
+
+
+def lowest_common_supertype(type_ids: tuple[str, ...] | list[str]) -> str:
+    """Deepest shared supertype across ``type_ids`` (exact id when unanimous)."""
+    clean = [_normalize_id(t) for t in type_ids if _normalize_id(t) and _normalize_id(t) != ANY_PORT_ID]
+    if not clean:
+        return PortType.DATA.value
+    unique = tuple(dict.fromkeys(clean))
+    if len(unique) == 1:
+        return unique[0]
+
+    chains = [ancestor_chain(tid) for tid in unique]
+    common = set(chains[0])
+    for ch in chains[1:]:
+        common &= set(ch)
+    if not common:
+        return PortType.DATA.value
+
+    # Maximal specificity: drop any candidate C that is a proper supertype of
+    # another candidate D (so `table` wins over `data`, `raster` over `data`).
+    maximal = [
+        cand
+        for cand in common
+        if not any(
+            other != cand and can_connect(other, cand)
+            for other in common
+        )
+    ] or list(common)
+
+    def _score(cand: str) -> tuple[int, int]:
+        pos_sum = sum(ch.index(cand) for ch in chains)
+        return (len(chains[0]) if cand == chains[0][0] else 0, -pos_sum)
+
+    return max(maximal, key=lambda c: (_score(c)[1], 1 if c != PortType.DATA.value else 0))
+
+
+def accepted_input_specs(input_port) -> tuple[PortSpec, ...]:
+    """All concrete registered specs compatible with ``input_port`` (or ``PortDef``)."""
+    meta = port_metadata(input_port)
+    in_id = _normalize_id(meta.port_type)
+    if in_id == ANY_PORT_ID:
+        return ()
+
+    out: list[PortSpec] = []
+    seen: set[str] = set()
+    preferred = (
+        tuple(_normalize_id(a) for a in meta.accepts)
+        if meta.accepts
+        else (in_id,)
+    )
+    for pid in preferred:
+        if pid in (ANY_PORT_ID, PortType.DATA.value) or pid in seen:
+            continue
+        spec = get_spec(pid)
+        if spec is not None and can_connect_port(pid, meta):
+            seen.add(pid)
+            out.append(spec)
+
+    for spec in _PORT_SPECS.values():
+        if spec.port_id in (ANY_PORT_ID, PortType.DATA.value) or spec.port_id in seen:
+            continue
+        if can_connect_port(spec.port_id, meta):
+            seen.add(spec.port_id)
+            out.append(spec)
+    return tuple(out)
+
+
+def accepted_input_types(input_port) -> tuple[str, ...]:
+    """Display names of distinct subtypes compatible with ``input_port``."""
+    meta = port_metadata(input_port)
+    in_id = _normalize_id(meta.port_type)
+    out: list[str] = []
+    for spec in accepted_input_specs(meta):
+        if spec.port_id != in_id:
+            out.append(spec.display_name)
+    return tuple(out)
+
+
+def is_polymorphic_input(input_port) -> bool:
+    """True only for genuinely generic/multi-type union inputs (diamond socket)."""
+    meta = port_metadata(input_port)
+    base_id = _normalize_id(meta.port_type)
+    if base_id in (ANY_PORT_ID, PortType.DATA.value):
+        return True
+    if meta.type_var is not None:
+        return True
+    if meta.accepts and len({_normalize_id(a) for a in meta.accepts}) > 1:
+        return True
     return False
+
+
+def resolve_generic_ports(
+    inputs: tuple,
+    outputs: tuple,
+    connected_input_types: dict[int, str],
+) -> tuple[tuple[str, ...], tuple[str, ...], dict[str, str]]:
+    """Infer concrete port types for ``type_var`` ports from wired upstream outputs."""
+    by_var: dict[str, list[str]] = {}
+    upper_by_var: dict[str, str] = {}
+    in_metas = [port_metadata(p) for p in inputs]
+    out_metas = [port_metadata(p) for p in outputs]
+
+    for idx, meta in enumerate(in_metas):
+        if meta.type_var:
+            upper_by_var.setdefault(meta.type_var, _normalize_id(meta.port_type))
+            conn_t = connected_input_types.get(idx)
+            if conn_t:
+                by_var.setdefault(meta.type_var, []).append(_normalize_id(conn_t))
+
+    bindings: dict[str, str] = {}
+    for var, types in by_var.items():
+        if not types:
+            continue
+        bound = lowest_common_supertype(types)
+        upper = upper_by_var.get(var, PortType.DATA.value)
+        if not can_connect(bound, upper) and can_connect(upper, bound):
+            bound = upper
+        elif bound == PortType.DATA.value and upper != PortType.DATA.value:
+            bound = upper
+        bindings[var] = bound
+
+    resolved_in = tuple(
+        bindings[m.type_var] if (m.type_var and m.type_var in bindings) else _normalize_id(m.port_type)
+        for m in in_metas
+    )
+    resolved_out = tuple(
+        bindings[m.type_var] if (m.type_var and m.type_var in bindings) else _normalize_id(m.port_type)
+        for m in out_metas
+    )
+    return resolved_in, resolved_out, bindings
 
 
 def get_display_name(port: PortType | str) -> str:

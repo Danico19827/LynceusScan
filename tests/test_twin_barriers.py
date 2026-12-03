@@ -64,8 +64,8 @@ class TwinBarrierTests(unittest.TestCase):
             modules = {"p1": concat, "p2": concat, "b": concat}
             configs: dict = {}
             edges = [
-                ("p1", "b", "table_csv", "table"),
-                ("p2", "b", "table_csv", "table"),
+                ("p1", "b", "table", "table"),
+                ("p2", "b", "table", "table"),
             ]
             scope_map = _branch_scope_map(
                 order, edges, [], modules, configs, lambda iid: []
@@ -97,8 +97,8 @@ class TwinBarrierTests(unittest.TestCase):
             bctx: dict = {"session_dir": str(arts), "node_iid": "b"}
             _inject_input_paths(
                 bctx, concat,
-                [("p1", "b", "table_csv", "table"),
-                 ("p2", "b", "table_csv", "table")],
+                [("p1", "b", "table", "table"),
+                 ("p2", "b", "table", "table")],
                 caps_of, None, scope_map,
             )
             self.assertEqual(

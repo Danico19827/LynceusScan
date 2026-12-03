@@ -16,31 +16,31 @@ from lynceus.nodes.ports import PortDef, PortType
 
 NODE_ID = "lynceus.nodes.raster.ops.chm_difference"
 NODE_NAME = "CHM Difference"
-NODE_CATEGORY = "Raster"
-NODE_SUBCATEGORY = "Operations"
+NODE_CATEGORY = "Geospatial/Raster"
+NODE_SUBCATEGORY = "Analysis"
 
 NODE_DESCRIPTION = (
-    "<b>CHM Difference</b> -- Vegetation Height Change (A - B)<br><br>"
-    "Subtracts two CHM mosaics cell by cell to highlight vegetation height "
-    "change between two surveys or treatments: <code>output = CHM A - CHM B</code>.<br><br>"
-    "<b>Process:</b> Both rasters are aligned to the grid of CHM A; cells "
-    "where either input is NODATA stay NODATA. The result is a signed raster: "
-    "positive values mean taller canopy in A, negative values mean taller "
-    "canopy in B.<br><br>"
-    "<b>Tips:</b> Feed this node with two <code>Input Raster</code> nodes set "
-    "to the CHM strategy to compare a pre-made CHM against a generated one, "
-    "or two LiDAR flights (before/after)."
+    "<b>CHM Difference</b> -- Canopy Height Change (A - B)<br><br>"
+    "Subtracts two Canopy Height Models pixel by pixel "
+    "(<code>CHM A - CHM B</code>) to reveal vegetation growth, thinning, storm "
+    "damage, or harvesting between two dates.<br><br>"
+    "<b>How it works:</b> Aligns CHM B onto CHM A's grid and subtracts them. "
+    "Positive values mean taller canopy in A (growth or regrowth); negative "
+    "values mean lower canopy in A (harvesting or branch loss). Missing pixels "
+    "stay empty.<br><br>"
+    "<b>Tips:</b> Compare two LiDAR flights or import two saved CHM GeoTIFFs "
+    "with <i>Input Raster</i> nodes."
 )
 
 INPUTS = (
-    PortDef(PortType.CHM_MOSAIC, name="CHM A"),
-    PortDef(PortType.CHM_MOSAIC, name="CHM B"),
+    PortDef(PortType.RASTER, name="CHM A"),
+    PortDef(PortType.RASTER, name="CHM B"),
 )
 OUTPUTS = (PortType.RASTER,)
 
 PROCESSING_SPECS = {
     "barrier_task": "barrier_chm_difference",
-    "input_ports": ("chm_mosaic", "chm_mosaic"),
+    "input_ports": ("raster", "raster"),
     "output_files": {"raster": "chm_difference.tif"},
     "output_port": "raster",
     "output_globs": ("chm_difference.tif",),
@@ -51,8 +51,9 @@ PROCESSING_SPECS = {
             "default": -9999.0,
             "minimum": -99999.0,
             "maximum": 99999.0,
-            "description": "Value written to cells with no data in the GeoTIFF.",
-            "impact": "Should match the convention of your GIS software. Almost always -9999.0.",
+            "label": "No-data value",
+            "description": "Numeric marker written to pixels with missing data in either input CHM.",
+            "impact": "Keep -9999.0 for compatibility with QGIS and standard GIS tools.",
             "group": "Advanced",
             "advanced": True,
         },
@@ -60,8 +61,6 @@ PROCESSING_SPECS = {
 }
 
 
-def get_config_defaults() -> dict:
-    return {"nodata_value": -9999.0}
 
 
 def barrier_chm_difference(ctx: dict) -> dict:
@@ -123,9 +122,15 @@ def barrier_chm_difference(ctx: dict) -> dict:
         }
 
     b_aligned = align_to_grid(b_arr, b_transform, a_arr.shape, a_transform, nodata)
-    both_valid = (a_arr != nodata) & (b_aligned != nodata)
+    both_valid = (
+        (a_arr != nodata)
+        & np.isfinite(a_arr)
+        & (b_aligned != nodata)
+        & np.isfinite(b_aligned)
+    )
     diff = np.full(a_arr.shape, nodata, dtype=np.float32)
-    diff[both_valid] = a_arr[both_valid] - b_aligned[both_valid]
+    raw_diff = a_arr[both_valid] - b_aligned[both_valid]
+    diff[both_valid] = np.where(np.isfinite(raw_diff), raw_diff, nodata)
 
     write_geotiff(
         out_path, diff, a_transform, crs=crs_out, nodata=nodata, metadata=prov_doc

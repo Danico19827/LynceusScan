@@ -192,6 +192,48 @@ class PreflightDialogTests(unittest.TestCase):
         self.assertEqual(dialog2.apply_workers(), 0)
         self.assertEqual(dialog2.apply_resolution(), 0.0)
 
+    def test_reproject_card_checked_by_default_and_opt_out(self) -> None:
+        from dataclasses import replace
+
+        advice = replace(
+            _advice(cache_enabled=True),
+            ask_ram=False,
+            ask_reproject=True,
+            reproject_from_crs="EPSG:3857",
+            reproject_to_crs="EPSG:32606",
+            reproject_reason="web_mercator",
+            reproject_linear_scale=2.35,
+            reproject_area_scale=5.53,
+        )
+        dialog = PreflightDialog(None, advice)
+        self.assertIsNotNone(dialog._reproject_box)
+        assert dialog._reproject_box is not None
+        self.assertTrue(dialog._reproject_box.isChecked())
+        self.assertIsNotNone(dialog._loader_button)
+        dialog._on_accept()
+        self.assertFalse(dialog.keep_source_crs())
+
+        dialog._reproject_box.setChecked(False)
+        dialog._on_accept()
+        self.assertTrue(dialog.keep_source_crs())
+
+    def test_reproject_multizone_warning_shows_without_checkbox(self) -> None:
+        from dataclasses import replace
+
+        advice = replace(
+            _advice(cache_enabled=True),
+            ask_ram=False,
+            ask_reproject=False,
+            reproject_from_crs="EPSG:3857",
+            reproject_warning="multi_zone",
+            reproject_reason="multi_zone",
+        )
+        dialog = PreflightDialog(None, advice)
+        self.assertIsNone(dialog._reproject_box)
+        self.assertIsNotNone(dialog._loader_button)
+        dialog._on_accept()
+        self.assertFalse(dialog.keep_source_crs())
+
 
 if __name__ == "__main__":
     unittest.main()

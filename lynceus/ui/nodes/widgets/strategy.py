@@ -20,7 +20,6 @@ from lynceus.ui.nodes.widgets.file_queue import FileQueueMixin
 ROW_HEIGHT = 24
 ROW_SPACING = 6
 LABEL_LINE_HEIGHT = 16
-SELECTOR_MAX_WIDTH = 180
 MISSING_COLOR = QColor("#d97a7a")  # error red: inaccessible file
 
 
@@ -132,10 +131,7 @@ class StrategyNodeItem(FileQueueMixin, NodeItem):
     # ---------- config persistence ----------
 
     def capture_config(self) -> dict:
-        config = dict(self._pipeline_config)
-        if not config:
-            return {}
-        return {"pipeline": config}
+        return super().capture_config()
 
     def apply_config(self, config: dict) -> None:
         super().apply_config(config)

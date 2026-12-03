@@ -101,8 +101,16 @@ def _guide_text(path: str | None) -> str | None:
             "Mean acquisition rate; drops reveal pauses or multi-lift "
             "missions."
         ),
+        "derived_metrics.bbox_area_m2": t(
+            "Axis-aligned bounding-box area from the LAS header (dx by dy), "
+            "including empty margins."
+        ),
+        "derived_metrics.coverage_area_m2": t(
+            "Occupied scan footprint area measured during the point scan "
+            "(2 m occupancy cells, excluding empty bbox margins)."
+        ),
         "derived_metrics.mean_density_pts_m2": t(
-            "All points over bounding-box area, voids included."
+            "All points divided by occupied scan footprint area."
         ),
         "derived_metrics.mean_spacing_m": t(
             "1 over sqrt of mean density; nominal point spacing."
@@ -200,6 +208,7 @@ class JsonTreeViewer(BaseViewer):
         from heapq import nsmallest
         from itertools import islice
         import json
+        from pathlib import Path
 
         path = payload.get("file") if isinstance(payload, dict) else None
         self._source_path = str(path) if path else ""
@@ -211,7 +220,7 @@ class JsonTreeViewer(BaseViewer):
         def load(cancelled):
             if cancelled.is_set():
                 return None
-            with open(str(path), encoding="utf-8") as handle:
+            with Path(path).open(encoding="utf-8") as handle:
                 doc = json.load(handle)
             if cancelled.is_set():
                 return None

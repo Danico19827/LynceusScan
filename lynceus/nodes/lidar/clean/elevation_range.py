@@ -10,25 +10,26 @@ non-destructive) or physically removed depending on ``action``.
 
 from __future__ import annotations
 
-from lynceus.nodes._point_source import run_clean
+from lynceus.nodes._point_source import run_range_clean
 from lynceus.nodes.ports import PortType
 
 NODE_ID = "lynceus.nodes.lidar.clean.elevation_range"
 NODE_NAME = "Elevation Range"
-NODE_CATEGORY = "LiDAR"
+NODE_CATEGORY = "Geospatial/LiDAR"
 
 NODE_SUBCATEGORY = "Cleaning"
 
 NODE_DESCRIPTION = (
-    "<b>Elevation Range</b> -- Z Outlier Filter<br><br>"
-    "Keeps points with an elevation inside the configured range, tagging or "
-    "removing outliers: isolated low points below the terrain and high "
-    "returns above the survey (noise, birds, cables close to the sensor).<br><br>"
-    "<b>Tips:</b> Set <i>min elevation</i> slightly below the lowest expected "
-    "ground (drop artifacts sit below the real surface). Adjust <i>max "
-    "elevation</i> to the tallest legitimate feature (tree tops, buildings). "
-    "<i>classify</i> (default) is reversible and never deletes ground; use "
-    "<i>remove</i> only after reviewing the tagged classes."
+    "<b>Elevation Range</b> -- Altitude Window Filter<br><br>"
+    "Finds points outside an expected minimum-to-maximum elevation band -- "
+    "catching impossible low spikes underground or high aerial returns from "
+    "clouds, birds, or aircraft noise -- and tags or removes them.<br><br>"
+    "<b>How it works:</b> Checks every point's Z elevation against your "
+    "limits and either labels outliers safely as noise or deletes them right "
+    "away.<br><br>"
+    "<b>Tips:</b> Check your file's real min/max elevation first with <i>File "
+    "Info</i> or the 3D viewer, then set bounds slightly wider than the lowest "
+    "valley and highest treetop or antenna."
 )
 
 INPUTS = (PortType.POINT_CLOUD,)
@@ -47,63 +48,74 @@ PROCESSING_SPECS = {
             "default": -100.0,
             "minimum": -100000.0,
             "maximum": 100000.0,
-            "description": "Lowest accepted elevation (meters). Points below are outliers.",
-            "impact": "Lower values keep more points but let drop-artifacts and low noise survive. Raise it to cut isolated points below the true terrain.",
-            "group": "Range",
+            "label": "Minimum elevation (m)",
+            "description": "Lowest valid elevation in meters; points below are treated as outliers.",
+            "impact": "Raise closer to your lowest valley floor to isolate deep underground glitch points; be careful not to cut deep river gorges.",
+            "group": "Elevation Range",
         },
         "max_elevation": {
             "type": "float",
             "default": 100000.0,
             "minimum": -100000.0,
             "maximum": 100000.0,
-            "description": "Highest accepted elevation (meters). Points above are outliers.",
-            "impact": "Lower values remove high returns (noise, birds, near-sensor signals) but also real features like tall trees or building antennae. Set it to the tallest legitimate object in the survey.",
-            "group": "Range",
+            "label": "Maximum elevation (m)",
+            "description": "Highest valid elevation in meters; points above are treated as outliers.",
+            "impact": "Lower to catch high birds, clouds, or sensor ghosts above the tallest hilltop, tree crown, or building.",
+            "group": "Elevation Range",
         },
         "action": {
             "type": "str",
             "default": "classify",
-            "options": ["classify", "remove"],
-            "description": "How to handle out-of-range points.",
-            "impact": "classify (default) tags them with the target class keeping the cloud complete and reversible; ground (class 2) is never overwritten while protect ground is on. remove physically deletes the points, permanently changing point counts.",
+            "label": "Action on out-of-range points",
+            "options": [
+                ("Tag as noise class (keep points)", "classify"),
+                ("Delete out-of-range points permanently", "remove"),
+            ],
+            "option_hints": {
+                "classify": "Labels out-of-range points safely without deleting anything -- ideal while tuning thresholds.",
+                "remove": "Deletes out-of-range points immediately from the point cloud.",
+            },
+            "description": "Whether out-of-range points are tagged or removed permanently.",
+            "impact": "Tagging lets you verify cuts visually before culling; Deleting removes them immediately.",
             "group": "Behavior",
         },
         "protect_ground": {
             "type": "bool",
             "default": True,
-            "description": "Keep ground points (class 2) untouched when tagging.",
-            "impact": "On (default) preserves current behavior: ground is never retagged, even outside the range. Off lets the node retag ground as noise so a later remove can delete it — bare-earth products lose those points and degrade with a warning.",
+            "label": "Protect existing ground (class 2)",
+            "description": "Keeps previously classified ground points (class 2) untouched even if outside limits.",
+            "impact": "Turn off if ground classification wrongly tagged an underground artifact as class 2 and you want to retag it.",
             "group": "Behavior",
+            "visible_when": {"action": "classify"},
         },
         "target_class": {
             "type": "int",
             "default": 7,
             "minimum": 0,
             "maximum": 31,
-            "description": "LAS class assigned to out-of-range points when action=classify.",
-            "impact": "ASPRS reserves class 7 (low point/noise) for noise and 18 (high noise) for high isolated returns. Any non-ground class will be overwritten, including water, buildings and vegetation.",
+            "label": "Assigned class ID",
+            "description": "ASPRS classification number written onto out-of-range points.",
+            "impact": "Standard ASPRS codes are 7 for low noise and 18 for high noise.",
             "group": "Output",
+            "advanced": True,
+            "visible_when": {"action": "classify"},
         },
     },
 }
 
 
-def get_config_defaults() -> dict:
-    return {k: v["default"] for k, v in PROCESSING_SPECS["config_schema"].items()}
 
 
 def tile_elevation_range(tile: dict, ctx: dict) -> dict:
     """Filter points by elevation (Z outlier removal or tagging)."""
-    import numpy as np
-
-    def mask_fn(record) -> np.ndarray:
-        z = np.asarray(record.z)
-        lo = ctx.get("min_elevation", -100.0)
-        hi = ctx.get("max_elevation", 100000.0)
-        return (z >= lo) & (z <= hi)
-
-    return run_clean(
-        tile, ctx, NODE_ID, "clean_elevation", mask_fn,
-        cls_value=int(ctx.get("target_class", 7)),
-        protect_ground=bool(ctx.get("protect_ground", True)),
+    return run_range_clean(
+        tile,
+        ctx,
+        NODE_ID,
+        "clean_elevation",
+        "z",
+        "min_elevation",
+        "max_elevation",
+        -100.0,
+        100000.0,
     )

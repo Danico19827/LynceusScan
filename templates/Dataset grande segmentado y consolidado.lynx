@@ -41,11 +41,7 @@
       "x": 400.0,
       "y": -120.0,
       "label": "",
-      "config": {
-        "pipeline": {
-          "strategy": "grid_metrics"
-        }
-      }
+      "config": {}
     }
   ],
   "edges": [
@@ -70,8 +66,8 @@
       "src_out": 0,
       "dst": "a7b8c9da",
       "dst_in": 0,
-      "out_type": "grid_metrics",
-      "in_type": "grid_metrics"
+      "out_type": "vector",
+      "in_type": "data"
     }
   ],
   "view": {
@@ -79,12 +75,159 @@
     "cx": -80.0,
     "cy": -120.0
   },
-  "name": "Dataset grande segmentado y consolidado",
+  "name": "Large Dataset Segmented & Consolidated",
   "template": {
-    "name": "Dataset grande segmentado y consolidado",
-    "description": "Flujo para archivos LiDAR (.las/.laz) que no conviene procesar de una sola pasada: el Load está configurado para partir el trabajo en lotes de 20M de puntos (ajústalo a tu RAM) y cada lote genera sus métricas de grilla parciales. El nodo Consolidate (Merge: Grid Metrics) espera a todos los lotes y fusiona las celdas por clave, sin costuras: obtienes una única tabla GeoPackage con métricas por celda, igual que en una corrida sin segmentación. Para mejores resultados parte de una nube limpia (ver la plantilla Limpieza de nube LiDAR). Elige tu archivo LiDAR en el Load y corre.",
+    "name": "Large Dataset Segmented & Consolidated",
+    "description": "Workflow for large LiDAR files (.las/.laz) that should not run in a single pass: Load is configured to split work into 20M-point batches (tune to your RAM) and each batch computes partial grid metrics. Consolidate waits for every batch and merges keyed cells seamlessly into a single GeoPackage table matching an unsegmented run. For best results start from a cleaned cloud (see the LiDAR Cloud Cleaning template). Pick your LiDAR file in Load and run.",
     "author": "Taritolay, Nicolás Daniel",
     "version": "0.1",
-    "tags": ["lidar", "segmentacion", "dataset-grande", "metricas"]
+    "tags": [
+      "lidar",
+      "segmentation",
+      "large-dataset",
+      "metrics"
+    ],
+    "i18n": {
+      "ar": {
+        "name": "تجزئة ودمج مجموعات البيانات الضخمة",
+        "description": "مسار عمل لملفات LiDAR الكبيرة (.las/.laz) التي يُفضّل عدم معالجتها دفعة واحدة: تم إعداد عقدة Load لتقسيم العمل إلى دفعات من 20M نقطة (اضبطها وفق سعة الرام لديك)، وتحسب كل دفعة مقاييس شبكة جزئية. تنتظر عقدة Consolidate اكتمال جميع الدفعات وتدمج الخلايا المفهرسة بسلاسة في جدول GeoPackage واحد مطابق تماماً للتشغيل غير المجزّأ. لأفضل النتائج، ابدأ بسحابة منظّفة (انظر قالب LiDAR Cloud Cleaning). اختر ملف LiDAR في Load وشغّل المسار.",
+        "tags": [
+          "lidar",
+          "تجزئة",
+          "بيانات-ضخمة",
+          "مقاييس"
+        ]
+      },
+      "bn": {
+        "name": "বৃহৎ ডেটাসেট বিভক্ত ও একত্রিত",
+        "description": "বড় LiDAR ফাইল (.las/.laz)-এর জন্য ওয়ার্কফ্লো যা একক পাসে চালানো উচিত নয়: Load কাজটিকে 20M-পয়েন্ট ব্যাচে ভাগ করার জন্য কনফিগার করা আছে (আপনার RAM অনুযায়ী সমন্বয় করুন) এবং প্রতিটি ব্যাচ আংশিক গ্রিড মেট্রিক্স হিসাব করে। Consolidate সব ব্যাচের জন্য অপেক্ষা করে এবং কী-যুক্ত সেলগুলোকে নির্বিঘ্নে একটি একক GeoPackage টেবিলে একত্রিত করে, যা অবিভক্ত রানের সমতুল্য। সেরা ফলাফলের জন্য পরিষ্কার ক্লাউড দিয়ে শুরু করুন (LiDAR Cloud Cleaning টেমপ্লেট দেখুন)। Load-এ আপনার LiDAR ফাইল নির্বাচন করে চালান।",
+        "tags": [
+          "lidar",
+          "সেগমেন্টেশন",
+          "বৃহৎ-ডেটাসেট",
+          "মেট্রিক্স"
+        ]
+      },
+      "de": {
+        "name": "Großer Datensatz segmentiert & konsolidiert",
+        "description": "Workflow für große LiDAR-Dateien (.las/.laz), die nicht in einem einzigen Durchgang verarbeitet werden sollten: Load ist so konfiguriert, dass die Arbeit in Batches zu je 20M Punkten aufgeteilt wird (passend zum RAM einstellbar), und jeder Batch berechnet partielle Rastermetriken. Consolidate wartet auf alle Batches und führt die indizierten Zellen nahtlos zu einer einzigen GeoPackage-Tabelle zusammen, die exakt einem unsegmentierten Lauf entspricht. Für beste Ergebnisse beginnen Sie mit einer bereinigten Punktwolke (siehe Vorlage LiDAR Cloud Cleaning). Wählen Sie Ihre LiDAR-Datei in Load aus und starten Sie den Lauf.",
+        "tags": [
+          "lidar",
+          "segmentierung",
+          "grosser-datensatz",
+          "metriken"
+        ]
+      },
+      "es": {
+        "name": "Dataset grande segmentado y consolidado",
+        "description": "Flujo para archivos LiDAR grandes (.las/.laz) que no deben correr en una sola pasada: Cargar está configurado para dividir el trabajo en lotes de 20M de puntos (ajústalo según tu RAM) y cada lote calcula métricas parciales por grilla. Consolidar espera a todos los lotes y fusiona las celdas por clave sin costuras en un único GeoPackage idéntico a una corrida sin segmentar. Para mejores resultados parte de una nube limpia (ver plantilla Limpieza de nube LiDAR). Elige tu archivo LiDAR en Cargar y ejecuta.",
+        "tags": [
+          "lidar",
+          "segmentación",
+          "dataset grande",
+          "métricas"
+        ]
+      },
+      "fr": {
+        "name": "Grand jeu de données segmenté et consolidé",
+        "description": "Workflow pour les fichiers LiDAR volumineux (.las/.laz) ne devant pas être traités en une seule passe : Load est configuré pour découper le traitement en lots de 20M de points (à adapter selon votre RAM) et chaque lot calcule des métriques de grille partielles. Consolidate attend tous les lots et fusionne les cellules indexées sans couture dans une table GeoPackage unique identique à une exécution non segmentée. Pour de meilleurs résultats, partez d'un nuage nettoyé (voir le modèle LiDAR Cloud Cleaning). Choisissez votre fichier LiDAR dans Load et exécutez.",
+        "tags": [
+          "lidar",
+          "segmentation",
+          "gros-volume",
+          "metriques"
+        ]
+      },
+      "hi": {
+        "name": "विशाल डेटासेट विभाजित व समेकित",
+        "description": "बड़ी LiDAR फ़ाइलों (.las/.laz) के लिए वर्कफ़्लो जिन्हें एक ही पास में नहीं चलाना चाहिए: Load कार्य को 20M-पॉइंट बैचों में बाँटने के लिए कॉन्फ़िगर है (अपनी RAM के अनुसार समायोजित करें) और प्रत्येक बैच आंशिक ग्रिड मेट्रिक्स की गणना करता है। Consolidate सभी बैचों की प्रतीक्षा करता है और कुंजीबद्ध सेलों को सहजता से एकल GeoPackage तालिका में मिला देता है जो बिना विभाजन वाले रन से मेल खाती है। सर्वोत्तम परिणामों के लिए साफ़ क्लाउड से शुरू करें (LiDAR Cloud Cleaning टेम्पलेट देखें)। Load में अपनी LiDAR फ़ाइल चुनें और चलाएँ।",
+        "tags": [
+          "lidar",
+          "विभाजन",
+          "बड़ा-डेटासेट",
+          "मेट्रिक्स"
+        ]
+      },
+      "id": {
+        "name": "Dataset Besar Tersegmentasi & Terkonsolidasi",
+        "description": "Alur kerja untuk file LiDAR besar (.las/.laz) yang sebaiknya tidak diproses dalam satu kali jalan: Load dikonfigurasi untuk membagi pekerjaan ke dalam batch berisi 20M titik (sesuaikan dengan RAM Anda) dan tiap batch menghitung metrik grid parsial. Consolidate menunggu seluruh batch selesai lalu menggabungkan sel berkunci secara mulus ke dalam satu tabel GeoPackage yang identik dengan proses tanpa segmentasi. Untuk hasil terbaik, mulailah dari cloud yang sudah dibersihkan (lihat templat LiDAR Cloud Cleaning). Pilih file LiDAR Anda di Load lalu jalankan.",
+        "tags": [
+          "lidar",
+          "segmentasi",
+          "dataset-besar",
+          "metrik"
+        ]
+      },
+      "it": {
+        "name": "Dataset di grandi dimensioni segmentato e consolidato",
+        "description": "Flusso di lavoro per file LiDAR di grandi dimensioni (.las/.laz) che non devono essere elaborati in un solo passaggio: Load è configurato per suddividere il lavoro in lotti da 20M di punti (regolabile in base alla RAM) e ciascun lotto calcola metriche di griglia parziali. Consolidate attende tutti i lotti e fonde le celle indicizzate senza giunture in un'unica tabella GeoPackage equivalente a un'esecuzione non segmentata. Per risultati ottimali parti da una nuvola pulita (vedi il modello LiDAR Cloud Cleaning). Seleziona il file LiDAR in Load ed esegui.",
+        "tags": [
+          "lidar",
+          "segmentazione",
+          "dataset-esteso",
+          "metriche"
+        ]
+      },
+      "ja": {
+        "name": "大規模データセットのセグメント分割・統合",
+        "description": "1パスで処理すべきでない大規模 LiDAR ファイル (.las/.laz) 向けワークフローです：Load は処理を 20M 点ごとのバッチに分割するよう設定されており（RAM 容量に応じて調整可能）、各バッチで部分的なグリッド統計量を計算します。Consolidate はすべてのバッチ完了を待ち、キー付きセルを継ぎ目なく統合して、非分割実行と一致する単一の GeoPackage テーブルに出力します。最良の結果を得るには、事前にノイズ除去した点群から開始してください（LiDAR Cloud Cleaning テンプレート参照）。Load で LiDAR ファイルを選択して実行してください。",
+        "tags": [
+          "lidar",
+          "セグメンテーション",
+          "大規模データ",
+          "統計量"
+        ]
+      },
+      "ko": {
+        "name": "대용량 데이터셋 분할 및 통합",
+        "description": "한 번에 처리하기 부담스러운 대용량 LiDAR 파일(.las/.laz)용 워크플로입니다: Load는 작업을 20M 포인트 단위 배치로 분할하도록 설정되어 있으며(RAM에 맞게 조정 가능), 각 배치는 부분 격자 메트릭을 계산합니다. Consolidate는 모든 배치가 끝나기를 기다렸다가 키가 지정된 셀을 이음매 없이 병합하여 분할하지 않고 실행한 것과 동일한 단일 GeoPackage 테이블로 만듭니다. 최상의 결과를 위해 정제된 클라우드로 시작하세요(LiDAR Cloud Cleaning 템플릿 참조). Load에서 LiDAR 파일을 선택하고 실행하세요.",
+        "tags": [
+          "lidar",
+          "분할",
+          "대용량-데이터셋",
+          "메트릭"
+        ]
+      },
+      "pl": {
+        "name": "Duży zbiór danych segmentowany i skonsolidowany",
+        "description": "Przepływ pracy dla dużych plików LiDAR (.las/.laz), których nie należy przetwarzać w jednym przebiegu: węzeł Load jest skonfigurowany do podziału pracy na partie po 20M punktów (dostosuj do pamięci RAM), a każda partia oblicza częściowe metryki siatki. Consolidate czeka na wszystkie partie i bezszwowo scala komórki po kluczu w jedną tabelę GeoPackage zgodną z uruchomieniem niesegmentowanym. Dla najlepszych wyników zacznij od oczyszczonej chmury (zobacz szablon LiDAR Cloud Cleaning). Wskaż plik LiDAR w Load i uruchom.",
+        "tags": [
+          "lidar",
+          "segmentacja",
+          "duzy-zbior",
+          "metryki"
+        ]
+      },
+      "pt-BR": {
+        "name": "Conjunto de Dados Grande Segmentado e Consolidado",
+        "description": "Fluxo de trabalho para arquivos LiDAR grandes (.las/.laz) que não devem ser processados em uma única passagem: Load está configurado para dividir o trabalho em lotes de 20M de pontos (ajuste conforme sua RAM) e cada lote calcula métricas de grade parciais. Consolidate aguarda todos os lotes e mescla perfeitamente as células por chave em uma única tabela GeoPackage idêntica a uma execução não segmentada. Para melhores resultados, comece com uma nuvem limpa (veja o modelo LiDAR Cloud Cleaning). Selecione seu arquivo LiDAR em Load e execute.",
+        "tags": [
+          "lidar",
+          "segmentacao",
+          "grande-volume",
+          "metricas"
+        ]
+      },
+      "ru": {
+        "name": "Большой набор данных с сегментацией и консолидацией",
+        "description": "Рабочий процесс для крупных файлов LiDAR (.las/.laz), которые не стоит обрабатывать за один проход: узел Load настроен на разбиение работы на пакеты по 20M точек (настройте под объём RAM), и каждый пакет вычисляет частичные метрики сетки. Consolidate дожидается всех пакетов и бесшовно объединяет ячейки по ключу в единую таблицу GeoPackage, идентичную несегментированному запуску. Для лучшего результата начните с очищенного облака (см. шаблон LiDAR Cloud Cleaning). Выберите файл LiDAR в узле Load и запустите расчёт.",
+        "tags": [
+          "lidar",
+          "сегментация",
+          "большие-данные",
+          "метрики"
+        ]
+      },
+      "zh": {
+        "name": "大数据集分段处理与合并",
+        "description": "适用于不宜单次全量运行的大型 LiDAR 文件 (.las/.laz) 工作流：Load 已配置为将任务拆分为每批 20M 点（可根据内存调整），每批计算局部格网指标。Consolidate 会等待所有批次完成，并将带键值的像元无缝合并为单个 GeoPackage 表，结果与未分段运行完全一致。为获得最佳效果，建议先使用去噪后的点云（参见 LiDAR Cloud Cleaning 模板）。在 Load 节点中选择您的 LiDAR 文件并运行。",
+        "tags": [
+          "lidar",
+          "分段",
+          "大数据集",
+          "指标"
+        ]
+      }
+    }
   }
 }

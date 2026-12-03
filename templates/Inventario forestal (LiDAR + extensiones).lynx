@@ -124,16 +124,16 @@
       "src_out": 1,
       "dst": "2b2c7799",
       "dst_in": 0,
-      "out_type": "dtm_mosaic",
-      "in_type": "dtm_mosaic"
+      "out_type": "raster",
+      "in_type": "raster"
     },
     {
       "src": "0930636f",
       "src_out": 1,
       "dst": "2b2c7799",
       "dst_in": 1,
-      "out_type": "dsm_mosaic",
-      "in_type": "dsm_mosaic"
+      "out_type": "raster",
+      "in_type": "raster"
     },
     {
       "src": "5b1a7730",
@@ -148,8 +148,8 @@
       "src_out": 0,
       "dst": "58a456ff",
       "dst_in": 0,
-      "out_type": "chm_mosaic",
-      "in_type": "chm_mosaic"
+      "out_type": "raster",
+      "in_type": "raster"
     },
     {
       "src": "58a456ff",
@@ -164,32 +164,32 @@
       "src_out": 0,
       "dst": "1d0f2b07",
       "dst_in": 0,
-      "out_type": "chm_mosaic",
-      "in_type": "chm_mosaic"
+      "out_type": "raster",
+      "in_type": "raster"
     },
     {
       "src": "2b2c7799",
       "src_out": 0,
       "dst": "eddeb904",
       "dst_in": 0,
-      "out_type": "chm_mosaic",
-      "in_type": "chm_mosaic"
+      "out_type": "raster",
+      "in_type": "raster"
     },
     {
       "src": "2b2c7799",
       "src_out": 0,
       "dst": "f4221c26",
       "dst_in": 0,
-      "out_type": "chm_mosaic",
-      "in_type": "chm_mosaic"
+      "out_type": "raster",
+      "in_type": "raster"
     },
     {
       "src": "2b2c7799",
       "src_out": 0,
       "dst": "06afc806",
       "dst_in": 0,
-      "out_type": "chm_mosaic",
-      "in_type": "chm_mosaic"
+      "out_type": "raster",
+      "in_type": "raster"
     },
     {
       "src": "45794873",
@@ -205,12 +205,189 @@
     "cx": 474.1742738589212,
     "cy": 63.93360995850623
   },
-  "name": "Inventario forestal (LiDAR + extensiones)",
+  "name": "Forest Inventory (LiDAR + Extensions)",
   "template": {
-    "name": "Inventario forestal (LiDAR + extensiones)",
-    "description": "Inventario forestal completo desde un vuelo LiDAR: clasifica el suelo con PMF, genera DTM/DSM a 0.3 m y un CHM sin pits, y corre los 5 nodos forestry (ápices, copas, claros, estratos y métricas por área con nube de puntos). REQUIERE el pack forestry instalado (treetops.lxpkg, crown_delineation.lxpkg, area_based.lxpkg, canopy_gaps.lxpkg, height_strata.lxpkg desde el repo de extensiones): sin él, esos nodos salen como no disponibles. Los nodos forestry son experimentales (EULA propia, precisión sin verificar): valida con un profesional antes del uso operativo. Elige tu LAZ en el Load y corre: vectores, métricas y tablas listos para QGIS con estilos incluidos.",
+    "name": "Forest Inventory (LiDAR + Extensions)",
+    "description": "End-to-end forestry workflow from a LiDAR flight: classifies ground with PMF, builds 0.3 m DTM/DSM and a pit-free CHM, and runs all 5 forestry nodes (treetops, crown delineation, canopy gaps, height strata, and area-based metrics with the point cloud). REQUIRES the forestry extension pack installed (treetops, crown_delineation, area_based, canopy_gaps, height_strata): without it, those nodes appear unavailable. Forestry nodes are experimental (separate EULA, unverified accuracy): validate with a qualified professional before operational use. Pick your LAZ in Load and run: vectors, metrics and tables export QGIS-ready with styles.",
     "author": "Taritolay, Nicolás Daniel",
     "version": "0.1",
-    "tags": ["lidar", "forestal", "inventario", "dosel", "chm", "extensiones"]
+    "tags": [
+      "lidar",
+      "forestry",
+      "inventory",
+      "canopy",
+      "chm",
+      "extensions"
+    ],
+    "i18n": {
+      "ar": {
+        "name": "جرد الغابات (LiDAR + إضافات)",
+        "description": "مسار عمل متكامل للغابات انطلاقاً من مسح LiDAR: يصنّف الأرض بخوارزمية PMF، ويبني DTM/DSM بدقة 0.3 م ونموذج CHM خالياً من الفجوات (pit-free)، ويشغّل عقد الغابات الخمس جميعها (قمم الأشجار، وتحديد التيجان، وفجوات المظلة، وطبقات الارتفاع، والمقاييس المساحية مع السحابة النقطية). يتطلب تثبيت حزمة إضافات الغابات (treetops و crown_delineation و area_based و canopy_gaps و height_strata): وبدونها تظهر تلك العقد غير متاحة. عقد الغابات تجريبية (ترخيص EULA منفصل ودقة غير موثّقة): تحقّق من النتائج عبر مختص مؤهل قبل الاستخدام التشغيلي. اختر ملف LAZ في Load وشغّل المسار: تُصدّر المتجهات والمقاييس والجداول جاهزة لـ QGIS مع أنماطها.",
+        "tags": [
+          "lidar",
+          "غابات",
+          "جرد",
+          "مظلة-شجرية",
+          "chm",
+          "إضافات"
+        ]
+      },
+      "bn": {
+        "name": "বন ইনভেন্টরি (LiDAR + এক্সটেনশন)",
+        "description": "LiDAR ফ্লাইট থেকে সম্পূর্ণ বনায়ন ওয়ার্কফ্লো: PMF দিয়ে গ্রাউন্ড শ্রেণিবদ্ধ করে, 0.3 m DTM/DSM ও পিট-ফ্রি CHM তৈরি করে, এবং ৫টি বনায়ন নোডই চালায় (ট্রিটপ, ক্রাউন ডেলিনিয়েশন, ক্যানোপি গ্যাপ, উচ্চতা স্তর এবং পয়েন্ট ক্লাউডসহ এলাকা-ভিত্তিক মেট্রিক্স)। এর জন্য ফরেস্ট্রি এক্সটেনশন প্যাক ইনস্টল থাকা আবশ্যক (treetops, crown_delineation, area_based, canopy_gaps, height_strata): এটি ছাড়া ওই নোডগুলো অনুপলব্ধ দেখাবে। ফরেস্ট্রি নোডগুলো পরীক্ষামূলক (পৃথক EULA, অযাচাইকৃত নির্ভুলতা): কার্যকর ব্যবহারের আগে যোগ্য বিশেষজ্ঞের মাধ্যমে যাচাই করুন। Load-এ আপনার LAZ নির্বাচন করে চালান: ভেক্টর, মেট্রিক্স এবং টেবিল স্টাইলসহ QGIS-প্রস্তুত অবস্থায় এক্সপোর্ট হয়।",
+        "tags": [
+          "lidar",
+          "বনায়ন",
+          "ইনভেন্টরি",
+          "ক্যানোপি",
+          "chm",
+          "এক্সটেনশন"
+        ]
+      },
+      "de": {
+        "name": "Forstinventur (LiDAR + Erweiterungen)",
+        "description": "Durchgängiger forstwirtschaftlicher Workflow aus einem LiDAR-Flug: klassifiziert den Boden mit PMF, erstellt 0,3-m-DTM/DSM sowie ein pit-free CHM und führt alle 5 Forstknoten aus (Baumspitzen, Kronenabgrenzung, Kronenlücken, Höhenschichten und flächenbezogene Metriken mit der Punktwolke). ERFORDERT das installierte Forst-Erweiterungspaket (treetops, crown_delineation, area_based, canopy_gaps, height_strata): ohne dieses erscheinen die Knoten als nicht verfügbar. Forstknoten sind experimentell (separate EULA, ungeprüfte Genauigkeit): Vor dem produktiven Einsatz durch eine qualifizierte Fachkraft validieren. Wählen Sie Ihre LAZ-Datei in Load aus und starten Sie den Lauf: Vektoren, Metriken und Tabellen werden QGIS-fertig mit Stilen exportiert.",
+        "tags": [
+          "lidar",
+          "forstwirtschaft",
+          "inventur",
+          "kronendach",
+          "chm",
+          "erweiterungen"
+        ]
+      },
+      "es": {
+        "name": "Inventario forestal (LiDAR + extensiones)",
+        "description": "Flujo forestal de extremo a extremo desde un vuelo LiDAR: clasifica el suelo con PMF, construye DTM/DSM a 0,3 m y un CHM sin pozos, y ejecuta los 5 nodos forestales (ápices de árboles, delimitación de copas, claros del dosel, estratos de altura y métricas por área con la nube de puntos). REQUIERE tener instalado el paquete de extensiones forestales (treetops, crown_delineation, area_based, canopy_gaps, height_strata); sin él, esos nodos aparecerán como no disponibles. Los nodos forestales son experimentales (EULA independiente, precisión no verificada): valida con un profesional calificado antes de uso operativo. Elige tu LAZ en Cargar y ejecuta: vectores, métricas y tablas se exportan listos para QGIS con estilos.",
+        "tags": [
+          "lidar",
+          "forestal",
+          "inventario",
+          "dosel",
+          "chm",
+          "extensiones"
+        ]
+      },
+      "fr": {
+        "name": "Inventaire forestier (LiDAR + Extensions)",
+        "description": "Workflow forestier de bout en bout à partir d'un vol LiDAR : classe le sol avec PMF, construit un DTM/DSM à 0,3 m et un CHM sans puits (pit-free), et exécute les 5 nœuds forestiers (cimes d'arbres, délimitation des houppiers, trouées de canopée, strates de hauteur et métriques surfaciques avec le nuage de points). REQUIERT le pack d'extensions forestières installé (treetops, crown_delineation, area_based, canopy_gaps, height_strata) : sans lui, ces nœuds apparaissent indisponibles. Les nœuds forestiers sont expérimentaux (EULA distinct, précision non vérifiée) : validez avec un professionnel qualifié avant tout usage opérationnel. Choisissez votre LAZ dans Load et exécutez : vecteurs, métriques et tables sont exportés prêts pour QGIS avec styles.",
+        "tags": [
+          "lidar",
+          "foresterie",
+          "inventaire",
+          "canopee",
+          "chm",
+          "extensions"
+        ]
+      },
+      "hi": {
+        "name": "वन इन्वेंटरी (LiDAR + एक्सटेंशन)",
+        "description": "LiDAR उड़ान से संपूर्ण वानिकी वर्कफ़्लो: PMF से ग्राउंड वर्गीकृत करता है, 0.3 m DTM/DSM और पिट-फ़्री CHM बनाता है, और सभी 5 वानिकी नोड (ट्रीटॉप्स, क्राउन सीमांकन, कैनोपी गैप्स, ऊँचाई स्तर और पॉइंट क्लाउड के साथ क्षेत्र-आधारित मेट्रिक्स) चलाता है। इसके लिए वानिकी एक्सटेंशन पैक (treetops, crown_delineation, area_based, canopy_gaps, height_strata) इंस्टॉल होना आवश्यक है: इसके बिना वे नोड अनुपलब्ध दिखेंगे। वानिकी नोड प्रयोगात्मक हैं (अलग EULA, असत्यापित सटीकता): व्यावसायिक उपयोग से पहले योग्य विशेषज्ञ से सत्यापित कराएँ। Load में अपनी LAZ फ़ाइल चुनें और चलाएँ: वेक्टर, मेट्रिक्स और तालिकाएँ स्टाइल सहित QGIS-तैयार रूप में निर्यात होती हैं।",
+        "tags": [
+          "lidar",
+          "वानिकी",
+          "इन्वेंटरी",
+          "कैनोपी",
+          "chm",
+          "एक्सटेंशन"
+        ]
+      },
+      "id": {
+        "name": "Inventarisasi Hutan (LiDAR + Ekstensi)",
+        "description": "Alur kerja kehutanan ujung-ke-ujung dari penerbangan LiDAR: mengklasifikasikan tanah dengan PMF, membangun DTM/DSM 0,3 m serta CHM bebas lubang (pit-free), dan menjalankan kelima node kehutanan (puncak pohon, deliniasi tajuk, celah kanopi, strata tinggi, dan metrik berbasis area bersama point cloud). WAJIB memasang paket ekstensi kehutanan (treetops, crown_delineation, area_based, canopy_gaps, height_strata): tanpanya node tersebut tampil tidak tersedia. Node kehutanan bersifat eksperimental (EULA terpisah, akurasi belum terverifikasi): validasikan dengan tenaga profesional berkualifikasi sebelum penggunaan operasional. Pilih file LAZ Anda di Load lalu jalankan: vektor, metrik, dan tabel diekspor siap pakai untuk QGIS lengkap dengan gaya.",
+        "tags": [
+          "lidar",
+          "kehutanan",
+          "inventarisasi",
+          "kanopi",
+          "chm",
+          "ekstensi"
+        ]
+      },
+      "it": {
+        "name": "Inventario forestale (LiDAR + Estensioni)",
+        "description": "Flusso di lavoro forestale completo da un volo LiDAR: classifica il terreno con PMF, crea DTM/DSM a 0,3 m e un CHM pit-free ed esegue tutti i 5 nodi forestali (cime degli alberi, delimitazione delle chiome, radure della chioma, strati di altezza e metriche basate su area con la nuvola di punti). RICHIEDE il pacchetto di estensioni forestali installato (treetops, crown_delineation, area_based, canopy_gaps, height_strata): senza di esso questi nodi risultano non disponibili. I nodi forestali sono sperimentali (EULA separato, accuratezza non verificata): valida i risultati con un professionista qualificato prima dell'uso operativo. Seleziona il file LAZ in Load ed esegui: vettori, metriche e tabelle vengono esportati pronti per QGIS con stili.",
+        "tags": [
+          "lidar",
+          "forestale",
+          "inventario",
+          "chioma",
+          "chm",
+          "estensioni"
+        ]
+      },
+      "ja": {
+        "name": "森林インベントリ（LiDAR + 拡張機能）",
+        "description": "LiDAR フライトデータから森林解析までを一貫して行うエンドツーエンドのワークフローです：PMF で地盤分類し、0.3 m の DTM/DSM とピットフリー CHM を構築したうえで、全5種類の森林ノード（単木頂点抽出、樹冠ポリゴン分割、樹冠ギャップ、樹高階層、点群を用いたエリアベース統計量）を実行します。森林拡張パック（treetops, crown_delineation, area_based, canopy_gaps, height_strata）のインストールが必須です：未導入の場合、これらのノードは利用不可として表示されます。森林ノードは実験的機能（別 EULA・精度未検証）のため、実務利用前に有資格の専門家による検証を行ってください。Load で LAZ を選択して実行すると、ベクター・統計指標・テーブルがスタイル付きで QGIS 向けにエクスポートされます。",
+        "tags": [
+          "lidar",
+          "森林",
+          "インベントリ",
+          "樹冠",
+          "chm",
+          "拡張機能"
+        ]
+      },
+      "ko": {
+        "name": "산림 인벤토리 (LiDAR + 확장 기능)",
+        "description": "LiDAR 비행 데이터에서 산림 분석까지 한 번에 수행하는 엔드투엔드 워크플로입니다: PMF로 지면을 분류하고 0.3m DTM/DSM 및 피트 프리(pit-free) CHM을 생성한 뒤 5가지 산림 노드(수목 정점 추출, 수관 구획, 수관 공극, 수고 층위, 포인트 클라우드 기반 면적 통계)를 모두 실행합니다. 산림 확장 팩(treetops, crown_delineation, area_based, canopy_gaps, height_strata) 설치가 필수입니다: 설치되어 있지 않으면 해당 노드는 사용할 수 없는 상태로 표시됩니다. 산림 노드는 실험적 기능(별도 EULA, 정확도 미검증)이므로 실무 적용 전 자격을 갖춘 전문가의 검증을 거치세요. Load에서 LAZ를 선택해 실행하면 벡터, 지표 및 테이블이 스타일과 함께 QGIS용으로 내보내집니다.",
+        "tags": [
+          "lidar",
+          "산림",
+          "인벤토리",
+          "수관",
+          "chm",
+          "확장-기능"
+        ]
+      },
+      "pl": {
+        "name": "Inwentaryzacja leśna (LiDAR + Rozszerzenia)",
+        "description": "Kompleksowy przepływ leśny z nalotu LiDAR: klasyfikuje grunt metodą PMF, buduje DTM/DSM 0,3 m oraz CHM bez ubytków (pit-free) i uruchamia wszystkie 5 węzłów leśnych (wierzchołki drzew, wyznaczanie koron, luki w okapie, warstwy wysokości i metryki powierzchniowe z chmurą punktów). WYMAGA zainstalowanego pakietu rozszerzeń leśnych (treetops, crown_delineation, area_based, canopy_gaps, height_strata) — bez niego węzły te są niedostępne. Węzły leśne mają status eksperymentalny (osobna licencja EULA, niezweryfikowana dokładność): przed użyciem operacyjnym zweryfikuj wyniki z wykwalifikowanym specjalistą. Wskaż plik LAZ w Load i uruchom: wektory, metryki i tabele są eksportowane jako gotowe dla QGIS wraz ze stylami.",
+        "tags": [
+          "lidar",
+          "lesnictwo",
+          "inwentaryzacja",
+          "korony",
+          "chm",
+          "rozszerzenia"
+        ]
+      },
+      "pt-BR": {
+        "name": "Inventário Florestal (LiDAR + Extensões)",
+        "description": "Fluxo florestal completo a partir de um voo LiDAR: classifica o solo com PMF, gera DTM/DSM de 0,3 m e um CHM sem buracos (pit-free) e executa todos os 5 nós florestais (copas/topos de árvores, delimitação de copas, clareiras no dossel, estratos de altura e métricas baseadas em área com a nuvem de pontos). REQUER o pacote de extensões florestais instalado (treetops, crown_delineation, area_based, canopy_gaps, height_strata): sem ele, esses nós aparecem indisponíveis. Os nós florestais são experimentais (EULA separado, precisão não verificada): valide com um profissional qualificado antes do uso operacional. Selecione seu LAZ em Load e execute: vetores, métricas e tabelas são exportados prontos para QGIS com estilos.",
+        "tags": [
+          "lidar",
+          "florestal",
+          "inventario",
+          "dossel",
+          "chm",
+          "extensoes"
+        ]
+      },
+      "ru": {
+        "name": "Лесная инвентаризация (LiDAR + расширения)",
+        "description": "Сквозной лесохозяйственный процесс по данным съёмки LiDAR: классифицирует землю методом PMF, строит DTM/DSM с шагом 0,3 м и CHM без провалов (pit-free) и запускает все 5 лесных узлов (вершины деревьев, оконтуривание крон, окна полога, ярусы высот и площадные метрики по облаку точек). ТРЕБУЕТ установленного пакета лесных расширений (treetops, crown_delineation, area_based, canopy_gaps, height_strata): без него эти узлы отображаются как недоступные. Лесные узлы являются экспериментальными (отдельное EULA, точность не верифицирована): перед промышленным применением проверьте результаты с профильным специалистом. Выберите файл LAZ в узле Load и запустите расчёт: векторы, метрики и таблицы экспортируются готовыми для QGIS со стилями.",
+        "tags": [
+          "lidar",
+          "лесоводство",
+          "инвентаризация",
+          "полог",
+          "chm",
+          "расширения"
+        ]
+      },
+      "zh": {
+        "name": "森林资源调查（LiDAR + 扩展包）",
+        "description": "基于 LiDAR 航测数据的端到端林业分析工作流：使用 PMF 进行地面点分类，构建 0.3 m DTM/DSM 和无凹坑 (pit-free) CHM，并运行全部 5 个林业节点（单木树顶点识别、树冠轮廓分割、林窗提取、垂直高度分层以及结合点云的区域统计指标）。必须安装林业扩展包（treetops、crown_delineation、area_based、canopy_gaps、height_strata）：未安装时这些节点将显示为不可用。林业节点属于实验性功能（适用独立 EULA，精度尚未经验证），投入生产应用前请由合格专业人员核验。在 Load 中选择 LAZ 文件并运行：矢量、指标和属性表均会附带样式直接导出为 QGIS 就绪格式。",
+        "tags": [
+          "lidar",
+          "林业",
+          "森林调查",
+          "冠层",
+          "chm",
+          "扩展"
+        ]
+      }
+    }
   }
 }

@@ -22,6 +22,7 @@ this module turns the active palette into the running interface:
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QColor, QPalette
@@ -104,6 +105,31 @@ def active_palette(theme_id: str | None = None) -> dict[str, str]:
     return theme_manager.palette()
 
 
+def _relative_luminance(hex_color: str) -> float:
+    try:
+        rgb = [int(hex_color[i : i + 2], 16) / 255.0 for i in (1, 3, 5)]
+    except (TypeError, ValueError, IndexError):
+        return 0.0
+    channels = [
+        v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+        for v in rgb
+    ]
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def _blend_qcolor(bg_hex: str, fg_hex: str, fg_weight: float, alpha: int = 255) -> QColor:
+    bg = QColor(bg_hex)
+    fg = QColor(fg_hex)
+    w = max(0.0, min(1.0, fg_weight))
+    inv = 1.0 - w
+    return QColor(
+        round(bg.red() * inv + fg.red() * w),
+        round(bg.green() * inv + fg.green() * w),
+        round(bg.blue() * inv + fg.blue() * w),
+        alpha,
+    )
+
+
 def build_stylesheet(
     template: str, palette: dict[str, str], font_scale: float = 1.0
 ) -> str:
@@ -127,7 +153,12 @@ def build_stylesheet(
     out = re.sub(r"#[0-9a-fA-F]{6}", _replace, stashed)
     if font_scale != 1.0:
         out = _scale_font_sizes(out, font_scale)
-    return out.replace(_SELECTION_SENTINEL, "#ffffff")
+    sel_fg = (
+        "#0b0e14"
+        if _relative_luminance(palette.get("accent", "#7d9fd4")) > 0.42
+        else "#ffffff"
+    )
+    return out.replace(_SELECTION_SENTINEL, sel_fg)
 
 
 def _scale_font_sizes(css: str, scale: float) -> str:
@@ -145,7 +176,7 @@ def _scale_font_sizes(css: str, scale: float) -> str:
 
 def qss_template() -> str:
     """Raw app.qss template text."""
-    with open(QSS_TEMPLATE_PATH, encoding="utf-8") as qss_file:
+    with Path(QSS_TEMPLATE_PATH).open(encoding="utf-8") as qss_file:
         return qss_file.read()
 
 
@@ -229,6 +260,14 @@ def refresh_painted(palette: dict[str, str]) -> None:
         color = getattr(canvas_mod, name, None)
         if isinstance(color, QColor):
             color.setNamedColor(get(role))
+    for name, blended in (
+        ("DOT_MINOR_COLOR", _blend_qcolor(get("canvas_bg"), get("border"), 0.55)),
+        ("DOT_MAJOR_COLOR", _blend_qcolor(get("canvas_bg"), get("muted"), 0.42)),
+        ("ORIGIN_COLOR", _blend_qcolor(get("canvas_bg"), get("muted"), 0.35, alpha=110)),
+    ):
+        color = getattr(canvas_mod, name, None)
+        if isinstance(color, QColor):
+            color.setRgba(blended.rgba())
 
     branding.THEME_COLORS.update(
         {

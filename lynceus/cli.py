@@ -22,21 +22,24 @@ import sys
 import threading
 from pathlib import Path
 
+from lynceus.processing.graph_scope import (
+    LOAD_MODULE,
+    collect_loader_sources,
+    file_input_key as _file_input_key,
+    find_unselected_strategy_iids,
+    scope_active_iids,
+    wired_iids,
+)
+
 EXIT_OK = 0
 EXIT_USAGE = 1
 EXIT_BLOCKED = 2
 EXIT_FAILED = 3
 
-LOAD_MODULE = "lynceus.nodes.lidar.source.load_las_laz"
-
 _TERMS_HINT = (
     "Terms & Conditions are not accepted on this machine. "
     "Open LynceusScan once and accept them in the first-launch dialog, "
     "then retry."
-)
-_EULA_HINT = (
-    "Extension EULA(s) pending: {names}. Open LynceusScan once and accept "
-    "them in File → Extensions, then retry."
 )
 
 
@@ -54,16 +57,19 @@ def _bootstrap():
     from lynceus.plugins.store import ConsentStore
 
     store = ConsentStore()
-    manager.discover()
     manager.disabled_provider = lambda: store.disabled_ids()
+    manager.discover()
     return store
 
 
-def _check_terms(store) -> str | None:
+def _check_terms(store, *, accept: bool = False) -> str | None:
     """Refuse headless runs until the app Terms are accepted (no prompts)."""
     from lynceus.plugins import terms
 
     if store.terms_accepted(terms.TERMS_VERSION, terms.terms_blob()):
+        return None
+    if accept or os.environ.get("LYNCEUS_ACCEPT_TERMS") == "1":
+        store.terms_accept(terms.TERMS_VERSION, terms.terms_blob())
         return None
     return _TERMS_HINT
 
@@ -96,9 +102,12 @@ def _display_name(entry: dict, module_id: str) -> str:
 
 
 def _port(value):
-    """File edge types are strings; normalize known ones to PortType."""
+    """File edge types are strings; normalize known/legacy ones to PortType."""
     from lynceus.nodes.ports import PortType
+    from lynceus.project import LEGACY_PORT_ALIASES
 
+    if isinstance(value, str):
+        value = LEGACY_PORT_ALIASES.get(value, value)
     try:
         return PortType(value)
     except ValueError:
@@ -129,57 +138,6 @@ def _file_config(entry: dict) -> str:
     return str(config.get("file_path", "") or "")
 
 
-def _is_strategy_family(module_id: str) -> bool:
-    from lynceus.plugins.registry import manager
-
-    try:
-        return bool(manager.list_variants(module_id))
-    except Exception:
-        return False
-
-
-def _effective_specs(module_id: str, config: dict) -> dict:
-    from lynceus.nodes._variants import effective_specs
-
-    try:
-        specs = effective_specs(module_id, config)
-    except Exception:
-        return {}
-    return specs if isinstance(specs, dict) else {}
-
-
-def _instance_ports(module_id: str, config: dict):
-    """Per-instance (input, output) ports, mirroring the engine gate."""
-    from lynceus.nodes._variants import resolved_ports
-    from lynceus.plugins.registry import manager
-
-    try:
-        return resolved_ports(module_id, config)
-    except Exception:
-        pass
-    try:
-        return manager.load_ports(module_id)
-    except Exception:
-        return ((object(),), ())
-
-
-def _orphan_input_empty(module_id: str, pipeline: dict, entry: dict) -> bool:
-    """An unwired file-backed node with nothing usable selected."""
-    if _is_strategy_family(module_id) and not str(
-            pipeline.get("strategy", "") or "").strip():
-        return True
-    fkey = _effective_specs(module_id, pipeline).get("input_file_key")
-    if fkey:
-        # Product inputs persist the file inside config.pipeline (the Load
-        # node keeps it flat in config); accept both shapes.
-        path = pipeline.get(fkey) or _file_config(entry)
-        return not path or not os.path.isfile(path)
-    if module_id == LOAD_MODULE:
-        path = _file_config(entry)
-        return not path or not os.path.isfile(path)
-    return False
-
-
 def _build_run(doc: dict, source_overrides: dict[str, str]):
     """Translate a project document into engine run arguments.
 
@@ -188,11 +146,13 @@ def _build_run(doc: dict, source_overrides: dict[str, str]):
     Returns (spec, problems, blocks) where spec holds nodes/edges/configs/
     source_paths/node_info when usable, else None.
     """
+    from lynceus.nodes._subgraph import flatten_project_doc
     from lynceus.plugins.registry import manager
     from lynceus.plugins.store import ConsentStore
 
-    entries = doc.get("nodes", [])
-    raw_edges = doc.get("edges", [])
+    flat = flatten_project_doc(doc)
+    entries = flat["nodes"]
+    raw_edges = flat["edges"]
     if not entries:
         return None, ["Add at least one node to run a pipeline"], []
 
@@ -217,7 +177,7 @@ def _build_run(doc: dict, source_overrides: dict[str, str]):
         return None, problems, blocks
 
     typed_edges = []
-    for edge in raw_edges:
+    for edge in sorted(raw_edges, key=lambda e: int(e.get("dst_in", 0))):
         try:
             typed_edges.append((
                 edge["src"], edge["dst"],
@@ -228,66 +188,47 @@ def _build_run(doc: dict, source_overrides: dict[str, str]):
             problems.append(f"Malformed edge (needs src/dst): {edge!r}")
     if problems:
         return None, problems, blocks
-    wired: set[str] = set()
-    for src, dst, _o, _i in typed_edges:
-        wired.add(src)
-        wired.add(dst)
+    wired = wired_iids(typed_edges)
+
+    node_order = list(by_iid)
+    modules = {iid: module_id for iid, (_entry, module_id) in by_iid.items()}
+    pipeline_cfgs = {
+        iid: _pipeline_config(entry)
+        for iid, (entry, _module_id) in by_iid.items()
+    }
+    flat_fps = {
+        iid: _file_config(entry)
+        for iid, (entry, _module_id) in by_iid.items()
+    }
 
     unselected = sorted(
-        _display_name(entry, module_id)
-        for iid, (entry, module_id) in by_iid.items()
-        if iid in wired and _is_strategy_family(module_id)
-        and not str(_pipeline_config(entry).get("strategy", "") or "").strip()
+        _display_name(by_iid[iid][0], by_iid[iid][1])
+        for iid in find_unselected_strategy_iids(
+            node_order, modules, pipeline_cfgs, wired
+        )
     )
     if unselected:
         blocks.append(
             "Select a product strategy in node(s): " + ", ".join(unselected)
         )
 
-    scope: list[str] = []
-    for iid, (entry, module_id) in by_iid.items():
-        if iid in wired:
-            scope.append(iid)
-            continue
-        try:
-            inputs, _outputs = _instance_ports(
-                module_id, _pipeline_config(entry))
-        except Exception:
-            continue
-        if inputs:
-            continue  # orphan draft with inputs: ignored, like the canvas
-        if _orphan_input_empty(module_id, _pipeline_config(entry), entry):
-            continue
-        scope.append(iid)
+    scope = scope_active_iids(
+        node_order, modules, pipeline_cfgs, flat_fps, wired
+    )
     if not scope:
         return None, [
             "No connected pipeline to run — connect nodes or add a source",
         ], blocks
 
-    configs = {}
-    for iid in scope:
-        entry, _module_id = by_iid[iid]
-        pipeline = _pipeline_config(entry)
-        if pipeline:
-            configs[iid] = pipeline
+    configs = {iid: pipeline_cfgs[iid] for iid in scope if pipeline_cfgs[iid]}
 
-    source_paths: dict[str, str] = {}
-    for iid in scope:
-        entry, module_id = by_iid[iid]
-        if module_id != LOAD_MODULE:
-            continue
-        path = source_overrides.get(iid) or _file_config(entry)
-        if not path:
-            if iid not in wired:
-                continue
-            blocks.append("Set a LiDAR file in every Load node")
-            continue
-        if not os.path.isfile(path):
-            if iid not in wired:
-                continue
-            blocks.append(f"Source file not found: {path}")
-            continue
-        source_paths[iid] = path
+    source_paths, empty_loaders, missing_files = collect_loader_sources(
+        scope, modules, pipeline_cfgs, flat_fps, wired, overrides=source_overrides
+    )
+    for _iid in empty_loaders:
+        blocks.append("Set a LiDAR file in every Load node")
+    for path in missing_files:
+        blocks.append(f"Source file not found: {path}")
 
     node_info = {iid: _display_name(entry, module_id)
                  for iid, (entry, module_id) in by_iid.items()
@@ -300,20 +241,6 @@ def _build_run(doc: dict, source_overrides: dict[str, str]):
         "node_info": node_info,
     }
     return spec, problems, blocks
-
-
-def _pipeline_config(entry: dict) -> dict:
-    config = entry.get("config") or {}
-    pipeline = config.get("pipeline", {})
-    return pipeline if isinstance(pipeline, dict) else {}
-
-
-def _file_input_key(module_id: str, pipeline: dict) -> str:
-    """Config key holding this input's file ("" when not file-backed)."""
-    if module_id == LOAD_MODULE:
-        return "file_path"
-    fkey = _effective_specs(module_id, pipeline).get("input_file_key")
-    return str(fkey or "")
 
 
 def _apply_source_overrides(entries: list,
@@ -367,8 +294,8 @@ def _parse_sources(values: list[str], file_iids: list[str]):
                     f"{len(file_iids)} file inputs"
                 )
             overrides[file_iids[0]] = value
-    for iid, path in overrides.items():
-        if not os.path.isfile(path):
+    for _iid, path in overrides.items():
+        if not Path(path).is_file():
             return None, f"Source file not found: {path}"
     return overrides, None
 
@@ -377,7 +304,7 @@ def _collect_products(outputs: dict, node_info: dict, edges: list,
                       source_paths: dict) -> list[dict]:
     from dataclasses import asdict
 
-    from lynceus.ui.outputs_model import flatten_outputs
+    from lynceus.processing.products import flatten_outputs
 
     products = flatten_outputs(
         outputs, node_info, edges=edges, source_paths=source_paths)
@@ -390,7 +317,7 @@ def _cmd_run(args) -> int:
     )
 
     store = _bootstrap()
-    problem = _check_terms(store)
+    problem = _check_terms(store, accept=bool(getattr(args, "accept_terms", False)))
     if problem:
         _err(problem)
         return EXIT_BLOCKED
@@ -406,8 +333,11 @@ def _cmd_run(args) -> int:
              + ("..." if len(missing) > 5 else ""))
         return EXIT_USAGE
 
+    from lynceus.nodes._subgraph import flatten_project_doc
+
+    flat_doc = flatten_project_doc(doc)
     entries = {(e.get("iid") or e.get("id", "")): e
-               for e in doc.get("nodes", [])}
+               for e in flat_doc.get("nodes", [])}
     file_iids = sorted(
         iid for iid, e in entries.items()
         if _file_input_key(str(e.get("id", "")),
@@ -447,6 +377,7 @@ def _cmd_run(args) -> int:
         lambda module_id: _node_block_reason(store, module_id))
 
     done = threading.Event()
+    closed = threading.Event()
     state: dict = {"cancelled": False, "messages": []}
 
     def on_message(text: str, kind: str = "info") -> None:
@@ -473,7 +404,8 @@ def _cmd_run(args) -> int:
 
     callbacks = PipelineCallbacks(
         on_message=on_message, on_finished=on_finished,
-        on_cancelled=on_cancelled, on_progress=on_progress)
+        on_cancelled=on_cancelled, on_progress=on_progress,
+        on_run_closed=closed.set)
 
     try:
         controller.run(
@@ -492,6 +424,11 @@ def _cmd_run(args) -> int:
         print("[info] Cancelling…", file=sys.stderr)
         done.wait(timeout=120)
         state["cancelled"] = True
+
+    # The QGIS project is generated after the end-of-run sweep, inside the
+    # worker's finally block. Wait for the pool teardown so the report can
+    # include (or omit) the project truthfully.
+    closed.wait(timeout=30 if state.get("cancelled") else 120)
 
     if state.get("cancelled"):
         _report(args, spec, state, controller, status="cancelled")
@@ -512,10 +449,13 @@ def _report(args, spec, state: dict, controller, status: str) -> None:
                                  spec["source_paths"])
     warnings = [m["text"] for m in state["messages"] if m["kind"] == "warning"]
     errors = [m["text"] for m in state["messages"] if m["kind"] == "error"]
+    session_dir = (state.get("extra") or {}).get("session_dir") or controller.session_dir
+    qgis_project = getattr(controller, "qgis_project", None)
     report = {
         "status": status,
         "project": str(args.project),
-        "session_dir": controller.session_dir,
+        "session_dir": session_dir,
+        "qgis_project": str(qgis_project) if qgis_project else None,
         "tiles_processed": len(state.get("tiles") or []),
         "failed_tasks": int(state.get("failed") or 0),
         "products": products,
@@ -528,6 +468,8 @@ def _report(args, spec, state: dict, controller, status: str) -> None:
     print(f"status: {status}")
     if report["session_dir"]:
         print(f"session: {report['session_dir']}")
+    if report["qgis_project"]:
+        print(f"qgis project: {report['qgis_project']}")
     print(f"tiles: {report['tiles_processed']}  "
           f"failed tasks: {report['failed_tasks']}  "
           f"products: {len(products)}")
@@ -630,6 +572,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Print the machine-readable report on stdout.")
     run.add_argument("--quiet", action="store_true",
                      help="Only warnings/errors to stderr.")
+    run.add_argument("--accept-terms", action="store_true",
+                     help="Record acceptance of the Terms & Conditions for headless/CI runs.")
     run.set_defaults(func=_cmd_run)
 
     nodes = sub.add_parser("nodes", help="Inspect the node registry.")

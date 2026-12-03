@@ -22,23 +22,26 @@ from lynceus.nodes.ports import PortType
 
 NODE_ID = "lynceus.nodes.lidar.analysis.grid_metrics"
 NODE_NAME = "Grid Metrics"
-NODE_CATEGORY = "LiDAR"
+NODE_CATEGORY = "Geospatial/LiDAR"
 
 NODE_SUBCATEGORY = "Analysis"
 
 NODE_DESCRIPTION = (
-    "<b>Grid Metrics</b> -- Per-Cell Point Cloud Statistics<br><br>"
-    "Computes count, elevation, ground, intensity and noise statistics for "
-    "every grid cell with points: density planning, quality control and "
-    "features for downstream nodes.<br><br>"
-    "<b>Process:</b> Core-masked points are binned into global grid cells "
-    "in one streaming pass; per-tile tables merge exactly by cell key.<br><br>"
-    "<b>Tips:</b> Cells without points produce no rows. Intensity and ground "
-    "columns are NODATA when the source lacks those dimensions."
+    "<b>Grid Metrics</b> -- Cell-by-Cell Cloud Summary<br><br>"
+    "Computes summary statistics for every populated grid square -- including "
+    "point count, density, elevation range, ground share, land-cover fractions, "
+    "and intensity -- exported as a georeferenced vector grid (GPKG) and CSV "
+    "table.<br><br>"
+    "<b>How it works:</b> Groups points into aligned square cells and "
+    "calculates exact counts, elevation stats, return ratios, and dominant "
+    "classification per cell.<br><br>"
+    "<b>Tips:</b> Empty cells without points are omitted from the table so the "
+    "output stays compact. Use larger cell sizes (5-20 m) on big surveys when "
+    "you want fast regional summaries."
 )
 
 INPUTS = (PortType.POINT_CLOUD,)
-OUTPUTS = (PortType.GRID_METRICS,)
+OUTPUTS = (PortType.VECTOR,)
 
 METRICS_COMPUTED = (
     "point_count",
@@ -66,34 +69,18 @@ METRICS_COMPUTED = (
 
 BOOKKEEPING_COLS = ("cell_col", "cell_row", "gid")
 
-PARTIAL_COLS = (
-    "cell_col",
-    "cell_row",
-    "gid",
-    "n",
-    "z_sum",
-    "z_sumsq",
-    "z_min",
-    "z_max",
-    "ground",
-    "noise",
-    "i_sum",
-    "i_sumsq",
-    "i_n",
-)
-
 # ASPRS classes tracked per cell for dominant class and land covers.
 # Counts travel as hidden partials (exact cross-segment merge); only the
 # derived covers and dominant_class are visible finals.
 CLASS_SET = (0, 1, 2, 3, 4, 5, 6, 7, 9, 17, 18)
-CLASS_COLS = tuple(f"class_{v}" for v in CLASS_SET)
 
 PROCESSING_SPECS = {
     "tile_task": "tile_grid_metrics",
     "barrier_task": "barrier_grid_metrics",
+    "tile_weight_factor": 0.35,
     "input_port": "point_cloud",
-    "output_files": {"grid_metrics": "grid_metrics.gpkg"},
-    "output_port": "grid_metrics",
+    "output_files": {"vector": "grid_metrics.gpkg"},
+    "output_port": "vector",
     "input_globs": ("grid_metrics/**/*.gpkg",),
     "output_globs": (
         "grid_metrics/**/*.gpkg",
@@ -106,10 +93,11 @@ PROCESSING_SPECS = {
         "resolution": {
             "type": "float",
             "default": 1.0,
-            "minimum": 0.1,
+            "minimum": 0.01,
             "maximum": 10.0,
-            "description": "Grid cell size in meters for the metrics grid.",
-            "impact": "Smaller cells reveal finer density detail but increase row counts and file size.",
+            "label": "Grid cell size (m)",
+            "description": "Width and height in meters of each square statistics cell.",
+            "impact": "Larger cells (5-10 m) summarize wider forest or urban patches with far fewer rows; smaller cells (1-2 m) keep fine detail but produce much larger GeoPackage/CSV files.",
             "group": "Grid",
         },
         "nodata_value": {
@@ -117,8 +105,9 @@ PROCESSING_SPECS = {
             "default": -9999.0,
             "minimum": -99999.0,
             "maximum": 99999.0,
-            "description": "Value used for missing statistics (empty dimensions).",
-            "impact": "Should match the convention of your GIS software. Almost always -9999.0.",
+            "label": "Missing-stat value (NoData)",
+            "description": "Numeric code written when an attribute (such as intensity) is absent from the source cloud.",
+            "impact": "Standard GIS convention is -9999.0. Change only if downstream tables expect a different placeholder.",
             "group": "Advanced",
             "advanced": True,
         },
@@ -126,8 +115,6 @@ PROCESSING_SPECS = {
 }
 
 
-def get_config_defaults() -> dict:
-    return {k: v["default"] for k, v in PROCESSING_SPECS["config_schema"].items()}
 
 
 def _cell_polygons(cols, rows, res: float) -> list:
@@ -135,7 +122,7 @@ def _cell_polygons(cols, rows, res: float) -> list:
 
     return [
         shp_box(c * res, r * res, (c + 1) * res, (r + 1) * res)
-        for c, r in zip(cols.tolist(), rows.tolist())
+        for c, r in zip(cols.tolist(), rows.tolist(), strict=False)
     ]
 
 
@@ -222,10 +209,17 @@ def tile_grid_metrics(tile: dict, ctx: dict) -> dict:
             zm = np.asarray(chunk.z)[mask]
             cols = np.floor(xm / res).astype(np.int64)
             rows = np.floor(ym / res).astype(np.int64)
-            pairs = np.stack((rows, cols), axis=1)
-            ukeys, inv, _ = np.unique(
-                pairs, axis=0, return_inverse=True, return_counts=True
-            )
+            r0 = int(rows.min())
+            c0 = int(cols.min())
+            span_c = int(cols.max()) - c0 + 1
+            span_r = int(rows.max()) - r0 + 1
+            if span_c > 0 and span_r > 0 and span_c * span_r < 10**12:
+                flat = (rows - r0) * span_c + (cols - c0)
+                uflat, inv = np.unique(flat, return_inverse=True)
+                ukeys = np.stack((uflat // span_c + r0, uflat % span_c + c0), axis=1)
+            else:
+                pairs = np.stack((rows, cols), axis=1)
+                ukeys, inv = np.unique(pairs, axis=0, return_inverse=True)
             n_cells = len(ukeys)
             zsum = np.bincount(inv, weights=zm)
             zsumsq = np.bincount(inv, weights=zm * zm)
@@ -336,7 +330,7 @@ def tile_grid_metrics(tile: dict, ctx: dict) -> dict:
         col = {
             "cell_col": cols,
             "cell_row": rows,
-            "gid": [f"{c}_{r}" for c, r in zip(cols.tolist(), rows.tolist())],
+            "gid": [f"{c}_{r}" for c, r in zip(cols.tolist(), rows.tolist(), strict=False)],
             "n": n,
             "z_sum": zsum,
             "z_sumsq": zsumsq,
@@ -352,7 +346,7 @@ def tile_grid_metrics(tile: dict, ctx: dict) -> dict:
             "i_min": imin,
             "i_max": imax,
         }
-        for _v, _arr in zip(CLASS_SET, class_merged):
+        for _v, _arr in zip(CLASS_SET, class_merged, strict=False):
             col[f"class_{_v}"] = _arr
         gdf = gpd.GeoDataFrame(
             col,

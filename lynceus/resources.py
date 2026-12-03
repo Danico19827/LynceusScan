@@ -26,6 +26,7 @@ def project_root() -> Path:
         meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
             return Path(meipass)
+        return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
 
 

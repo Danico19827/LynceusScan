@@ -10,11 +10,10 @@ no NODATA semantics. Registered for ``image``; custom ports opt in with
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPixmap
-from PySide6.QtWidgets import QGraphicsPixmapItem, QGraphicsScene, QGraphicsView
 
 from lynceus.plugins.locale import t
+from lynceus.ui.viewers._pan_zoom_view import PanZoomGraphicsView
 from lynceus.ui.viewers.base import BaseViewer
 from lynceus.ui.viewers.registry import register
 
@@ -23,34 +22,13 @@ IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")
 MAX_PREVIEW_PX = 4096
 
 
-class _ZoomView(QGraphicsView):
-    """Pan with drag, zoom with the wheel, fit on demand."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-        self.setTransformationAnchor(
-            QGraphicsView.ViewportAnchor.AnchorUnderMouse
-        )
-
-    def wheelEvent(self, event) -> None:  # Qt override
-        factor = 1.25 if event.angleDelta().y() > 0 else 0.8
-        self.scale(factor, factor)
-
-    def fit_scene(self) -> None:
-        scene = self.scene()
-        if scene is not None:
-            self.fitInView(scene.itemsBoundingRect(), Qt.AspectRatioMode.KeepAspectRatio)
-
-
 class ImageViewer(BaseViewer):
     """Zoomable plain-image view with fit on load."""
 
     def __init__(self, kind: str, parent=None):
         super().__init__(kind, parent)
-        self._view = _ZoomView(self)
-        self._scene = QGraphicsScene(self)
-        self._view.setScene(self._scene)
+        self._view = PanZoomGraphicsView(self)
+        self._scene = self._view._scene
         self._layout.addWidget(self._view)
         self._view.hide()
 
@@ -83,11 +61,12 @@ class ImageViewer(BaseViewer):
             if pixmap.isNull():
                 self.show_placeholder(t("Cannot read image"))
                 return
-            self._scene.clear()
-            self._scene.addItem(QGraphicsPixmapItem(pixmap))
+            self._view._scene.clear()
+            self._view._item = self._view._scene.addPixmap(pixmap)
+            self._view._pending_fit = True
             self._view.show()
             self._placeholder.hide()
-            self._view.fit_scene()
+            self._view.fit_to_view()
             self.setWindowTitle(self._compose_title())
 
         def failed(exc: str) -> None:

@@ -21,7 +21,7 @@ tested; ``t()`` strings are covered in all 9 locale packs.
 
 from __future__ import annotations
 
-import os
+from pathlib import Path
 
 from lynceus.plugins.locale import t
 
@@ -93,7 +93,7 @@ def partition_existing(queue) -> tuple[list[str], list[str]]:
     existing: list[str] = []
     missing: list[str] = []
     for path in normalize_queue(queue):
-        (existing if os.path.isfile(path) else missing).append(path)
+        (existing if Path(path).is_file() else missing).append(path)
     return existing, missing
 
 
@@ -133,7 +133,7 @@ def summarize_queue(results: list[dict], stopped: bool = False) -> str:
     for item in results:
         if item.get("ok"):
             continue
-        name = os.path.basename(str(item.get("file") or "?"))
+        name = Path(str(item.get("file") or "?")).name
         reason = str(item.get("reason") or "").strip().splitlines()
         lines.append(f"{name}: {reason[0] if reason else '?'}")
     return "\n".join(lines)

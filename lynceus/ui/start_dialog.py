@@ -58,8 +58,10 @@ def _card_widget(title: str, subtitle: str, enabled: bool = True) -> QWidget:
 
 
 def _fit_card_item(item: QListWidgetItem) -> None:
-    """Fixed-height rows: the list stretches the width, never the height."""
-    item.setSizeHint(QSize(10, 54))
+    """Fixed-height rows scaled with the interface font size."""
+    from lynceus.ui.fonts import scaled_px
+
+    item.setSizeHint(QSize(10, scaled_px(54)))
 
 
 def _lockup_pixmap(height: int):
@@ -84,40 +86,46 @@ class TemplateListWidget(QWidget):
     """Template cards: list on top, selected-template details below."""
 
     selection_changed = Signal()
+    template_activated = Signal()
 
     def __init__(self, templates: list, parent=None):
         super().__init__(parent)
         self._templates = list(templates)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
 
         self.list = QListWidget(self)
         self.list.setObjectName("templateList")
+        self.list.setMinimumHeight(200)
         for info in self._templates:
             label = info.name
             if info.source == "bundled":
-                label += f"  [{t('Built-in')}]"
+                label += f"  \u00b7  {t('Built-in')}"
             else:
-                label += f"  [{t('My Templates')}]"
-            if not info.valid:
+                label += f"  \u00b7  {t('My Templates')}"
+            is_loadable = getattr(info, "loadable", info.valid)
+            if not is_loadable:
                 label += f"  ({t('Invalid')})"
             item = QListWidgetItem()
             item.setToolTip(info.description or info.name)
             item.setData(Qt.ItemDataRole.UserRole, info.path)
-            if not info.valid:
+            if not is_loadable:
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
             self.list.addItem(item)
             self.list.setItemWidget(
                 item, _card_widget(label, (info.description or "").split("\n")[0][:80],
-                                   enabled=bool(info.valid)))
+                                   enabled=bool(is_loadable)))
             _fit_card_item(item)
         self.list.currentItemChanged.connect(lambda *_: self._on_selected())
+        self.list.itemActivated.connect(lambda *_: self.template_activated.emit())
         layout.addWidget(self.list, 1)
 
         self.details = QTextEdit(self)
         self.details.setObjectName("templateDetails")
         self.details.setReadOnly(True)
-        self.details.setMaximumHeight(130)
+        self.details.setMinimumHeight(135)
+        self.details.setMaximumHeight(175)
         layout.addWidget(self.details)
         for row in range(self.list.count()):
             if self.list.item(row).flags() & Qt.ItemFlag.ItemIsEnabled:
@@ -129,12 +137,14 @@ class TemplateListWidget(QWidget):
         info = self.selected()
         if info is None:
             self.details.setPlainText(t("Select a template to see its details."))
-        elif not info.valid:
+        elif not getattr(info, "loadable", info.valid):
             self.details.setPlainText(f"{info.name}\n{info.error}")
         else:
             lines = [info.name]
             if info.description:
                 lines += ["", info.description]
+            if not info.valid and info.error:
+                lines += ["", info.error]
             meta = []
             if info.author:
                 meta.append(f"{t('Author')}: {info.author}")
@@ -148,13 +158,13 @@ class TemplateListWidget(QWidget):
         self.selection_changed.emit()
 
     def selected(self):
-        """The selected valid TemplateInfo (None if none/invalid)."""
+        """The selected loadable TemplateInfo (None if none/unreadable)."""
         item = self.list.currentItem()
         if item is None:
             return None
         for info in self._templates:
             if info.path == item.data(Qt.ItemDataRole.UserRole):
-                return info if info.valid else None
+                return info if getattr(info, "loadable", info.valid) else None
         return None
 
 
@@ -261,6 +271,7 @@ class StartDialog(QDialog):
         layout.addWidget(templates_header)
         if templates:
             self._template_list = TemplateListWidget(templates, panel)
+            self._template_list.template_activated.connect(self._use_template)
             layout.addWidget(self._template_list, 1)
             use_btn = QPushButton(t("Use Template"), panel)
             use_btn.setObjectName("startPrimary")
@@ -336,6 +347,7 @@ class TemplatePickerDialog(QDialog):
         self.resize(640, 480)
         layout = QVBoxLayout(self)
         self._list = TemplateListWidget(templates, self)
+        self._list.template_activated.connect(self._on_accept)
         layout.addWidget(self._list, 1)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Open

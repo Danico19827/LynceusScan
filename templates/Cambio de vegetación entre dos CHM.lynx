@@ -8,10 +8,10 @@
       "id": "lynceus.nodes.raster.input_raster",
       "x": -240.0,
       "y": -160.0,
-      "label": "CHM antes",
+      "label": "CHM Before",
       "config": {
         "pipeline": {
-          "strategy": "chm"
+          "style_preset": "chm"
         }
       }
     },
@@ -20,10 +20,10 @@
       "id": "lynceus.nodes.raster.input_raster",
       "x": -240.0,
       "y": 40.0,
-      "label": "CHM después",
+      "label": "CHM After",
       "config": {
         "pipeline": {
-          "strategy": "chm"
+          "style_preset": "chm"
         }
       }
     },
@@ -42,16 +42,16 @@
       "src_out": 0,
       "dst": "c3d4e5f6",
       "dst_in": 0,
-      "out_type": "chm_mosaic",
-      "in_type": "chm_mosaic"
+      "out_type": "raster",
+      "in_type": "raster"
     },
     {
       "src": "b2c3d4e5",
       "src_out": 0,
       "dst": "c3d4e5f6",
       "dst_in": 1,
-      "out_type": "chm_mosaic",
-      "in_type": "chm_mosaic"
+      "out_type": "raster",
+      "in_type": "raster"
     }
   ],
   "view": {
@@ -59,12 +59,159 @@
     "cx": -40.0,
     "cy": -60.0
   },
-  "name": "Cambio de vegetación entre dos CHM",
+  "name": "Canopy Change Between Two CHMs",
   "template": {
-    "name": "Cambio de vegetación entre dos CHM",
-    "description": "Compara dos modelos de altura de dosel (CHM) ya procesados, de dos fechas o dos tratamientos: elige cada archivo en su Input Raster (nodo CHM antes y nodo CHM después) y corre. El nodo CHM Difference resta A − B celda por celda: valores positivos significan dosel más alto en el CHM antes, negativos más alto en el después, y las celdas sin dato en cualquiera de los dos quedan NODATA. Los CHM generados por LynceusScan sirven directo como entrada.",
+    "name": "Canopy Change Between Two CHMs",
+    "description": "Compares two existing Canopy Height Models (CHM) from two dates or treatments: pick each file in its Input Raster node (CHM Before and CHM After) and run. CHM Difference computes A − B cell by cell: positive values indicate taller canopy in CHM Before, negative values taller canopy in CHM After, and cells missing data in either input stay NODATA. CHMs produced by LynceusScan work out of the box.",
     "author": "Taritolay, Nicolás Daniel",
     "version": "0.1",
-    "tags": ["raster", "chm", "cambio", "monitoreo"]
+    "tags": [
+      "raster",
+      "chm",
+      "change",
+      "monitoring"
+    ],
+    "i18n": {
+      "ar": {
+        "name": "تغيّر الغطاء النباتي بين نموذجي CHM",
+        "description": "يقارن نموذجي ارتفاع المظلة الشجرية (CHM) من تاريخين أو معالجتين مختلفتين: اختر كل ملف في عقدة Input Raster الخاصة به (CHM Before و CHM After) ثم شغّل المسار. يحسب CHM Difference القيمة A − B خليةً بخلية: تشير القيم الموجبة إلى مظلة أعلى في CHM Before، والقيم السالبة إلى مظلة أعلى في CHM After، بينما تبقى الخلايا التي تفتقد البيانات في أي من المدخلين بقيمة NODATA. تعمل نماذج CHM المنتَجة عبر LynceusScan مباشرة دون تهيئة إضافية.",
+        "tags": [
+          "بيانات-شبكية",
+          "chm",
+          "تغير",
+          "مراقبة"
+        ]
+      },
+      "bn": {
+        "name": "দুটি CHM-এর মধ্যে উদ্ভিদ পরিবর্তন",
+        "description": "দুটি তারিখ বা ট্রিটমেন্টের দুটি বিদ্যমান ক্যানোপি হাইট মডেল (CHM) তুলনা করে: প্রতিটি ফাইল তার নিজ নিজ Input Raster নোডে (CHM Before এবং CHM After) নির্বাচন করে চালান। CHM Difference প্রতিটি সেলে A − B হিসাব করে: ধনাত্মক মান CHM Before-এ উঁচু ক্যানোপি নির্দেশ করে, ঋণাত্মক মান CHM After-এ উঁচু ক্যানোপি নির্দেশ করে, এবং যেকোনো ইনপুটে ডেটা না থাকা সেলগুলো NODATA থাকে। LynceusScan-এ তৈরি CHM সরাসরি কাজ করে।",
+        "tags": [
+          "রাস্টার",
+          "chm",
+          "পরিবর্তন",
+          "পর্যবেক্ষণ"
+        ]
+      },
+      "de": {
+        "name": "Vegetationsänderung zwischen zwei CHMs",
+        "description": "Vergleicht zwei vorhandene Kronenhöhenmodelle (CHM) aus zwei Zeitpunkten oder Maßnahmen: Wählen Sie jede Datei im jeweiligen Input-Raster-Knoten (CHM Before und CHM After) aus und starten Sie den Lauf. CHM Difference berechnet A − B zellenweise: Positive Werte stehen für ein höheres Kronendach in CHM Before, negative Werte für ein höheres Kronendach in CHM After, und Zellen mit fehlenden Daten in einem der Eingänge bleiben NODATA. Von LynceusScan erzeugte CHMs funktionieren direkt ohne Anpassung.",
+        "tags": [
+          "raster",
+          "chm",
+          "veraenderung",
+          "monitoring"
+        ]
+      },
+      "es": {
+        "name": "Cambio de vegetación entre dos CHM",
+        "description": "Compara dos Modelos de Altura de Dosel (CHM) existentes de dos fechas o tratamientos: selecciona cada archivo en su nodo Input Raster (CHM Anterior y CHM Posterior) y ejecuta. Diferencia de CHM calcula A − B celda por celda: los valores positivos indican dosel más alto en CHM Anterior, los negativos mayor altura en CHM Posterior, y las celdas sin datos en cualquiera de las entradas permanecen NODATA. Los CHM generados por LynceusScan funcionan directamente.",
+        "tags": [
+          "ráster",
+          "chm",
+          "cambio",
+          "monitoreo"
+        ]
+      },
+      "fr": {
+        "name": "Changement de végétation entre deux CHM",
+        "description": "Compare deux modèles de hauteur de canopée (CHM) existants issus de deux dates ou traitements : sélectionnez chaque fichier dans son nœud Input Raster (CHM Before et CHM After) puis exécutez. CHM Difference calcule A − B cellule par cellule : les valeurs positives indiquent une canopée plus haute dans CHM Before, les valeurs négatives une canopée plus haute dans CHM After, et les cellules sans données dans l'une des entrées restent NODATA. Les CHM produits par LynceusScan fonctionnent directement.",
+        "tags": [
+          "raster",
+          "chm",
+          "changement",
+          "suivi"
+        ]
+      },
+      "hi": {
+        "name": "दो CHM के बीच वनस्पति परिवर्तन",
+        "description": "दो तिथियों या उपचारों के दो मौजूदा कैनोपी हाइट मॉडल (CHM) की तुलना करता है: प्रत्येक फ़ाइल को उसके Input Raster नोड (CHM Before और CHM After) में चुनें और चलाएँ। CHM Difference प्रत्येक सेल पर A − B की गणना करता है: धनात्मक मान CHM Before में अधिक ऊँची कैनोपी दिखाते हैं, ऋणात्मक मान CHM After में अधिक ऊँची कैनोपी दिखाते हैं, और किसी भी इनपुट में डेटा रहित सेल NODATA बने रहते हैं। LynceusScan द्वारा बनाए गए CHM सीधे काम करते हैं।",
+        "tags": [
+          "रास्टर",
+          "chm",
+          "परिवर्तन",
+          "निगरानी"
+        ]
+      },
+      "id": {
+        "name": "Perubahan Vegetasi Antara Dua CHM",
+        "description": "Membandingkan dua Model Tinggi Kanopi (CHM) yang sudah ada dari dua waktu atau perlakuan: pilih masing-masing file di node Input Raster-nya (CHM Before dan CHM After) lalu jalankan. CHM Difference menghitung A − B per sel: nilai positif menunjukkan kanopi lebih tinggi pada CHM Before, nilai negatif berarti kanopi lebih tinggi pada CHM After, dan sel yang datanya kosong pada salah satu masukan tetap bernilai NODATA. CHM hasil LynceusScan langsung kompatibel.",
+        "tags": [
+          "raster",
+          "chm",
+          "perubahan",
+          "pemantauan"
+        ]
+      },
+      "it": {
+        "name": "Variazione della vegetazione tra due CHM",
+        "description": "Confronta due Canopy Height Model (CHM) esistenti di due date o trattamenti: seleziona ciascun file nel rispettivo nodo Input Raster (CHM Before e CHM After) ed esegui. CHM Difference calcola A − B cella per cella: i valori positivi indicano una chioma più alta in CHM Before, i valori negativi una chioma più alta in CHM After e le celle prive di dati in uno dei due input restano NODATA. I CHM prodotti da LynceusScan funzionano subito senza configurazioni aggiuntive.",
+        "tags": [
+          "raster",
+          "chm",
+          "variazione",
+          "monitoraggio"
+        ]
+      },
+      "ja": {
+        "name": "2つの CHM 間の植生変化解析",
+        "description": "2つの時期または処理で作成された既存の樹冠高モデル（CHM）を比較します：それぞれの Input Raster ノード（CHM Before と CHM After）でファイルを選択して実行してください。CHM Difference はセルごとに A − B を計算します：正の値は CHM Before の方が樹冠が高いこと、負の値は CHM After の方が樹冠が高いことを示し、いずれかの入力でデータ欠損のセルは NODATA のままとなります。LynceusScan で生成した CHM はそのまま使用できます。",
+        "tags": [
+          "ラスター",
+          "chm",
+          "変化",
+          "モニタリング"
+        ]
+      },
+      "ko": {
+        "name": "두 CHM 간 식생 변화 분석",
+        "description": "서로 다른 시기 또는 처리의 기존 수관고 모델(CHM) 두 개를 비교합니다: 각 Input Raster 노드(CHM Before 및 CHM After)에서 파일을 선택한 뒤 실행하세요. CHM Difference는 셀 단위로 A − B를 계산합니다: 양수 값은 CHM Before의 수관이 더 높음을, 음수 값은 CHM After의 수관이 더 높음을 의미하며 어느 한쪽 입력에 데이터가 없는 셀은 NODATA로 유지됩니다. LynceusScan으로 생성한 CHM은 별도 설정 없이 바로 작동합니다.",
+        "tags": [
+          "래스터",
+          "chm",
+          "변화",
+          "모니터링"
+        ]
+      },
+      "pl": {
+        "name": "Zmiana roślinności między dwoma CHM",
+        "description": "Porównuje dwa istniejące modele wysokości koron (CHM) z dwóch terminów lub zabiegów: wskaż oba pliki w odpowiednich węzłach Input Raster (CHM Before i CHM After) i uruchom. CHM Difference oblicza A − B komórka po komórce: wartości dodatnie oznaczają wyższe korony w CHM Before, wartości ujemne wyższe korony w CHM After, a komórki bez danych w którymkolwiek wejściu pozostają jako NODATA. CHM wygenerowane w LynceusScan działają od razu.",
+        "tags": [
+          "raster",
+          "chm",
+          "zmiana",
+          "monitoring"
+        ]
+      },
+      "pt-BR": {
+        "name": "Mudança de Vegetação entre Dois CHMs",
+        "description": "Compara dois Modelos de Altura do Dossel (CHM) existentes de duas datas ou tratamentos: selecione cada arquivo em seu respectivo nó Input Raster (CHM Before e CHM After) e execute. CHM Difference calcula A − B célula por célula: valores positivos indicam dossel mais alto em CHM Before, valores negativos indicam dossel mais alto em CHM After e células sem dados em qualquer entrada permanecem NODATA. CHMs gerados pelo LynceusScan funcionam imediatamente.",
+        "tags": [
+          "raster",
+          "chm",
+          "mudanca",
+          "monitoramento"
+        ]
+      },
+      "ru": {
+        "name": "Изменение растительности между двумя CHM",
+        "description": "Сравнивает две готовые модели высоты полога (CHM) для двух дат или обработок: выберите каждый файл в соответствующем узле Input Raster (CHM Before и CHM After) и запустите расчёт. Узел CHM Difference вычисляет A − B попиксельно: положительные значения означают более высокий полог в CHM Before, отрицательные — более высокий полог в CHM After, а ячейки с отсутствующими данными хотя бы на одном входе сохраняют NODATA. CHM, созданные в LynceusScan, работают сразу без дополнительной настройки.",
+        "tags": [
+          "растр",
+          "chm",
+          "изменения",
+          "мониторинг"
+        ]
+      },
+      "zh": {
+        "name": "两期 CHM 间的植被变化分析",
+        "description": "对比来自不同时期或不同处理的两个现有冠层高度模型 (CHM)：在各自的 Input Raster 节点（CHM Before 和 CHM After）中选择文件并运行。CHM Difference 会逐像元计算 A − B：正值表示 CHM Before 的冠层更高，负值表示 CHM After 的冠层更高，任一输入缺失数据的像元将保持为 NODATA。由 LynceusScan 生成的 CHM 可开箱即用。",
+        "tags": [
+          "栅格",
+          "chm",
+          "变化",
+          "监测"
+        ]
+      }
+    }
   }
 }

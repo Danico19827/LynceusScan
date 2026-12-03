@@ -12,7 +12,7 @@ wrapper mirrors it into the titlebar label via ``windowTitleChanged``.
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QColor, QMouseEvent
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -22,22 +22,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from lynceus.ui.branding import ICON_SQUARE_SVG, render_svg
+from lynceus.ui.branding import (
+    ICON_SQUARE_SVG,
+    THEME_COLORS,
+    render_svg,
+    tint_pixmap,
+)
+from lynceus.ui.frameless_resize import (
+    MIN_WINDOW_SIZE,
+    RESIZE_MARGIN,
+    _EDGE_CURSORS,
+    apply_edge_resize,
+    edge_at_point,
+    update_edge_cursor,
+)
 
 TITLEBAR_HEIGHT = 32
-RESIZE_MARGIN = 8
-MIN_WINDOW_SIZE = (400, 300)
-
-_EDGE_CURSORS = {
-    "left": Qt.CursorShape.SizeHorCursor,
-    "right": Qt.CursorShape.SizeHorCursor,
-    "top": Qt.CursorShape.SizeVerCursor,
-    "bottom": Qt.CursorShape.SizeVerCursor,
-    "topleft": Qt.CursorShape.SizeFDiagCursor,
-    "bottomright": Qt.CursorShape.SizeFDiagCursor,
-    "topright": Qt.CursorShape.SizeBDiagCursor,
-    "bottomleft": Qt.CursorShape.SizeBDiagCursor,
-}
+_FRAMELESS_REEXPORTS = (MIN_WINDOW_SIZE, RESIZE_MARGIN, _EDGE_CURSORS)
 
 
 class PreviewWindow(QWidget):
@@ -81,20 +82,15 @@ class PreviewWindow(QWidget):
         layout.setContentsMargins(8, 0, 4, 0)
         layout.setSpacing(6)
 
-        icon_label = QLabel(bar)
-        icon_label.setObjectName("previewTitleIcon")
-        pixmap = render_svg(ICON_SQUARE_SVG, 32)
-        if not pixmap.isNull():
-            icon_label.setPixmap(
-                pixmap.scaled(
-                    16,
-                    16,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
-        icon_label.setFixedSize(16, 16)
-        layout.addWidget(icon_label)
+        self._icon_label = QLabel(bar)
+        self._icon_label.setObjectName("previewTitleIcon")
+        self._refresh_title_icon()
+        self._icon_label.setFixedSize(16, 16)
+        layout.addWidget(self._icon_label)
+
+        from lynceus.ui.theming import theme_changed
+
+        theme_changed.connect(self._on_theme_changed)
 
         self._title_label = QLabel(bar)
         self._title_label.setObjectName("previewTitleLabel")
@@ -158,28 +154,10 @@ class PreviewWindow(QWidget):
         return bar.geometry().contains(pos)
 
     def _edge_at(self, pos: QPoint) -> str | None:
-        rect = self.rect()
-        left = pos.x() <= RESIZE_MARGIN
-        right = pos.x() >= rect.width() - RESIZE_MARGIN
-        top = pos.y() <= RESIZE_MARGIN
-        bottom = pos.y() >= rect.height() - RESIZE_MARGIN
-        if top and left:
-            return "topleft"
-        if top and right:
-            return "topright"
-        if bottom and left:
-            return "bottomleft"
-        if bottom and right:
-            return "bottomright"
-        if left:
-            return "left"
-        if right:
-            return "right"
-        if top:
-            return "top"
-        if bottom:
-            return "bottom"
-        return None
+        return edge_at_point(self.rect(), pos, margin=RESIZE_MARGIN)
+
+    def _update_cursor_for_edge(self, edge: str | None) -> None:
+        update_edge_cursor(self, edge)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -214,11 +192,7 @@ class PreviewWindow(QWidget):
             event.accept()
             return
         if not self._window_maximized:
-            cursor = _EDGE_CURSORS.get(self._edge_at(pos) or "")
-            if cursor is not None:
-                self.setCursor(cursor)
-            else:
-                self.unsetCursor()
+            self._update_cursor_for_edge(self._edge_at(pos))
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
@@ -234,25 +208,41 @@ class PreviewWindow(QWidget):
         super().mouseDoubleClickEvent(event)
 
     def _apply_resize(self, global_pos: QPoint) -> None:
-        rect = self._resize_geometry
-        edge = self._resize_edge or ""
-        dx = global_pos.x() - self._resize_origin.x()
-        dy = global_pos.y() - self._resize_origin.y()
-        new = QRect(rect)
-        if "left" in edge:
-            new.setLeft(rect.left() + dx)
-        if "right" in edge:
-            new.setRight(rect.right() + dx)
-        if "top" in edge:
-            new.setTop(rect.top() + dy)
-        if "bottom" in edge:
-            new.setBottom(rect.bottom() + dy)
-        if new.width() >= MIN_WINDOW_SIZE[0] and new.height() >= MIN_WINDOW_SIZE[1]:
-            self.setGeometry(new)
+        apply_edge_resize(
+            self,
+            self._resize_geometry,
+            self._resize_edge,
+            self._resize_origin,
+            global_pos,
+            min_size=MIN_WINDOW_SIZE,
+        )
 
     # ---------- teardown ----------
 
+    def _refresh_title_icon(self) -> None:
+        pixmap = render_svg(ICON_SQUARE_SVG, 32)
+        if pixmap.isNull():
+            return
+        tinted = tint_pixmap(pixmap, QColor(THEME_COLORS["text"]))
+        self._icon_label.setPixmap(
+            tinted.scaled(
+                16,
+                16,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+
+    def _on_theme_changed(self, _theme_id: str) -> None:
+        self._refresh_title_icon()
+
     def closeEvent(self, event) -> None:
+        from lynceus.ui.theming import theme_changed
+
+        try:
+            theme_changed.disconnect(self._on_theme_changed)
+        except (RuntimeError, TypeError):
+            pass
         viewer = self._viewer
         self._viewer = None  # type: ignore[assignment]
         if viewer is not None:

@@ -9,11 +9,7 @@
       "x": -240.0,
       "y": -40.0,
       "label": "",
-      "config": {
-        "pipeline": {
-          "strategy": "multispectral"
-        }
-      }
+      "config": {}
     },
     {
       "iid": "1b2c3d4e",
@@ -43,12 +39,159 @@
     "cx": -60.0,
     "cy": -40.0
   },
-  "name": "Índices de vegetación (multiespectral)",
+  "name": "Vegetation Indices (Multispectral)",
   "template": {
-    "name": "Índices de vegetación (multiespectral)",
-    "description": "Calcula un índice de vegetación (NDVI por defecto) desde un ortomosaico multiespectral (GeoTIFF de 2 o más bandas): elige el archivo en el Input Raster, verifica el orden de bandas de tu sensor (por defecto rojo = 3 y NIR = 5, el orden común B/G/R/RE/NIR) y corre. El resultado sale en [-1, 1] con NODATA (-9999.0) donde falta información, listo para QGIS con su rampa incluida. Cambia el preset en el nodo para NDRE, GNDVI, SAVI o Custom.",
+    "name": "Vegetation Indices (Multispectral)",
+    "description": "Computes a vegetation index (NDVI by default) from a multispectral orthomosaic (2+ band GeoTIFF): select your file in Input Raster, verify your sensor band order (default red = 3 and NIR = 5, typical B/G/R/RE/NIR order) and run. Outputs values in [-1, 1] with NODATA (-9999.0) where data is missing, QGIS-ready with color styling. Switch the preset on the node for NDRE, GNDVI, SAVI, or Custom.",
     "author": "Taritolay, Nicolás Daniel",
     "version": "0.1",
-    "tags": ["raster", "vegetacion", "ndvi", "multiespectral"]
+    "tags": [
+      "raster",
+      "vegetation",
+      "ndvi",
+      "multispectral"
+    ],
+    "i18n": {
+      "ar": {
+        "name": "مؤشرات الغطاء النباتي (متعدد الأطياف)",
+        "description": "يحسب مؤشر غطاء نباتي (NDVI افتراضياً) من موزاييك جوي متعدد الأطياف (ملف GeoTIFF بنطاقين فأكثر): اختر ملفك في Input Raster، وتحقق من ترتيب نطاقات المستشعر (الافتراضي الأحمر = 3 و NIR = 5 وفق الترتيب الشائع B/G/R/RE/NIR) ثم شغّل المسار. يُخرج قيماً ضمن [-1, 1] مع NODATA (-9999.0) عند فقدان البيانات، جاهزة لـ QGIS مع تدرج لوني. بدّل الإعداد المسبق على العقدة لاختيار NDRE أو GNDVI أو SAVI أو Custom.",
+        "tags": [
+          "بيانات-شبكية",
+          "غطاء-نباتي",
+          "ndvi",
+          "متعدد-الأطياف"
+        ]
+      },
+      "bn": {
+        "name": "উদ্ভিদ সূচক (মাল্টিস্পেকট্রাল)",
+        "description": "একটি মাল্টিস্পেকট্রাল অর্থোমোজাইক (2+ ব্যান্ড GeoTIFF) থেকে উদ্ভিদ সূচক (ডিফল্ট NDVI) হিসাব করে: Input Raster-এ আপনার ফাইল নির্বাচন করুন, সেন্সরের ব্যান্ড ক্রম যাচাই করুন (ডিফল্ট লাল = 3 এবং NIR = 5, প্রচলিত B/G/R/RE/NIR ক্রম) এবং চালান। ডেটা না থাকলে NODATA (-9999.0) সহ [-1, 1] পরিসরে মান আউটপুট দেয়, কালার স্টাইলিংসহ QGIS-প্রস্তুত। NDRE, GNDVI, SAVI বা Custom-এর জন্য নোডে প্রিসেট পরিবর্তন করুন।",
+        "tags": [
+          "রাস্টার",
+          "উদ্ভিদ",
+          "ndvi",
+          "মাল্টিস্পেকট্রাল"
+        ]
+      },
+      "de": {
+        "name": "Vegetationsindizes (Multispektral)",
+        "description": "Berechnet einen Vegetationsindex (standardmäßig NDVI) aus einem multispektralen Orthomosaik (GeoTIFF mit 2+ Bändern): Wählen Sie Ihre Datei in Input Raster aus, prüfen Sie die Bandreihenfolge Ihres Sensors (Standard Rot = 3 und NIR = 5, typische Reihenfolge B/G/R/RE/NIR) und starten Sie den Lauf. Gibt Werte in [-1, 1] mit NODATA (-9999.0) bei fehlenden Daten aus, QGIS-fertig mit Farbstil. Wechseln Sie die Voreinstellung am Knoten für NDRE, GNDVI, SAVI oder Custom.",
+        "tags": [
+          "raster",
+          "vegetation",
+          "ndvi",
+          "multispektral"
+        ]
+      },
+      "es": {
+        "name": "Índices de vegetación (multiespectral)",
+        "description": "Calcula un índice de vegetación (NDVI por defecto) a partir de un ortomosaico multiespectral (GeoTIFF de 2+ bandas): selecciona tu archivo en Input Raster, verifica el orden de bandas de tu sensor (por defecto rojo = 3 y NIR = 5, orden típico B/G/R/RE/NIR) y ejecuta. Entrega valores en [-1, 1] con NODATA (-9999.0) donde faltan datos, listo para QGIS con paleta de color. Cambia el preset en el nodo para NDRE, GNDVI, SAVI o Personalizado.",
+        "tags": [
+          "ráster",
+          "vegetación",
+          "ndvi",
+          "multiespectral"
+        ]
+      },
+      "fr": {
+        "name": "Indices de végétation (multispectral)",
+        "description": "Calcule un indice de végétation (NDVI par défaut) à partir d'une orthomosaïque multispectrale (GeoTIFF à 2+ bandes) : sélectionnez votre fichier dans Input Raster, vérifiez l'ordre des bandes de votre capteur (par défaut rouge = 3 et NIR = 5, ordre typique B/G/R/RE/NIR) et exécutez. Produit des valeurs dans [-1, 1] avec NODATA (-9999.0) là où les données manquent, prêtes pour QGIS avec stylisation couleur. Changez le préréglage du nœud vers NDRE, GNDVI, SAVI ou Custom.",
+        "tags": [
+          "raster",
+          "vegetation",
+          "ndvi",
+          "multispectral"
+        ]
+      },
+      "hi": {
+        "name": "वनस्पति सूचकांक (मल्टीस्पेक्ट्रल)",
+        "description": "मल्टीस्पेक्ट्रल ऑर्थोमोज़ेक (2+ बैंड GeoTIFF) से वनस्पति सूचकांक (डिफ़ॉल्ट रूप से NDVI) की गणना करता है: Input Raster में अपनी फ़ाइल चुनें, सेंसर का बैंड क्रम जाँचें (डिफ़ॉल्ट लाल = 3 और NIR = 5, सामान्य B/G/R/RE/NIR क्रम) और चलाएँ। डेटा न होने पर NODATA (-9999.0) के साथ [-1, 1] में मान आउटपुट करता है, रंग स्टाइलिंग सहित QGIS-तैयार। NDRE, GNDVI, SAVI या Custom के लिए नोड पर प्रीसेट बदलें।",
+        "tags": [
+          "रास्टर",
+          "वनस्पति",
+          "ndvi",
+          "मल्टीस्पेक्ट्रल"
+        ]
+      },
+      "id": {
+        "name": "Indeks Vegetasi (Multispektral)",
+        "description": "Menghitung indeks vegetasi (secara bawaan NDVI) dari ortomosaik multispektral (GeoTIFF 2+ pita): pilih file Anda di Input Raster, periksa urutan pita sensor Anda (bawaan merah = 3 dan NIR = 5, urutan umum B/G/R/RE/NIR) lalu jalankan. Menghasilkan nilai pada rentang [-1, 1] dengan NODATA (-9999.0) bila data kosong, siap pakai QGIS lengkap dengan pewarnaan. Ubah preset pada node untuk memilih NDRE, GNDVI, SAVI, atau Custom.",
+        "tags": [
+          "raster",
+          "vegetasi",
+          "ndvi",
+          "multispektral"
+        ]
+      },
+      "it": {
+        "name": "Indici di vegetazione (multispettrale)",
+        "description": "Calcola un indice di vegetazione (NDVI per impostazione predefinita) da un ortomosaico multispettrale (GeoTIFF a 2+ bande): seleziona il file in Input Raster, verifica l'ordine delle bande del sensore (predefinito rosso = 3 e NIR = 5, ordine tipico B/G/R/RE/NIR) ed esegui. Restituisce valori in [-1, 1] con NODATA (-9999.0) dove mancano i dati, pronti per QGIS con stile cromatico. Cambia il preset sul nodo per NDRE, GNDVI, SAVI o Custom.",
+        "tags": [
+          "raster",
+          "vegetazione",
+          "ndvi",
+          "multispettrale"
+        ]
+      },
+      "ja": {
+        "name": "植生指数（マルチスペクトル）",
+        "description": "マルチスペクトル・オルソモザイク（2バンド以上の GeoTIFF）から植生指数（既定は NDVI）を算出します：Input Raster でファイルを選択し、センサーのバンド順（既定は Red = 3、NIR = 5、一般的な B/G/R/RE/NIR 順）を確認して実行してください。出力は [-1, 1] の範囲となり、データ欠損部は NODATA (-9999.0) で、カラースタイル付きの QGIS 向け形式で出力されます。ノード上のプリセットを切り替えると NDRE、GNDVI、SAVI、または Custom が利用できます。",
+        "tags": [
+          "ラスター",
+          "植生",
+          "ndvi",
+          "マルチスペクトル"
+        ]
+      },
+      "ko": {
+        "name": "식생 지수 (다중분광)",
+        "description": "다중분광 정사모자이크(2개 이상 밴드의 GeoTIFF)에서 식생 지수(기본값 NDVI)를 계산합니다: Input Raster에서 파일을 선택하고 센서 밴드 순서(기본값 Red = 3, NIR = 5, 일반적인 B/G/R/RE/NIR 순서)를 확인한 뒤 실행하세요. [-1, 1] 범위의 값을 출력하며 데이터가 없는 곳은 NODATA(-9999.0)로 처리되고 색상 스타일과 함께 QGIS용으로 내보내집니다. 노드의 프리셋을 변경하여 NDRE, GNDVI, SAVI 또는 Custom을 사용할 수 있습니다.",
+        "tags": [
+          "래스터",
+          "식생",
+          "ndvi",
+          "다중분광"
+        ]
+      },
+      "pl": {
+        "name": "Wskaźniki roślinności (wielospektralne)",
+        "description": "Oblicza wskaźnik roślinności (domyślnie NDVI) z ortomozaiki wielospektralnej (GeoTIFF z co najmniej 2 pasmami): wskaż plik w Input Raster, sprawdź kolejność pasm swojego sensora (domyślnie czerwone = 3 i NIR = 5, typowa kolejność B/G/R/RE/NIR) i uruchom. Zwraca wartości w przedziale [-1, 1] z wartością NODATA (-9999.0) tam, gdzie brakuje danych, gotowe do QGIS ze stylem kolorów. Zmień preset na węźle na NDRE, GNDVI, SAVI lub Custom.",
+        "tags": [
+          "raster",
+          "roslinnosc",
+          "ndvi",
+          "wielospektralne"
+        ]
+      },
+      "pt-BR": {
+        "name": "Índices de Vegetação (Multiespectral)",
+        "description": "Calcula um índice de vegetação (NDVI por padrão) a partir de um ortomosaico multiespectral (GeoTIFF de 2+ bandas): selecione seu arquivo em Input Raster, verifique a ordem das bandas do seu sensor (padrão vermelho = 3 e NIR = 5, ordem típica B/G/R/RE/NIR) e execute. Gera valores em [-1, 1] com NODATA (-9999.0) onde faltam dados, prontos para QGIS com estilização de cores. Altere o preset no nó para NDRE, GNDVI, SAVI ou Custom.",
+        "tags": [
+          "raster",
+          "vegetacao",
+          "ndvi",
+          "multiespectral"
+        ]
+      },
+      "ru": {
+        "name": "Вегетационные индексы (мультиспектральные)",
+        "description": "Вычисляет вегетационный индекс (по умолчанию NDVI) по мультиспектральному ортомозаичному снимку (GeoTIFF с 2+ каналами): выберите файл в узле Input Raster, проверьте порядок каналов вашего сенсора (по умолчанию красный = 3 и NIR = 5, типичный порядок B/G/R/RE/NIR) и запустите расчёт. Выводит значения в диапазоне [-1, 1] со значением NODATA (-9999.0) при отсутствии данных, готовые для QGIS с цветовой палитрой. Переключите пресет на узле на NDRE, GNDVI, SAVI или Custom.",
+        "tags": [
+          "растр",
+          "растительность",
+          "ndvi",
+          "мультиспектральный"
+        ]
+      },
+      "zh": {
+        "name": "植被指数（多光谱）",
+        "description": "根据多光谱正射镶嵌影像（2 个及以上波段的 GeoTIFF）计算植被指数（默认为 NDVI）：在 Input Raster 中选择文件，核对传感器的波段顺序（默认红光 Red = 3、近红外 NIR = 5，即常见 B/G/R/RE/NIR 顺序）并运行。输出值范围为 [-1, 1]，缺失数据处为 NODATA (-9999.0)，并附带配色样式直接导出为 QGIS 就绪格式。可在节点上切换预设为 NDRE、GNDVI、SAVI 或 Custom。",
+        "tags": [
+          "栅格",
+          "植被",
+          "ndvi",
+          "多光谱"
+        ]
+      }
+    }
   }
 }

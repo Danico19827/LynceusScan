@@ -14,6 +14,37 @@ from __future__ import annotations
 from pathlib import Path
 
 
+def _should_use_one_pass(src: str, header, ctx: dict) -> bool:
+    """True when retaining chunk records avoids a second full LAZ decode safely."""
+    if ctx.get("_force_two_pass"):
+        return False
+    if not str(src).lower().endswith(".laz"):
+        return False
+    n_pts = int(getattr(header, "point_count", 0) or 0)
+    rec_bytes = int(getattr(getattr(header, "point_format", None), "size", 0) or 0)
+    if n_pts <= 0 or rec_bytes <= 0:
+        return False
+    est_raw = n_pts * rec_bytes
+    if est_raw > 512 * 1024 * 1024:
+        return False
+    worker_budget = ctx.get("_raster_grid_memory_budget_bytes")
+    if worker_budget is not None:
+        try:
+            budget_i = int(worker_budget)
+        except (TypeError, ValueError):
+            budget_i = 0
+        if budget_i > 0 and est_raw > max(256 * 1024 * 1024, budget_i):
+            return False
+    est_xyz = n_pts * 24
+    try:
+        import psutil
+
+        avail = int(psutil.virtual_memory().available)
+    except Exception:
+        return False
+    return avail >= est_raw + est_xyz + 1_500_000_000
+
+
 def run_ground_classification(
     tile: dict, ctx: dict, mask_fn, node_id: str = ""
 ) -> dict:
@@ -37,16 +68,14 @@ def run_ground_classification(
     backend = _laz_backend()
     output_class = int(ctx.get("output_class", 2))
 
-    # Pass 1: single decode retaining compact x/y/z only (~24 B/pt
-    # instead of full records). The ground mask needs every point before
-    # any chunk can be labeled; original classes travel with the second
-    # streaming pass below, so they are never retained. Vendor-withheld
-    # points are excluded from the surface estimation (and never labeled
-    # as ground) but keep their offsets so both passes stay aligned.
+    # Pass 1: single decode retaining compact x/y/z (~24 B/pt), plus raw
+    # point records when the adaptive 1-pass guard confirms plenty of headroom.
+    # Otherwise original classes stream from a second pass so RAM stays bounded.
     xs: list = []
     ys: list = []
     zs: list = []
     oks: list = []
+    raw_chunks: list = []
     with laspy.open(src, laz_backend=backend) as reader:
         header = reader.header
         if "classification" not in header.point_format.dimension_names:
@@ -54,12 +83,15 @@ def run_ground_classification(
                 f"{tile['tile_id']}: source has no classification dimension"
             )
         has_withheld = "withheld" in header.point_format.dimension_names
+        use_one_pass = _should_use_one_pass(src, header, ctx)
         for chunk in reader.chunk_iterator(2_000_000):
             xs.append(np.asarray(chunk.x))
             ys.append(np.asarray(chunk.y))
             zs.append(np.asarray(chunk.z))
             if has_withheld:
                 oks.append(~np.asarray(chunk.withheld, dtype=bool))
+            if use_one_pass:
+                raw_chunks.append(np.asanyarray(chunk.array))
         scales = header.scales.copy()
         offsets = header.offsets.copy()
         point_format = header.point_format
@@ -67,6 +99,7 @@ def run_ground_classification(
 
     total = sum(a.size for a in xs)
     if total == 0:
+        raw_chunks.clear()
         empty = laspy.ScaleAwarePointRecord.zeros(
             0, point_format=point_format, scales=scales, offsets=offsets
         ).array
@@ -98,6 +131,7 @@ def run_ground_classification(
             # through unchanged (never labeled as ground).
             import shutil
 
+            raw_chunks.clear()
             shutil.copy2(src, out_path)
             provenance.write_sidecar(out_path, prov_doc, {"copied_from": str(src)})
             del x, y, z
@@ -121,28 +155,47 @@ def run_ground_classification(
     provenance.copy_header_identity(new_header, header)
     provenance.fill_las_header(new_header, prov_doc)
 
-    # Pass 2: same chunking as pass 1 (deterministic iterator) labels each
-    # chunk from its mask slice and writes incrementally — no full output
-    # cloud is ever retained.
+    # Write labeled points: reuse buffered chunks in 1-pass mode, or stream
+    # deterministically from disk in 2-pass mode for huge tiles / low RAM.
     offset = 0
-    with laspy.open(src, laz_backend=backend) as reader:
+    if use_one_pass:
         with laspy.open(
             str(out), mode="w", header=new_header, laz_backend=backend
         ) as writer:
-            for chunk in reader.chunk_iterator(2_000_000):
-                n = len(chunk.array)
+            for idx, raw_arr in enumerate(raw_chunks):
+                raw_chunks[idx] = None
+                n = len(raw_arr)
                 gm = ground[offset : offset + n]
                 assert n == gm.size, "chunking diverged between classify passes"
                 offset += n
                 record = laspy.ScaleAwarePointRecord(
-                    np.asanyarray(chunk.array),
+                    raw_arr,
                     point_format,
                     scales=scales,
                     offsets=offsets,
                 )
                 record.classification[gm] = output_class
                 writer.write_points(record)
-    assert offset == ground.size, "classify passes covered different points"
+        assert offset == ground.size, "classify passes covered different points"
+    else:
+        with laspy.open(src, laz_backend=backend) as reader:
+            with laspy.open(
+                str(out), mode="w", header=new_header, laz_backend=backend
+            ) as writer:
+                for chunk in reader.chunk_iterator(2_000_000):
+                    n = len(chunk.array)
+                    gm = ground[offset : offset + n]
+                    assert n == gm.size, "chunking diverged between classify passes"
+                    offset += n
+                    record = laspy.ScaleAwarePointRecord(
+                        np.asanyarray(chunk.array),
+                        point_format,
+                        scales=scales,
+                        offsets=offsets,
+                    )
+                    record.classification[gm] = output_class
+                    writer.write_points(record)
+        assert offset == ground.size, "classify passes covered different points"
 
     return {"tile_id": tile["tile_id"], "node": node_id, "output": out_path}
 

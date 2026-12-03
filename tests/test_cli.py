@@ -245,6 +245,31 @@ class RunTests(CliAppDataMixin):
             ["run", str(proj), "--output", str(root / "out")])
         self.assertEqual(code, EXIT_BLOCKED)
 
+    def test_cli_reuses_cached_artifacts_on_second_run(self) -> None:
+        import time
+
+        self._seed_terms()
+        root = self._root
+        _write_csv(root / "a.csv", ["x"], [["1"]])
+        _write_csv(root / "b.csv", ["x"], [["2"]])
+        proj = _concat_project(root / "p.lynx", root / "a.csv", root / "b.csv")
+        out_dir = root / "out"
+        code1, out1, _err1 = self._run_main([
+            "run", str(proj), "--output", str(out_dir),
+            "--keep-intermediates", "--json",
+        ])
+        self.assertEqual(code1, EXIT_OK)
+        time.sleep(1.1)  # Ensure distinct YYYYMMDD_HHMMSS session folder
+        code2, out2, _err2 = self._run_main([
+            "run", str(proj), "--output", str(out_dir),
+            "--keep-intermediates", "--json",
+        ])
+        self.assertEqual(code2, EXIT_OK)
+        report2 = json.loads(out2)
+        sess2 = Path(report2["session_dir"])
+        meta2 = json.loads((sess2 / "session_meta.json").read_text(encoding="utf-8"))
+        self.assertIn("cat", meta2.get("reused_nodes", []))
+
 
 class HeadlessSubprocessTests(unittest.TestCase):
     def test_fresh_interpreter_has_no_qt(self) -> None:

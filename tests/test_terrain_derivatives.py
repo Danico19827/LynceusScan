@@ -27,7 +27,7 @@ from lynceus.processing.raster import (
 )
 
 FAMILY = "lynceus.nodes.raster.ops.terrain_derivatives"
-DTM = PortType.DTM_MOSAIC
+DTM = PortType.RASTER
 RASTER = PortType.RASTER
 
 
@@ -114,10 +114,22 @@ class HornMathTests(unittest.TestCase):
 
 
 class FamilyDiscoveryTests(unittest.TestCase):
-    def test_three_derivative_variants(self) -> None:
+    def test_eight_derivative_variants(self) -> None:
         manager.discover()
         keys = [v["key"] for v in manager.list_variants(FAMILY)]
-        self.assertEqual(keys, ["aspect", "hillshade", "slope"])
+        self.assertEqual(
+            keys,
+            [
+                "aspect",
+                "curvature",
+                "hillshade",
+                "multidirectional_hillshade",
+                "roughness",
+                "slope",
+                "tpi",
+                "tri",
+            ],
+        )
 
     def test_base_inert_without_strategy(self) -> None:
         manager.discover()
@@ -134,6 +146,14 @@ class FamilyDiscoveryTests(unittest.TestCase):
             ("slope", "barrier_terrain_slope"),
             ("aspect", "barrier_terrain_aspect"),
             ("hillshade", "barrier_terrain_hillshade"),
+            (
+                "multidirectional_hillshade",
+                "barrier_terrain_multidirectional_hillshade",
+            ),
+            ("tri", "barrier_terrain_tri"),
+            ("tpi", "barrier_terrain_tpi"),
+            ("roughness", "barrier_terrain_roughness"),
+            ("curvature", "barrier_terrain_curvature"),
         ):
             caps = effective_node_caps(FAMILY, {"strategy": key})
             self.assertEqual(caps.get("barrier_task").__name__, fn)
@@ -142,7 +162,16 @@ class FamilyDiscoveryTests(unittest.TestCase):
     def test_resolved_ports_identical_across_derivatives(self) -> None:
         from lynceus.nodes._variants import resolved_ports
 
-        for key in ("slope", "aspect", "hillshade"):
+        for key in (
+            "slope",
+            "aspect",
+            "hillshade",
+            "multidirectional_hillshade",
+            "tri",
+            "tpi",
+            "roughness",
+            "curvature",
+        ):
             self.assertEqual(
                 resolved_ports(FAMILY, {"strategy": key}), ((DTM,), (RASTER,))
             )
@@ -210,6 +239,93 @@ class BarrierEndToEndTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(RuntimeError, "needs a DTM"):
                 barrier_terrain_slope({"session_dir": tmp})
+
+    def test_vectorized_terrain_ops_accuracy_and_edge_shapes(self) -> None:
+        from scipy.ndimage import minimum_filter
+
+        from lynceus.processing.raster import dem_mosaic
+        from lynceus.processing.terrain_ops import (
+            NODATA,
+            _window_3x3,
+            hillshade_from_dem,
+            multidirectional_hillshade_from_dem,
+            roughness_from_dem,
+            tri_from_dem,
+            tpi_from_dem,
+        )
+
+        # Tiny <3x3 rasters must return all-NODATA cleanly without raising
+        for shape in ((0, 0), (1, 5), (2, 2)):
+            tiny = np.full(shape, 10.0, dtype=np.float64)
+            nb, ok = _window_3x3(tiny, NODATA)
+            self.assertEqual(ok.shape, (max(0, shape[0] - 2), max(0, shape[1] - 2)))
+            self.assertEqual(ok.size, 0)
+            self.assertEqual(roughness_from_dem(tiny, 1.0, 1.0).shape, shape)
+            self.assertEqual(tri_from_dem(tiny, 1.0, 1.0).shape, shape)
+            self.assertEqual(tpi_from_dem(tiny, 1.0, 1.0).shape, shape)
+            self.assertEqual(hillshade_from_dem(tiny, 1.0, 1.0).shape, shape)
+            self.assertEqual(multidirectional_hillshade_from_dem(tiny, 1.0, 1.0).shape, shape)
+
+        yy, xx = np.mgrid[0:12, 0:14].astype(np.float64)
+        dem = 100.0 + 0.4 * xx - 0.25 * yy + np.sin(xx * 0.6) * np.cos(yy * 0.5)
+        dem[0:2, 0:2] = NODATA
+
+        # Verify separable window_ok matches scipy minimum_filter bit for bit
+        valid = (dem != NODATA) & np.isfinite(dem)
+        ref_ok = minimum_filter(valid, size=3, mode="constant", cval=False)[1:-1, 1:-1]
+        neighbors, ok = _window_3x3(dem, NODATA)
+        np.testing.assert_array_equal(ok, ref_ok)
+
+        # Verify scalar reference equivalence for TRI, TPI, Roughness
+        c, n, s, e, w, ne, nw, se, sw = neighbors
+        ref_tri = np.sqrt(sum((nb - c) ** 2 for nb in (n, s, e, w, ne, nw, se, sw)))
+        tri_got = tri_from_dem(dem, 1.0, 1.0)[1:-1, 1:-1]
+        np.testing.assert_allclose(tri_got[ok], ref_tri[ok], atol=1e-12)
+
+        ref_tpi = c - (n + s + e + w + ne + nw + se + sw) / 8.0
+        tpi_got = tpi_from_dem(dem, 1.0, 1.0)[1:-1, 1:-1]
+        np.testing.assert_allclose(tpi_got[ok], ref_tpi[ok], atol=1e-12)
+
+        stack = np.stack((c, n, s, e, w, ne, nw, se, sw), axis=0)
+        ref_rough = np.max(stack, axis=0) - np.min(stack, axis=0)
+        rough_got = roughness_from_dem(dem, 1.0, 1.0)[1:-1, 1:-1]
+        np.testing.assert_allclose(rough_got[ok], ref_rough[ok], atol=1e-12)
+
+        # Verify trigonometric identity hillshade and multidirectional hillshade match arctan/atan2
+        dzdx = ((ne + 2.0 * e + se) - (nw + 2.0 * w + sw)) / 8.0
+        dzdy = ((nw + 2.0 * n + ne) - (sw + 2.0 * s + se)) / 8.0
+        slp = np.arctan(np.hypot(dzdx[ok], dzdy[ok]) * 1.5)
+        asp = np.radians(np.degrees(np.arctan2(-dzdx[ok] * 1.5, -dzdy[ok] * 1.5)) % 360.0)
+        ref_hs = 255.0 * (
+            np.cos(np.radians(45.0)) * np.cos(slp)
+            + np.sin(np.radians(45.0)) * np.sin(slp) * np.cos(np.radians(315.0) - asp)
+        )
+        hs_got = hillshade_from_dem(dem, 1.0, 1.0, z_factor=1.5)[1:-1, 1:-1][ok]
+        np.testing.assert_allclose(hs_got, ref_hs, atol=1e-11)
+
+        mhs_got = multidirectional_hillshade_from_dem(dem, 1.0, 1.0)[1:-1, 1:-1][ok]
+        self.assertTrue(bool(((mhs_got >= 0.0) & (mhs_got <= 255.0)).all()))
+
+        # Direct dem_mosaic handles empty all-NODATA raster via fast path
+        from lynceus.processing.raster import write_geotiff
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            void_path = root / "void.tif"
+            write_geotiff(
+                str(void_path),
+                np.full((8, 8), -9999.0, dtype=np.float32),
+                Affine(1.0, 0.0, 0.0, 0.0, -1.0, 8.0),
+                crs="EPSG:32721",
+                nodata=-9999.0,
+            )
+            _, is_empty = dem_mosaic(
+                void_path,
+                root / "void_out.tif",
+                dem_fn=lambda a, cx, cy: roughness_from_dem(a, cx, cy),
+                memory_budget_bytes=128 * 1024**2,
+            )
+            self.assertTrue(is_empty)
 
 
 if __name__ == "__main__":

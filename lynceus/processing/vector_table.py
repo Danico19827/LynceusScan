@@ -23,11 +23,17 @@ from pathlib import Path
 
 import numpy as np
 
+from lynceus.processing.gpkg_sqlite import (
+    gpkg_crs_from_srs_id,
+    gpkg_first_feature_table,
+    gpkg_geometry_column,
+    open_gpkg_ro,
+)
+
 VECTOR_EXT = {".gpkg", ".geojson"}
 
 NODATA = -9999.0
 
-_GPKG_META_PREFIXES = ("gpkg_", "rtree_", "sqlite_")
 _NUMERIC_TYPES = ("INT", "REAL", "FLOA", "DOUB", "DEC", "NUM")
 _TEXT_TYPES = ("TEXT", "CHAR", "CLOB", "VARCHAR")
 
@@ -46,69 +52,6 @@ class VectorFeatures:
 
     def __len__(self) -> int:
         return self.feature_count
-
-
-def _connect(path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-
-
-def _first_feature_table(con: sqlite3.Connection) -> str | None:
-    try:
-        row = con.execute(
-            "SELECT table_name FROM gpkg_contents "
-            "WHERE data_type = 'features' ORDER BY table_name LIMIT 1"
-        ).fetchone()
-        if row:
-            return str(row[0])
-    except sqlite3.Error:
-        pass
-    try:
-        for (name,) in con.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
-        ):
-            if not str(name).lower().startswith(_GPKG_META_PREFIXES):
-                return str(name)
-    except sqlite3.Error:
-        pass
-    return None
-
-
-def _geometry_column(
-    con: sqlite3.Connection, table: str
-) -> tuple[str | None, int | None]:
-    try:
-        row = con.execute(
-            "SELECT column_name, srs_id FROM gpkg_geometry_columns "
-            "WHERE table_name = ?",
-            (table,),
-        ).fetchone()
-        if row:
-            srs = row[1]
-            return str(row[0]), int(srs) if srs is not None else None
-    except sqlite3.Error:
-        pass
-    return None, None
-
-
-def _crs_label(con: sqlite3.Connection, srs_id: int | None) -> str:
-    if srs_id is None:
-        return ""
-    try:
-        row = con.execute(
-            "SELECT organization, organization_coordsys_id "
-            "FROM gpkg_spatial_ref_sys WHERE srs_id = ?",
-            (srs_id,),
-        ).fetchone()
-    except sqlite3.Error:
-        return ""
-    if not row:
-        return ""
-    org, code = row[0], row[1]
-    if not org or str(org).strip().upper() in ("NONE", "UNDEFINED"):
-        return ""
-    if code is None:
-        return str(org)
-    return f"{str(org).strip()}:{int(code)}"
 
 
 def _declared_fields(
@@ -236,12 +179,11 @@ def read_gpkg_features(
     only), which is noticeably faster on dense grids.
     """
     source = Path(path)
-    con = _connect(source)
-    try:
-        table = _first_feature_table(con)
+    with open_gpkg_ro(source) as con:
+        table = gpkg_first_feature_table(con)
         if table is None:
             return VectorFeatures([], {}, set(), None, None, "", 0)
-        geometry_col, srs_id = _geometry_column(con, table)
+        geometry_col, srs_id = gpkg_geometry_column(con, table)
         declared = _declared_fields(con, table)
         wanted = [
             name
@@ -253,12 +195,10 @@ def read_gpkg_features(
             selected = [geometry_col] + selected
         if not selected:
             return VectorFeatures([], {}, set(), None, None,
-                                  _crs_label(con, srs_id), 0)
+                                  gpkg_crs_from_srs_id(con, srs_id), 0)
         column_sql = ", ".join(f'"{name}"' for name in selected)
         rows = con.execute(f'SELECT {column_sql} FROM "{table}"').fetchall()
-        crs_label = _crs_label(con, srs_id)
-    finally:
-        con.close()
+        crs_label = gpkg_crs_from_srs_id(con, srs_id)
 
     geometries = None
     if with_geometry and geometry_col:
@@ -406,12 +346,11 @@ def read_vector_rows(
     if suffix != ".gpkg":
         raise ValueError(f"Unsupported vector format: {suffix or source.name}")
 
-    con = _connect(source)
-    try:
-        table = _first_feature_table(con)
+    with open_gpkg_ro(source) as con:
+        table = gpkg_first_feature_table(con)
         if table is None:
             return [], []
-        geometry_col, _srs = _geometry_column(con, table)
+        geometry_col, _srs = gpkg_geometry_column(con, table)
         headers = [
             name
             for name, _type in _declared_fields(con, table)
@@ -435,5 +374,3 @@ def read_vector_rows(
             for row in con.execute(sql, parameters)
         ]
         return headers, rows
-    finally:
-        con.close()

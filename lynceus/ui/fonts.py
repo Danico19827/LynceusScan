@@ -141,7 +141,15 @@ def apply_font(family: str | None = None) -> str:
     if app is not None:
         if _original_font is None:
             _original_font = QFont(app.font())
-        app.setFont(QFont(active) if active else QFont(_original_font))
+        new_font = QFont(active) if active else QFont(_original_font)
+        if new_font.pointSize() <= 0:
+            base_pt = (
+                _original_font.pointSize()
+                if _original_font is not None and _original_font.pointSize() > 0
+                else 9
+            )
+            new_font.setPointSize(base_pt)
+        app.setFont(new_font)
         style = app.style()
         for widget in app.allWidgets():
             style.unpolish(widget)

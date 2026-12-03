@@ -235,5 +235,118 @@ class ViewerMaskTests(unittest.TestCase):
             ))
 
 
+class ZeroCollarMaskingTests(unittest.TestCase):
+    def test_auto_masks_untagged_zero_collars_and_cleans_derivatives(self) -> None:
+        from lynceus.nodes.raster.input_raster import barrier_input_raster
+        from lynceus.nodes.raster.ops.terrain_derivative_curvature import (
+            barrier_terrain_curvature,
+        )
+        from lynceus.nodes.raster.ops.terrain_derivative_tri import (
+            barrier_terrain_tri,
+        )
+
+        # Mimics OpenTopography DEM with -3.4e38 corners, 0.0 rim collars,
+        # and ~1200 m interior mountains.
+        arr = np.full((32, 32), 0.0, dtype=np.float32)
+        arr[:4, :4] = FOREIGN_TAG
+        rows, cols = np.mgrid[6:26, 6:26].astype(np.float32)
+        arr[6:26, 6:26] = 1200.0 + 0.5 * rows + 0.3 * cols
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ext = _write_raster(root / "output_be.tif", arr, float(FOREIGN_TAG))
+            session = root / "session"
+            out = barrier_input_raster(
+                _ctx(session, {"file_path": str(ext), "mask_zero_collars": "auto"})
+            )
+            self.assertTrue(any("0.0 void margins" in w for w in out.get("warnings", [])))
+            imported = _read_result(out["file"])
+            # 0.0 collars turned into NODATA (no zero pixels remain).
+            self.assertEqual(int((imported == 0.0).sum()), 0)
+            self.assertTrue(np.allclose(imported[6:26, 6:26], arr[6:26, 6:26]))
+
+            tri_out = barrier_terrain_tri(
+                {"session_dir": str(session), "dtm_mosaic_path": out["file"]}
+            )
+            tri_arr = _read_result(tri_out["file"])
+            # Collar strip at row/col 5 must be NODATA, NOT a ~1200 m spike!
+            self.assertEqual(float(tri_arr[5, 10]), HOUSE_NODATA)
+            valid_tri = tri_arr[tri_arr != HOUSE_NODATA]
+            self.assertLess(float(valid_tri.max()), 5.0)
+
+            curv_out = barrier_terrain_curvature(
+                {"session_dir": str(session), "dtm_mosaic_path": out["file"]}
+            )
+            curv_arr = _read_result(curv_out["file"])
+            self.assertEqual(float(curv_arr[5, 10]), HOUSE_NODATA)
+            valid_curv = curv_arr[curv_arr != HOUSE_NODATA]
+            self.assertLess(float(np.abs(valid_curv).max()), 1.0)
+
+    def test_auto_preserves_coastal_zero_and_chm_zero(self) -> None:
+        from lynceus.nodes.raster.input_raster import barrier_input_raster
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            coastal = _write_raster(
+                root / "coastal.tif",
+                np.array([[0.0, 2.0], [5.0, 10.0]], dtype=np.float32),
+                float(FOREIGN_TAG),
+            )
+            out_c = barrier_input_raster(
+                _ctx(root / "s_coast", {"file_path": str(coastal), "mask_zero_collars": "auto"})
+            )
+            self.assertEqual(float(_read_result(out_c["file"])[0, 0]), 0.0)
+
+            # Even a CHM (height above ground = 0 m) around tall trees preserves 0.0 in auto mode.
+            chm = np.full((16, 16), 25.0, dtype=np.float32)
+            chm[0, :] = 0.0
+            chm_path = _write_raster(root / "chm.tif", chm, float(FOREIGN_TAG))
+            out_chm = barrier_input_raster(
+                _ctx(
+                    root / "s_chm",
+                    {
+                        "file_path": str(chm_path),
+                        "mask_zero_collars": "auto",
+                        "style_preset": "chm",
+                    },
+                )
+            )
+            self.assertEqual(float(_read_result(out_chm["file"])[0, 0]), 0.0)
+
+    def test_explicit_modes_and_nodata_override(self) -> None:
+        from lynceus.nodes.raster.input_raster import barrier_input_raster
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            arr = np.full((16, 16), 1500.0, dtype=np.float32)
+            arr[0, :] = 0.0
+            arr[1, :] = -32768.0
+            ext = _write_raster(root / "dem.tif", arr, float(FOREIGN_TAG))
+
+            # off keeps both 0.0 and -32768
+            out_off = barrier_input_raster(
+                _ctx(root / "s_off", {"file_path": str(ext), "mask_zero_collars": "off"})
+            )
+            got_off = _read_result(out_off["file"])
+            self.assertEqual(float(got_off[0, 0]), 0.0)
+            self.assertEqual(float(got_off[1, 0]), -32768.0)
+
+            # always + nodata_override=-32768 masks both
+            out_ovr = barrier_input_raster(
+                _ctx(
+                    root / "s_ovr",
+                    {
+                        "file_path": str(ext),
+                        "mask_zero_collars": "always",
+                        "nodata_override": "-32768",
+                    },
+                )
+            )
+            got_ovr = _read_result(out_ovr["file"])
+            self.assertEqual(float(got_ovr[0, 0]), float(FOREIGN_TAG))
+            self.assertEqual(float(got_ovr[1, 0]), float(FOREIGN_TAG))
+            self.assertEqual(float(got_ovr[5, 5]), 1500.0)
+
+
 if __name__ == "__main__":
     unittest.main()

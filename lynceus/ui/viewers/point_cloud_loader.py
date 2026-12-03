@@ -1,0 +1,1048 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
+"""Point-cloud data loader, preview cache, downsampling, and pure cloud math."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+from pathlib import Path
+
+import laspy
+import numpy as np
+
+from lynceus.plugins.locale import t
+from lynceus.ui.viewers.palette import elevation_colors
+
+DISPLAY_POINT_BUDGET = 1_500_000
+MIN_DISPLAY_POINT_BUDGET = 750_000
+MAX_DISPLAY_POINT_BUDGET = 100_000_000
+POINT_MEMORY_ESTIMATE = 88  # retained arrays, upload preparation, and VBO allowance
+VIEWER_CHUNK = 1_000_000
+
+BACKGROUND = (0.043, 0.059, 0.102)  # #0b0f1a
+SINGLE_COLOR = (0.49, 0.62, 0.83)  # #7d9fd4
+GRID_COLOR = (0.18, 0.23, 0.31)  # #2f3a4f
+
+# ASPRS LAS class names for the classification legend (catalog keys).
+CLASS_NAMES = (
+    "Created",             # 0 never classified
+    "Unclassified",        # 1
+    "Ground",              # 2
+    "Low vegetation",      # 3
+    "Medium vegetation",   # 4
+    "High vegetation",     # 5
+    "Building",            # 6
+    "Low point",           # 7 noise
+    "Model key-point",     # 8
+    "Water",               # 9
+    "Rail",                # 10
+    "Road surface",        # 11
+    "Overlap",             # 12
+    "Wire guard",          # 13
+    "Wire conductor",      # 14
+    "Transmission tower",  # 15
+    "Wire connector",      # 16
+    "Bridge deck",         # 17
+    "High noise",          # 18
+)
+
+CLASS_COLORS = np.array(
+    [
+        (0.60, 0.60, 0.62),  # 0 created / never classified
+        (0.82, 0.82, 0.85),  # 1 unclassified
+        (0.76, 0.60, 0.42),  # 2 ground
+        (0.66, 0.85, 0.31),  # 3 low vegetation
+        (0.31, 0.77, 0.42),  # 4 medium vegetation
+        (0.09, 0.61, 0.35),  # 5 high vegetation
+        (0.89, 0.36, 0.36),  # 6 building
+        (0.98, 0.55, 0.12),  # 7 low noise
+        (0.95, 0.82, 0.20),  # 8 model key point
+        (0.25, 0.61, 0.94),  # 9 water
+        (0.55, 0.35, 0.20),  # 10 rail
+        (0.70, 0.25, 0.75),  # 11 road surface
+        (0.80, 0.45, 0.15),  # 12 overlap
+        (0.85, 0.15, 0.55),  # 13 wire guard
+        (0.75, 0.75, 0.20),  # 14 wire conductor
+        (0.95, 0.20, 0.65),  # 15 transmission tower
+        (0.45, 0.45, 0.50),  # 16 wire connector
+        (0.85, 0.15, 0.15),  # 17 bridge deck
+        (0.98, 0.05, 0.05),  # 18 high noise
+    ],
+    dtype=np.float32,
+)
+_CLASS_COLOR_LUT = np.full((256, 3), (0.65, 0.65, 0.65), dtype=np.float32)
+_CLASS_COLOR_LUT[: len(CLASS_COLORS)] = CLASS_COLORS
+
+
+def _pc3d_attr(name: str, default):
+    """Resolve an attribute through ``point_cloud_3d`` when loaded (test-patch safe)."""
+    mod = sys.modules.get("lynceus.ui.viewers.point_cloud_3d")
+    if mod is not None and hasattr(mod, name):
+        return getattr(mod, name)
+    return default
+
+
+def legend_entries(classes: np.ndarray | None) -> list[tuple[int, str, tuple]]:
+    """Legend rows for the ASPRS classes present: ``(code, name, rgb)``.
+
+    Pure helper (unit-tested): unknown codes fall back to ``Class {n}``
+    grey so future LAS classes never break the legend.
+    """
+    if classes is None:
+        return []
+    rows = []
+    for code in sorted({int(c) for c in np.unique(classes)}):
+        if 0 <= code < len(CLASS_NAMES):
+            name = CLASS_NAMES[code]
+        else:
+            name = f"Class {code}"
+        safe = max(0, min(255, code))
+        rgb = tuple(float(v) for v in _CLASS_COLOR_LUT[safe])
+        rows.append((code, name, rgb))
+    return rows
+
+
+def elevation_labels(z_min: float, z_max: float) -> tuple[str, str, str, str]:
+    """Legend texts for a z-range: ``(max, mid, min, range)`` (pure)."""
+    mid = (z_min + z_max) / 2.0
+    return (
+        f"{z_max:.2f} m",
+        f"{mid:.2f} m",
+        f"{z_min:.2f} m",
+        f"{t('Range')} {z_max - z_min:.2f} m",
+    )
+
+
+def classification_colors(classes: np.ndarray) -> np.ndarray:
+    """Map LAS classes to the stable ASPRS colors (vectorized)."""
+    codes = np.clip(np.asarray(classes).astype(np.int64), 0, 255)
+    return np.array(_CLASS_COLOR_LUT[codes], dtype=np.float32, copy=True)
+
+
+def class_display_name(code: int) -> str:
+    """Readable ASPRS class label for a code (unknown codes stay generic)."""
+    code = int(code)
+    if 0 <= code < len(CLASS_NAMES):
+        return CLASS_NAMES[code]
+    return f"Class {code}"
+
+
+def scene_stats(positions: np.ndarray, classes: np.ndarray | None = None) -> dict:
+    """Summary of the loaded cloud (pure, unit-tested).
+
+    Count always; z min/max/mean/span and XY footprint/area/density when
+    there are points; dominant class, share, and per-class counts when
+    classification is available. Kept independent of Qt so the chip text
+    is testable without a GL context.
+    """
+    count = int(positions.shape[0]) if positions is not None else 0
+    stats: dict = {"count": count}
+    if count:
+        x = np.asarray(positions[:, 0], dtype=np.float64)
+        y = np.asarray(positions[:, 1], dtype=np.float64)
+        z = np.asarray(positions[:, 2], dtype=np.float64)
+        z_min = float(z.min())
+        z_max = float(z.max())
+        x_span = float(x.max() - x.min())
+        y_span = float(y.max() - y.min())
+        area_m2 = x_span * y_span
+        stats["z_min"] = z_min
+        stats["z_max"] = z_max
+        stats["z_mean"] = float(z.mean())
+        stats["z_span"] = z_max - z_min
+        stats["x_span"] = x_span
+        stats["y_span"] = y_span
+        stats["area_ha"] = area_m2 / 10_000.0
+        stats["density_pts_m2"] = (count / area_m2) if area_m2 > 0.0 else 0.0
+    if classes is not None and count:
+        codes, counts = np.unique(np.asarray(classes), return_counts=True)
+        best = int(np.argmax(counts))
+        stats["dominant_class"] = int(codes[best])
+        stats["dominant_share"] = float(counts[best]) / count
+        stats["class_counts"] = {
+            int(c): int(n) for c, n in zip(codes, counts, strict=True)
+        }
+    return stats
+
+
+def stats_chip_lines(stats: dict, class_name: str | None = None) -> list[str]:
+    """Lines for the floating 3D stats chip (pure, translated labels)."""
+    count = int(stats.get("count", 0))
+    density = float(stats.get("density_pts_m2", 0.0))
+    if density > 0.0:
+        lines = [f"{count:,} pts · {density:.1f} pts/m²"]
+    else:
+        lines = [f"{count:,} pts"]
+    if "z_min" in stats:
+        dz = stats.get("z_span", stats["z_max"] - stats["z_min"])
+        lines.append(
+            t("z {a} – {b} m (Δ{dz} m) · mean {c} m").format(
+                a=f"{stats['z_min']:.2f}",
+                b=f"{stats['z_max']:.2f}",
+                dz=f"{dz:.2f}",
+                c=f"{stats['z_mean']:.2f}",
+            )
+        )
+    if "dominant_class" in stats:
+        name = class_name or t(class_display_name(stats["dominant_class"]))
+        lines.append(
+            t("Dominant: {name} ({pct}%)").format(
+                name=name, pct=f"{100.0 * stats['dominant_share']:.1f}"
+            )
+        )
+    if stats.get("x_span", 0.0) > 0.0 and stats.get("y_span", 0.0) > 0.0:
+        lines.append(
+            t("{dx} × {dy} m ({ha} ha)").format(
+                dx=f"{stats['x_span']:.0f}",
+                dy=f"{stats['y_span']:.0f}",
+                ha=f"{stats.get('area_ha', 0.0):.2f}",
+            )
+        )
+    return lines
+
+
+CROSS_SECTION_DOTS_MAX = 20_000
+
+
+def cross_section(
+    positions: np.ndarray,
+    classes: np.ndarray | None,
+    axis: str,
+    center: float,
+    half_width: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Slice the cloud with a vertical band (pure).
+
+    ``axis == "x"`` cuts at an x position and the profile runs along y;
+    ``axis == "y"`` does the mirror. Returns ``(along, z, classes)`` for the
+    points inside the band. Kept Qt-free so the geometry is unit-tested.
+    """
+    if positions is None or len(positions) == 0:
+        return np.array([]), np.array([]), None
+    x = positions[:, 0]
+    y = positions[:, 1]
+    across = x if axis == "x" else y
+    along = y if axis == "x" else x
+    keep = np.abs(across - center) <= half_width
+    if not keep.any():
+        return np.array([]), np.array([]), None
+    sliced = None
+    if classes is not None:
+        sliced = np.asarray(classes)[keep]
+    return along[keep], positions[:, 2][keep], sliced
+
+
+def section_extent(positions: np.ndarray) -> tuple[float, float, float, float]:
+    """Cloud bounds as ``(x_min, x_max, y_min, y_max)`` (pure)."""
+    if positions is None or len(positions) == 0:
+        return (0.0, 0.0, 0.0, 0.0)
+    x = positions[:, 0]
+    y = positions[:, 1]
+    return (float(x.min()), float(x.max()), float(y.min()), float(y.max()))
+
+
+def cross_section_stats(along: np.ndarray, z: np.ndarray) -> dict:
+    """Summary of a section: count, along-span and z range (pure)."""
+    count = int(along.size)
+    stats = {"count": count}
+    if count:
+        stats["span"] = float(along.max() - along.min())
+        stats["z_min"] = float(z.min())
+        stats["z_max"] = float(z.max())
+        stats["z_mean"] = float(z.mean())
+    return stats
+
+
+INTEGRATED_AUTO_POINT_CAP = 6_000_000
+
+_detected_gpu_class: str | None = None
+
+
+def classify_gpu(vendor: str, renderer: str) -> str:
+    """Bucket a GL renderer: discrete/integrated/software/unknown.
+
+    Heuristic from the renderer string (documented approximation, unit
+    tested): unknown renderers are never punished (treated as discrete).
+    """
+    text = f"{vendor or ''} {renderer or ''}".lower()
+    if any(mark in text for mark in (
+            "llvmpipe", "swiftshader", "softpipe", "software")):
+        return "software"
+    if "arc" in text:
+        return "discrete"  # Intel Arc dGPUs report an Intel vendor
+    if any(mark in text for mark in (
+            "intel", "mali", "adreno", "videocore", "apple",
+            "radeon graphics", " vega", "vega ")):
+        return "integrated"
+    if any(mark in text for mark in ("nvidia", "geforce", "quadro",
+                                     "radeon rx", "radeon pro", "tesla")):
+        return "discrete"
+    return "unknown"
+
+
+def note_gpu_renderer(vendor, renderer) -> None:
+    """Cache the machine GPU class from a live GL context (first wins)."""
+    global _detected_gpu_class
+    if _pc3d_attr("_detected_gpu_class", _detected_gpu_class) is not None:
+        return
+    try:
+        def text(value) -> str:
+            if isinstance(value, bytes):
+                return value.decode("utf-8", errors="replace")
+            return str(value or "")
+        detected = classify_gpu(text(vendor), text(renderer))
+        _detected_gpu_class = detected
+        mod = sys.modules.get("lynceus.ui.viewers.point_cloud_3d")
+        if mod is not None:
+            mod._detected_gpu_class = detected
+    except (AttributeError, TypeError, ValueError):
+        pass
+
+
+def _auto_point_budget(available_bytes: int, gpu_class: str | None) -> int:
+    """Auto point budget: 10% of available RAM, GPU-aware (pure)."""
+    try:
+        adaptive = int(int(available_bytes) * 0.10 / POINT_MEMORY_ESTIMATE)
+    except (TypeError, ValueError, OverflowError):
+        return DISPLAY_POINT_BUDGET
+    if gpu_class in ("integrated", "software"):
+        adaptive = min(adaptive, INTEGRATED_AUTO_POINT_CAP)
+    return max(MIN_DISPLAY_POINT_BUDGET,
+               min(MAX_DISPLAY_POINT_BUDGET, adaptive))
+
+
+PREVIEW_CACHE_VERSION = 1
+PREVIEW_CACHE_KEEP = 5
+
+
+def preview_cache_dir(root=None) -> Path:
+    """Local (non-roaming) dir for decimated preview clouds."""
+    from lynceus.plugins.store import local_data_root
+
+    override = root if root is not None else os.environ.get(
+        "LYNCEUS_PREVIEW_CACHE_DIR")
+    base = Path(override) if override else local_data_root()
+    return base / "previews"
+
+
+def preview_fingerprint(path: str) -> str | None:
+    """Short identity of a source file (path, size, mtime)."""
+    try:
+        info = Path(path).stat()
+    except OSError:
+        return None
+    raw = f"{path}|{info.st_size}|{info.st_mtime_ns}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def preview_cache_name(fingerprint: str, budget: int) -> str:
+    return f"preview_{fingerprint}_{int(budget)}.npz"
+
+
+def _prune_preview_cache(directory: Path, keep: int = PREVIEW_CACHE_KEEP,
+                         fingerprint: str | None = None) -> None:
+    """Keep the newest entries (optionally only one file's lineage)."""
+    try:
+        entries = sorted(directory.glob("preview_*.npz"),
+                         key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return
+    if fingerprint is not None:
+        entries = [p for p in entries if f"_{fingerprint}_" not in p.name]
+    for stale in entries[keep:]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+
+
+def save_preview_cache(directory: Path, fingerprint: str, budget: int,
+                       positions: np.ndarray, rgb: np.ndarray | None,
+                       classes: np.ndarray | None,
+                       origin: np.ndarray) -> Path | None:
+    """Persist a loader-result preview (atomic tmp+rename, then prune)."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / preview_cache_name(fingerprint, budget)
+        tmp = target.with_suffix(".tmp")
+        payload = {
+            "positions": np.ascontiguousarray(positions, dtype=np.float32),
+            "origin": np.ascontiguousarray(origin, dtype=np.float64),
+            "budget": np.array([int(budget),
+                                1 if rgb is not None else 0,
+                                1 if classes is not None else 0],
+                               dtype=np.int64),
+        }
+        if rgb is not None:
+            payload["rgb"] = np.ascontiguousarray(rgb, dtype=np.float32)
+        if classes is not None:
+            payload["classes"] = np.ascontiguousarray(classes, dtype=np.uint8)
+        with tmp.open("wb") as handle:
+            np.savez(handle, **payload)
+        tmp.replace(target)
+        _prune_preview_cache(directory)
+        return target
+    except (OSError, ValueError):
+        return None
+
+
+def load_preview_cache(path: Path) -> tuple | None:
+    """Read a cached preview; None when missing or unreadable."""
+    try:
+        with np.load(path, allow_pickle=False) as stored:
+            positions = np.asarray(stored["positions"], dtype=np.float32)
+            origin = np.asarray(stored["origin"], dtype=np.float64)
+            budget, has_rgb, has_classes = (
+                int(v) for v in stored["budget"])
+            rgb = (np.asarray(stored["rgb"], dtype=np.float32)
+                   if has_rgb and "rgb" in stored else None)
+            classes = (np.asarray(stored["classes"], dtype=np.uint8)
+                       if has_classes and "classes" in stored else None)
+    except (OSError, ValueError, KeyError):
+        return None
+    if positions.ndim != 2 or positions.shape[1] != 3:
+        return None
+    count = positions.shape[0]
+    if ((rgb is not None and rgb.shape[0] != count)
+            or (classes is not None and classes.shape[0] != count)):
+        return None
+    return positions, rgb, classes, origin, int(budget)
+
+
+def find_cached_preview(directory: Path, fingerprint: str,
+                        budget: int) -> tuple[Path, int] | None:
+    """Smallest cached budget of this file covering the request."""
+    try:
+        options = []
+        for path in directory.glob(f"preview_{fingerprint}_*.npz"):
+            try:
+                stored = int(path.stem.rsplit("_", 1)[1])
+            except (ValueError, IndexError):
+                continue
+            if stored >= budget:
+                options.append((stored, path))
+    except OSError:
+        return None
+    if not options:
+        return None
+    options.sort()
+    return options[0][1], options[0][0]
+
+
+def reservoir_downsample(positions: np.ndarray, rgb: np.ndarray | None,
+                         classes: np.ndarray | None, cap: int,
+                         seed: int) -> tuple:
+    """Uniform subsample of resident arrays (deterministic by seed)."""
+    count = positions.shape[0]
+    if count <= cap or cap <= 0:
+        return positions, rgb, classes
+    scores = np.random.default_rng(seed).random(count)
+    pick = np.argpartition(scores, cap - 1)[:cap]
+    return (positions[pick],
+            rgb[pick] if rgb is not None else None,
+            classes[pick] if classes is not None else None)
+
+
+def _settings_point_budget() -> int | None:
+    """Preferences point budget (explicit preset) or None for auto."""
+    try:
+        from PySide6.QtCore import QSettings
+
+        from lynceus.ui.settings_keys import (
+            DISPLAY_BUDGET_DEFAULT,
+            DISPLAY_BUDGET_KEY,
+            SETTINGS_APP,
+            SETTINGS_ORG,
+        )
+
+        raw = QSettings(SETTINGS_ORG, SETTINGS_APP).value(
+            DISPLAY_BUDGET_KEY, DISPLAY_BUDGET_DEFAULT
+        )
+        if raw is None or str(raw).strip().lower() == "auto":
+            return None
+        return max(
+            MIN_DISPLAY_POINT_BUDGET,
+            min(MAX_DISPLAY_POINT_BUDGET, int(raw)),
+        )
+    except (TypeError, ValueError, RuntimeError, OSError):
+        return None
+
+
+def safe_display_point_budget() -> int:
+    """Choose a point budget from current system memory with hard safety bounds."""
+    from lynceus.processing.hardware import available_memory_bytes
+
+    try:
+        settings_fn = _pc3d_attr("_settings_point_budget", _settings_point_budget)
+        preset = settings_fn()
+        if preset is not None:
+            return preset
+        override = os.environ.get("LYNCEUS_VIEWER_POINT_BUDGET", "").strip()
+        if override:
+            return max(
+                MIN_DISPLAY_POINT_BUDGET,
+                min(MAX_DISPLAY_POINT_BUDGET, int(override)),
+            )
+        available = available_memory_bytes()
+        if not available:
+            return DISPLAY_POINT_BUDGET
+        gpu_class = _pc3d_attr("_detected_gpu_class", _detected_gpu_class)
+        auto_fn = _pc3d_attr("_auto_point_budget", _auto_point_budget)
+        return auto_fn(available, gpu_class)
+    except (TypeError, ValueError, OSError):
+        return DISPLAY_POINT_BUDGET
+
+
+def _localize_coordinates(
+    x: np.ndarray,
+    y: np.ndarray,
+    z: np.ndarray,
+    origin: np.ndarray,
+) -> np.ndarray:
+    """Rebase projected coordinates before float32 conversion for OpenGL."""
+    return np.column_stack((x - origin[0], y - origin[1], z - origin[2])).astype(
+        np.float32, copy=False
+    )
+
+
+def _bounded_sample_merge(
+    current: tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None] | None,
+    scores: np.ndarray,
+    positions: np.ndarray,
+    rgb: np.ndarray | None,
+    classes: np.ndarray | None,
+    limit: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Keep only the lowest deterministic random priorities seen so far."""
+    if current is not None and current[0].size >= limit:
+        candidate_mask = scores < current[0].max()
+        if not np.any(candidate_mask):
+            return current
+        scores = scores[candidate_mask]
+        positions = positions[candidate_mask]
+        if rgb is not None:
+            rgb = rgb[candidate_mask]
+        if classes is not None:
+            classes = classes[candidate_mask]
+
+    if current is None:
+        merged = (scores, positions, rgb, classes)
+    else:
+        old_scores, old_positions, old_rgb, old_classes = current
+        merged = (
+            np.concatenate((old_scores, scores)),
+            np.concatenate((old_positions, positions)),
+            np.concatenate((old_rgb, rgb)) if old_rgb is not None else None,
+            np.concatenate((old_classes, classes)) if old_classes is not None else None,
+        )
+
+    if merged[0].size <= limit:
+        return merged
+    selected = np.argpartition(merged[0], limit - 1)[:limit]
+    return tuple(values[selected] if values is not None else None for values in merged)
+
+
+def _interleaved_points(
+    positions: np.ndarray,
+    rgb: np.ndarray | None,
+    classes: np.ndarray | None,
+    color_mode: str,
+) -> np.ndarray:
+    """Pack positions + colors for one VBO upload (single allocation).
+
+    Every color source is float32, so filling the halves in place is
+    value-identical to the old hstack-then-astype while skipping a full
+    extra buffer and pass (2.4 GB at 100M points).
+    """
+    count = positions.shape[0]
+    out = np.empty((count, 6), dtype=np.float32)
+    out[:, :3] = positions
+    if color_mode == "rgb" and rgb is not None:
+        out[:, 3:] = rgb
+    elif color_mode == "classification" and classes is not None:
+        out[:, 3:] = classification_colors(classes)
+    elif color_mode == "elevation":
+        out[:, 3:] = elevation_colors(positions[:, 2])
+    else:
+        out[:, 3:] = np.asarray(SINGLE_COLOR, dtype=np.float32)
+    return out
+
+
+def filter_points_by_class(
+    positions: np.ndarray,
+    rgb: np.ndarray | None,
+    classes: np.ndarray | None,
+    active_codes: frozenset[int] | None,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Keep only points whose LAS class is in ``active_codes`` (pure).
+
+    ``None`` means no filter. The returned arrays are boolean-mask copies,
+    so callers can re-upload a smaller VBO without touching the source.
+    """
+    if active_codes is None or classes is None:
+        return positions, rgb, classes
+    codes = np.fromiter(active_codes, dtype=np.int64)
+    mask = np.isin(classes, codes) if codes.size else np.zeros(
+        classes.shape[0], dtype=bool
+    )
+    if mask.all():
+        return positions, rgb, classes
+    return (
+        positions[mask],
+        None if rgb is None else rgb[mask],
+        classes[mask],
+    )
+
+
+def _shuffled_order(count: int) -> np.ndarray:
+    """Deterministic draw order for density subsampling (built lazily).
+
+    The eager arange+shuffle cost ~400 MB + seconds at 100M points, yet
+    density 100 (the default) never reads it.
+    """
+    order = np.arange(count, dtype=np.int32)
+    np.random.default_rng(0).shuffle(order)
+    return order
+
+
+class _PointCloudLoader:
+    def __init__(self, tiles: list[dict], on_progress=None):
+        self._tiles = tiles
+        self._on_progress = on_progress
+        self._progress_done = 0
+        self._progress_total = 0
+
+    def _account(self, count: int) -> None:
+        """Determinate progress: decoded points vs header total."""
+        callback = self._on_progress
+        if callback is None or self._progress_total <= 0:
+            return
+        self._progress_done += max(0, int(count))
+        try:
+            callback(min(self._progress_done, self._progress_total),
+                     self._progress_total)
+        except Exception:
+            pass
+
+    def run(self, cancelled):
+        try:
+            budget_fn = _pc3d_attr(
+                "safe_display_point_budget", safe_display_point_budget
+            )
+            laspy_mod = _pc3d_attr("laspy", laspy)
+            point_budget = budget_fn()
+            tile_cap = max(1, point_budget // max(1, len(self._tiles)))
+            normalized_tiles = [
+                tile if isinstance(tile, dict) else {"file": tile}
+                for tile in self._tiles
+            ]
+            bounds = []
+            totals = []
+            for tile in normalized_tiles:
+                if cancelled.is_set():
+                    return None
+                path = tile.get("file")
+                if not path:
+                    continue
+                with laspy_mod.open(path) as reader:
+                    bounds.append(
+                        (
+                            np.asarray(reader.header.mins, dtype=np.float64),
+                            np.asarray(reader.header.maxs, dtype=np.float64),
+                        )
+                    )
+                    totals.append(
+                        int(getattr(reader.header, "point_count", 0) or 0))
+            if not bounds:
+                return None
+            self._progress_total = sum(totals)
+            self._progress_done = 0
+            origin = (
+                np.min([item[0] for item in bounds], axis=0)
+                + np.max([item[1] for item in bounds], axis=0)
+            ) / 2.0
+            cached = self._try_preview_cache(
+                normalized_tiles, point_budget, origin, cancelled)
+            if cached is not None:
+                return cached
+
+            pos_parts: list[np.ndarray] = []
+            rgb_parts: list[np.ndarray | None] = []
+            class_parts: list[np.ndarray | None] = []
+            has_rgb = False
+            has_classes = False
+            for tile in normalized_tiles:
+                if cancelled.is_set():
+                    return None
+                tile_pos, tile_rgb, tile_classes, tile_has_rgb, tile_has_classes = (
+                    self._load_tile(tile, tile_cap, origin, cancelled)
+                )
+                if tile_pos is not None:
+                    pos_parts.append(tile_pos)
+                    rgb_parts.append(tile_rgb)
+                    class_parts.append(tile_classes)
+                    has_rgb |= tile_has_rgb
+                    has_classes |= tile_has_classes
+
+            if not pos_parts:
+                return None
+
+            positions = np.concatenate(pos_parts)
+            rgb = (
+                np.concatenate(
+                    [
+                        part
+                        if part is not None
+                        else np.tile(
+                            np.array(SINGLE_COLOR, dtype=np.float32),
+                            (pos_parts[index].shape[0], 1),
+                        )
+                        for index, part in enumerate(rgb_parts)
+                    ]
+                )
+                if has_rgb
+                else None
+            )
+            classes = (
+                np.concatenate(
+                    [
+                        part
+                        if part is not None
+                        else np.full(pos_parts[index].shape[0], 255, dtype=np.uint8)
+                        for index, part in enumerate(class_parts)
+                    ]
+                )
+                if has_classes
+                else None
+            )
+            self._save_preview_cache(
+                normalized_tiles, point_budget, origin, cancelled,
+                positions, rgb, classes)
+            return positions, rgb, classes, None
+        except MemoryError as exc:
+            raise RuntimeError("Not enough memory to load the point cloud") from exc
+        except Exception as exc:
+            raise RuntimeError(f"Error loading point cloud: {exc}") from exc
+
+    @staticmethod
+    def _cacheable_single_file(tiles) -> str | None:
+        """Source path when the payload is one plain file (else None)."""
+        if len(tiles) != 1:
+            return None
+        tile = tiles[0]
+        if not isinstance(tile, dict):
+            return None
+        if tile.get("crop_core", False):
+            return None
+        path = tile.get("file")
+        return path if path else None
+
+    def _try_preview_cache(self, tiles, budget: int, origin,
+                           cancelled):
+        """Instant uniform sample: exact hit, or downsample of a larger one.
+
+        Misses (and multi-file payloads) fall through to the full decode;
+        the winner is persisted afterwards by ``_save_preview_cache``.
+        """
+        path = self._cacheable_single_file(tiles)
+        if path is None or cancelled.is_set():
+            return None
+        fp_fn = _pc3d_attr("preview_fingerprint", preview_fingerprint)
+        dir_fn = _pc3d_attr("preview_cache_dir", preview_cache_dir)
+        find_fn = _pc3d_attr("find_cached_preview", find_cached_preview)
+        load_fn = _pc3d_attr("load_preview_cache", load_preview_cache)
+        downsample_fn = _pc3d_attr("reservoir_downsample", reservoir_downsample)
+
+        fingerprint = fp_fn(path)
+        if fingerprint is None:
+            return None
+        try:
+            directory = dir_fn()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return None
+        found = find_fn(directory, fingerprint, budget)
+        if found is None:
+            return None
+        cached_path, _stored_budget = found
+        stored = load_fn(cached_path)
+        if stored is None:
+            return None
+        positions, rgb, classes, _origin, _stored = stored
+        if positions.shape[0] > budget:
+            seed = int.from_bytes(
+                bytes.fromhex(fingerprint), "little") % (2 ** 31)
+            positions, rgb, classes = downsample_fn(
+                positions, rgb, classes, budget, seed)
+        self._progress_done = self._progress_total
+        if self._on_progress is not None and self._progress_total > 0:
+            try:
+                self._on_progress(self._progress_total, self._progress_total)
+            except Exception:
+                pass
+        return positions, rgb, classes, None
+
+    def _save_preview_cache(self, tiles, budget: int, origin,
+                            cancelled, positions, rgb, classes) -> None:
+        """Persist this uniform sample for instant future loads."""
+        if cancelled.is_set():
+            return
+        path = self._cacheable_single_file(tiles)
+        if path is None:
+            return
+        fp_fn = _pc3d_attr("preview_fingerprint", preview_fingerprint)
+        dir_fn = _pc3d_attr("preview_cache_dir", preview_cache_dir)
+        save_fn = _pc3d_attr("save_preview_cache", save_preview_cache)
+
+        fingerprint = fp_fn(path)
+        if fingerprint is None:
+            return
+        try:
+            directory = dir_fn()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return
+        save_fn(directory, fingerprint, budget, positions, rgb,
+                classes, origin)
+
+    def _load_tile(
+        self, tile: dict, tile_cap: int, origin: np.ndarray, cancelled
+    ):
+        path = tile.get("file")
+        if not path:
+            return None, None, None, False, False
+        has_core = tile.get("crop_core", False) and all(
+            key in tile
+            for key in ("core_x_min", "core_y_min", "core_x_max", "core_y_max")
+        )
+        laspy_mod = _pc3d_attr("laspy", laspy)
+        with laspy_mod.open(
+            path, laz_backend=laspy_mod.LazBackend.LazrsParallel
+        ) as reader:
+            header = reader.header
+            dimensions = set(header.point_format.dimension_names)
+            has_rgb = {"red", "green", "blue"}.issubset(dimensions)
+            has_classes = "classification" in dimensions
+            file_mins = np.asarray(header.mins, dtype=np.float64)
+            file_maxs = np.asarray(header.maxs, dtype=np.float64)
+            is_copc = any(
+                str(getattr(vlr, "user_id", "")).strip("\x00").lower() == "copc"
+                and getattr(vlr, "record_id", None) == 1
+                for vlr in (*(header.vlrs or ()), *(header.evlrs or ()))
+            )
+            total = int(getattr(header, "point_count", 0) or 0)
+            if is_copc:
+                return self._load_copc_tile(
+                    tile, tile_cap, origin, cancelled, header, file_mins,
+                    file_maxs, has_rgb, has_classes, has_core,
+                )
+            return self._load_plain_tile(
+                reader, tile, tile_cap, total, origin, cancelled,
+                has_rgb, has_classes, has_core,
+            )
+
+    def _load_copc_tile(
+        self, tile, tile_cap, origin, cancelled, header, file_mins,
+        file_maxs, has_rgb, has_classes, has_core,
+    ):
+        """COPC resolution query (own reader); falls back to plain scan."""
+        path = tile.get("file")
+        seed = int.from_bytes(
+            hashlib.sha1(path.encode("utf-8")).digest()[:8], "little"
+        )
+        rng = np.random.default_rng(seed)
+        sample = None
+
+        def consume(points) -> None:
+            nonlocal sample
+            if cancelled.is_set():
+                return
+            x = np.asarray(points.x)
+            y = np.asarray(points.y)
+            z = np.asarray(points.z)
+            self._account(int(x.size))
+            if has_core:
+                mask = (
+                    (x >= tile["core_x_min"])
+                    & (x < tile["core_x_max"])
+                    & (y >= tile["core_y_min"])
+                    & (y < tile["core_y_max"])
+                )
+                x, y, z = x[mask], y[mask], z[mask]
+            if not x.size:
+                return
+            positions = _localize_coordinates(x, y, z, origin)
+            rgb = None
+            if has_rgb:
+                channels = [
+                    np.asarray(getattr(points, channel), dtype=np.float32)
+                    for channel in ("red", "green", "blue")
+                ]
+                if has_core:
+                    channels = [channel[mask] for channel in channels]
+                scale = (
+                    255.0
+                    if max(float(channel.max()) for channel in channels) <= 255
+                    else 65535.0
+                )
+                rgb = np.column_stack(channels).astype(np.float32, copy=False) / scale
+            classes = (
+                np.asarray(points.classification, dtype=np.uint8)
+                if has_classes
+                else None
+            )
+            if has_core and classes is not None:
+                classes = classes[mask]
+            scores = rng.random(positions.shape[0])
+            sample = _bounded_sample_merge(
+                sample, scores, positions, rgb, classes, tile_cap
+            )
+
+        laspy_mod = _pc3d_attr("laspy", laspy)
+        queried = False
+        try:
+            copc = getattr(laspy_mod, "copc", None)
+            if copc is None:
+                from laspy import copc
+
+            query_mins = file_mins.copy()
+            query_maxs = file_maxs.copy()
+            if has_core:
+                query_mins[:2] = (tile["core_x_min"], tile["core_y_min"])
+                query_maxs[:2] = (tile["core_x_max"], tile["core_y_max"])
+            extent = np.maximum(query_maxs - query_mins, 1e-6)
+            resolution = max(
+                float(np.cbrt(np.prod(extent) / tile_cap)), 1e-3
+            )
+            copc_reader = getattr(copc, "CopcReader", None)
+            open_reader = getattr(copc_reader, "open", None)
+            bounds_type = getattr(copc, "Bounds", None)
+            if callable(open_reader) and bounds_type is not None:
+                with open_reader(path) as copc_reader:
+                    query = getattr(copc_reader, "query", None)
+                    if callable(query):
+                        points = query(
+                            bounds=bounds_type(query_mins, query_maxs),
+                            resolution=resolution,
+                        )
+                        consume(points)
+                        queried = True
+        except MemoryError:
+            raise
+        except Exception:
+            queried = False
+
+        if not queried:
+            with laspy_mod.open(
+                path, laz_backend=laspy_mod.LazBackend.LazrsParallel
+            ) as reader:
+                total = int(getattr(reader.header, "point_count", 0) or 0)
+                self._consume_chunks(
+                    reader, tile, tile_cap, total,
+                    origin, cancelled, has_rgb, has_classes, has_core,
+                    consume,
+                )
+        if sample is None:
+            return None, None, None, has_rgb, has_classes
+        _, positions, rgb, classes = sample
+        return positions, rgb, classes, has_rgb, has_classes
+
+    def _load_plain_tile(
+        self, reader, tile, tile_cap, total, origin, cancelled,
+        has_rgb, has_classes, has_core,
+    ):
+        """Single-open chunk scan with a uniform reservoir past the cap."""
+        seed = int.from_bytes(
+            hashlib.sha1(tile.get("file", "").encode("utf-8")).digest()[:8],
+            "little",
+        )
+        rng = np.random.default_rng(seed)
+        sample = None
+        # Fast path: the header count fits the cap, so every point is kept
+        # and the reservoir (scores + repeated argpartition/concatenates,
+        # quadratic over chunks) is pure overhead.
+        exact = 0 < total <= tile_cap
+        pos_list: list[np.ndarray] = []
+        rgb_list: list[np.ndarray] = []
+        cls_list: list[np.ndarray] = []
+
+        def consume(points) -> None:
+            nonlocal sample
+            if cancelled.is_set():
+                return
+            x = np.asarray(points.x)
+            y = np.asarray(points.y)
+            z = np.asarray(points.z)
+            self._account(int(x.size))
+            if has_core:
+                mask = (
+                    (x >= tile["core_x_min"])
+                    & (x < tile["core_x_max"])
+                    & (y >= tile["core_y_min"])
+                    & (y < tile["core_y_max"])
+                )
+                x, y, z = x[mask], y[mask], z[mask]
+            if not x.size:
+                return
+            positions = _localize_coordinates(x, y, z, origin)
+            rgb = None
+            if has_rgb:
+                channels = [
+                    np.asarray(getattr(points, channel), dtype=np.float32)
+                    for channel in ("red", "green", "blue")
+                ]
+                if has_core:
+                    channels = [channel[mask] for channel in channels]
+                scale = (
+                    255.0
+                    if max(float(channel.max()) for channel in channels) <= 255
+                    else 65535.0
+                )
+                rgb = np.column_stack(channels).astype(np.float32, copy=False) / scale
+            classes = (
+                np.asarray(points.classification, dtype=np.uint8)
+                if has_classes
+                else None
+            )
+            if has_core and classes is not None:
+                classes = classes[mask]
+            if exact:
+                pos_list.append(positions)
+                if rgb is not None:
+                    rgb_list.append(rgb)
+                if classes is not None:
+                    cls_list.append(classes)
+                return
+            scores = rng.random(positions.shape[0])
+            sample = _bounded_sample_merge(
+                sample, scores, positions, rgb, classes, tile_cap
+            )
+
+        self._consume_chunks(
+            reader, tile, tile_cap, total, origin, cancelled, has_rgb,
+            has_classes, has_core, consume,
+        )
+        if exact:
+            if not pos_list:
+                return None, None, None, has_rgb, has_classes
+            return (
+                np.concatenate(pos_list),
+                np.concatenate(rgb_list) if has_rgb else None,
+                np.concatenate(cls_list) if has_classes else None,
+                has_rgb,
+                has_classes,
+            )
+        if sample is None:
+            return None, None, None, has_rgb, has_classes
+        _, positions, rgb, classes = sample
+        return positions, rgb, classes, has_rgb, has_classes
+
+    @staticmethod
+    def _consume_chunks(reader, tile, tile_cap, total, origin, cancelled,
+                        has_rgb, has_classes, has_core, consume) -> None:
+        """Plain sequential scan (single open, shared by all paths)."""
+        chunk_size = _pc3d_attr("VIEWER_CHUNK", VIEWER_CHUNK)
+        for chunk in reader.chunk_iterator(chunk_size):
+            if cancelled.is_set():
+                return
+            consume(chunk)

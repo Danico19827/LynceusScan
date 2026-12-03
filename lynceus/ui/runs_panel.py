@@ -10,26 +10,26 @@ cache directories are excluded.
 
 from __future__ import annotations
 
+import json as json
 import logging
-import json
 import os
-import shutil
-import stat
-import subprocess
-import sys
+import shutil as shutil
+import stat as stat
+import subprocess as subprocess
+import sys as sys
 import threading
 from pathlib import Path
-from typing import Callable, Optional
+from collections.abc import Callable
 
-from PySide6.QtCore import QObject, QSettings, Qt, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtCore import QObject, QProcess, QSettings, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QProgressDialog,
-    QStyle,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -39,265 +39,51 @@ from PySide6.QtWidgets import (
 
 from lynceus.plugins.locale import t
 from lynceus.processing.controller import resolve_output_root
+from lynceus.ui.branding import THEME_COLORS
 from lynceus.ui.dialogs import (
     ask_yes_no,
     show_critical,
     show_info,
+    show_warning,
+)
+from lynceus.ui.icons import (
+    ICON_BROOM,
+    ICON_FOLDER,
+    ICON_REFRESH,
+    ICON_TRASH,
+    svg_icon,
+)
+from lynceus.ui.theming import theme_changed
+from lynceus.ui.runs_model import (
+    _cache_size_label as _cache_size_label,
+    _collect_sessions_in as _collect_sessions_in,
+    _extract_source_names as _extract_source_names,
+    _format_source_summary as _format_source_summary,
+    _group_origins as _group_origins,
+    _is_session_dir as _is_session_dir,
+    _iter_cache_files as _iter_cache_files,
+    _open_dir as _open_dir,
+    _parse_meta_summary as _parse_meta_summary,
+    _parse_quality_summary as _parse_quality_summary,
+    _purge_cache_dirs as _purge_cache_dirs,
+    _read_json_dict as _read_json_dict,
+    _remove_session_dir as _remove_session_dir,
+    _rmtree_onerror as _rmtree_onerror,
+    _session_badge as _session_badge,
+    _session_children as _session_children,
+    _sessions_in as _sessions_in,
+    _tiles_cache_dirs as _tiles_cache_dirs,
+    _tiles_cache_size as _tiles_cache_size,
+    open_in_file_explorer as open_in_file_explorer,
 )
 from lynceus.ui.settings_keys import (
     OUTPUT_ROOT_KEY,
+    QGIS_EXECUTABLE_KEY,
     SETTINGS_APP,
     SETTINGS_ORG,
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _is_session_dir(path: Path) -> bool:
-    """Match the controller's session-directory discovery rule."""
-    if not (path.is_dir() and path.name and path.name[0].isdigit()):
-        return False
-    # Tiling seeds under cache/ are not sessions.
-    if "cache" in [p.lower() for p in path.parts]:
-        return False
-    # Per-run temp tile dirs hold per-source folders named by hash, which
-    # may start with a digit: never sessions (the sweep deletes them).
-    if any(p.startswith("_tiles_tmp_") for p in path.parts):
-        return False
-    return True
-
-
-def _session_children(session: Path) -> list[Path]:
-    """Child entries of a session, tolerating mid-refresh deletion.
-
-    The end-of-run sweep may remove a session between collection and
-    tree building; vanishing entries yield no children instead of
-    raising (the next refresh converges).
-    """
-    try:
-        return sorted(
-            session.iterdir(),
-            key=lambda p: (p.is_dir(), p.name.lower()),
-        )
-    except OSError:
-        return []
-
-
-def _sessions_in(folder: Path) -> list[Path]:
-    """Session directories below a folder (best-effort, guarded).
-
-    Used to count bulk deletions and to notify the gallery per removed
-    session. Temp tile dirs and unreadable entries are skipped.
-    """
-    found: list[Path] = []
-    stack = [folder]
-    while stack:
-        directory = stack.pop()
-        try:
-            children = sorted(directory.iterdir())
-        except OSError:
-            continue
-        for child in children:
-            try:
-                if not child.is_dir() or child.name.startswith("."):
-                    continue
-                if child.name.startswith("_tiles_tmp_"):
-                    continue
-            except OSError:
-                continue
-            try:
-                if _is_session_dir(child):
-                    found.append(child)
-                else:
-                    stack.append(child)
-            except OSError:
-                continue
-    return found
-
-
-def _rmtree_onerror(func, path, _exc_info) -> None:
-    """rmtree retry for read-only files (Windows refuses them outright).
-
-    Session files may carry the read-only bit (copied permissions,
-    hardlinked reuse); chmod first, then repeat the failed call.
-    """
-    try:
-        os.chmod(path, stat.S_IWRITE)
-    except OSError:
-        pass
-    func(path)
-
-
-def _remove_session_dir(path: Path) -> None:
-    """Delete a session directory or raise with the cause.
-
-    Verifies the directory is really gone: a silent leftover would keep
-    feeding the reuse cache while the panel no longer lists it (ghost
-    sessions). Raises OSError when anything remains.
-    """
-    shutil.rmtree(path, onerror=_rmtree_onerror)
-    if Path(path).exists():
-        raise OSError(f"Directory still exists after deletion: {path}")
-
-
-def _tiles_cache_dirs(root: Path, max_depth: int = 4) -> list[Path]:
-    """Every cache/ dir under the output root, at any nesting level.
-
-    Caches live per session root: output/cache, output/<project>/cache,
-    output/<project>/<source>/cache... A fixed 1-level scan misses the
-    deeper ones and the purge button never enables. Depth-capped walk
-    (never descends into a cache/ itself).
-    """
-    found: list[Path] = []
-    stack = [(root, 0)]
-    while stack:
-        directory, depth = stack.pop()
-        try:
-            children = list(directory.iterdir())
-        except OSError:
-            continue
-        for child in children:
-            try:
-                if not child.is_dir() or child.name.startswith("."):
-                    continue
-            except OSError:
-                continue
-            if child.name == "cache":
-                found.append(child)
-            elif depth < max_depth:
-                stack.append((child, depth + 1))
-    return found
-
-
-def _tiles_cache_size(root: Path) -> int:
-    """Total bytes under all tile caches (best-effort)."""
-    total = 0
-    for cache in _tiles_cache_dirs(root):
-        try:
-            children = list(cache.rglob("*"))
-        except OSError:
-            continue
-        for path in children:
-            try:
-                if path.is_file():
-                    total += path.stat().st_size
-            except OSError:
-                continue
-    return total
-
-
-def _cache_size_label(size: int) -> str:
-    if size >= 1024**3:
-        return f"{size / 1024**3:.1f} GB"
-    return f"{size / 1024**2:.1f} MB"
-
-
-def _iter_cache_files(root: Path, stop=None):
-    """Yield ``(path, size)`` for files under tile caches (best-effort).
-
-    Streaming (no materialized file list) with a cooperative ``stop``
-    callback, so sizing stays interruptible on hundred-thousand-file
-    trees. The check itself is nanoseconds; purge checks are coarser
-    (signal traffic).
-    """
-    for cache in _tiles_cache_dirs(root):
-        try:
-            children = list(cache.rglob("*"))
-        except OSError:
-            continue
-        for path in children:
-            if stop is not None and stop():
-                return
-            try:
-                if path.is_file():
-                    yield path, path.stat().st_size
-            except OSError:
-                continue
-
-
-def _tiles_cache_size(root: Path, stop=None) -> int:
-    """Total bytes under all tile caches (best-effort)."""
-    total = 0
-    for _path, size in _iter_cache_files(root, stop):
-        total += size
-    return total
-
-
-def _purge_cache_dirs(root: Path, stop=None,
-                      on_progress: Callable[[int], None] | None = None,
-                      run_active: Callable[[], bool] | None = None,
-                      ) -> tuple[int, int, int]:
-    """Delete every tile cache dir; return ``(errors, files, bytes)``.
-
-    Best-effort with progress callback (deleted-file count) and
-    cooperative stop/run-active checks every 512 entries. Read-only
-    files are chmod'ed like :func:`_remove_session_dir`. Raises nothing.
-    """
-    errors = files = freed = 0
-    checked = 0
-
-    def _aborted() -> bool:
-        try:
-            if stop is not None and stop():
-                return True
-            return bool(run_active is not None and run_active())
-        except Exception:
-            return False
-
-    for cache in _tiles_cache_dirs(root):
-        if _aborted():
-            break
-        seen_dirs: list[Path] = []
-        finished = True
-        try:
-            for dirpath, dirnames, filenames in os.walk(cache, topdown=True):
-                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-                here = Path(dirpath)
-                seen_dirs.append(here)
-                for name in filenames:
-                    target = here / name
-                    try:
-                        try:
-                            size = target.stat().st_size
-                        except OSError:
-                            size = 0
-                        target.unlink(missing_ok=True)
-                    except OSError:
-                        try:
-                            os.chmod(target, stat.S_IWRITE)
-                            target.unlink(missing_ok=True)
-                        except OSError:
-                            errors += 1
-                            continue
-                    files += 1
-                    freed += size
-                    checked += 1
-                    if checked % 512 == 0:
-                        if on_progress is not None:
-                            try:
-                                on_progress(files)
-                            except Exception:
-                                pass
-                        if _aborted():
-                            finished = False
-                            break
-                if not finished:
-                    break
-        except OSError:
-            errors += 1
-        for directory in sorted(
-            seen_dirs, key=lambda p: len(p.parts), reverse=True
-        ):
-            try:
-                directory.rmdir()
-            except OSError:
-                pass
-        try:
-            if Path(cache).exists():
-                errors += 1
-        except OSError:
-            errors += 1
-    return errors, files, freed
 
 
 class _PanelSignals(QObject):
@@ -312,33 +98,6 @@ class _PanelSignals(QObject):
     purge_finished = Signal(int, object, object, bool)
 
 
-def open_in_file_explorer(path: Path) -> None:
-    """Open a path in the operating system's file explorer."""
-    target = str(path)
-    try:
-        if sys.platform == "win32":
-            os.startfile(target)
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", target])
-        else:
-            subprocess.Popen(["xdg-open", target])
-    except OSError:
-        pass
-
-
-def _open_dir(path: Path) -> None:
-    # Opening a whole run lands directly on its products folder.
-    if _is_session_dir(path):
-        artifacts = path / "artifacts"
-        if artifacts.is_dir():
-            path = artifacts
-    # Open the parent directory when the target is a file.
-    if path.is_file():
-        open_in_file_explorer(path.parent)
-    else:
-        open_in_file_explorer(path)
-
-
 class RunsPanel(QWidget):
     """Session tree with action header and context menu."""
 
@@ -347,19 +106,18 @@ class RunsPanel(QWidget):
 
     def __init__(
         self,
-        parent: Optional[QWidget] = None,
-        active_check: Optional[Callable[[Path], bool]] = None,
+        parent: QWidget | None = None,
+        active_check: Callable[[Path], bool] | None = None,
     ):
         super().__init__(parent)
         self.setObjectName("runsPanel")
-        self._session_root: Optional[Path] = None
         self._active_check = active_check or (lambda _p: False)
         self._run_active_check: Callable[[], bool] = lambda: False
         self._signals = _PanelSignals(self)
         self._signals.cache_sized.connect(self._on_cache_size)
         self._signals.purge_progress.connect(self._on_purge_progress)
         self._signals.purge_finished.connect(self._on_purge_finished)
-        self._cache_size_bytes: Optional[int] = None
+        self._cache_size_bytes: int | None = None
         self._cache_size_seq = 0
         self._size_stop = threading.Event()
         self._purge_stop = threading.Event()
@@ -374,6 +132,14 @@ class RunsPanel(QWidget):
 
         layout.addWidget(self._build_header(), 0)
 
+        self._filter_edit = QLineEdit(self)
+        self._filter_edit.setObjectName("viewerFilterEdit")
+        self._filter_edit.setClearButtonEnabled(True)
+        self._filter_edit.setPlaceholderText(t("Filter runs..."))
+        self._filter_edit.setProperty("origPh_en", "Filter runs...")
+        self._filter_edit.textChanged.connect(self._apply_run_filter)
+        layout.addWidget(self._filter_edit, 0)
+
         self.tree = QTreeWidget(self)
         self.tree.setObjectName("runsTree")
         self.tree.setColumnCount(1)
@@ -382,6 +148,7 @@ class RunsPanel(QWidget):
         self.tree.setItemsExpandable(True)
         self.tree.setExpandsOnDoubleClick(False)
         self.tree.setIndentation(12)
+        self.tree.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._show_context_menu)
         self.tree.itemDoubleClicked.connect(self._on_item_double_clicked)
@@ -399,6 +166,24 @@ class RunsPanel(QWidget):
         layout.addWidget(self._empty_hint, 1)
         self._update_empty_state()
         self._update_buttons_state()
+
+    def _apply_run_filter(self, text: str) -> None:
+        needle = (text or "").strip().lower()
+
+        def _filter_item(item: QTreeWidgetItem) -> bool:
+            matched_self = not needle or needle in item.text(0).lower()
+            child_match = False
+            for idx in range(item.childCount()):
+                if _filter_item(item.child(idx)):
+                    child_match = True
+            visible = matched_self or child_match
+            item.setHidden(not visible)
+            if needle and child_match:
+                item.setExpanded(True)
+            return visible
+
+        for i in range(self.tree.topLevelItemCount()):
+            _filter_item(self.tree.topLevelItem(i))
 
     # ------------------------------------------------------------------
     # Header construction
@@ -431,26 +216,20 @@ class RunsPanel(QWidget):
         hlay.addWidget(title)
         hlay.addStretch(1)
 
-        self.btn_refresh = self._icon_button(
-            QStyle.StandardPixmap.SP_BrowserReload, "Refresh"
-        )
+        self.btn_refresh = self._icon_button(ICON_REFRESH, "Refresh")
         self.btn_refresh.clicked.connect(self.refresh)
 
         self.btn_open = self._icon_button(
-            QStyle.StandardPixmap.SP_DialogOpenButton,
+            ICON_FOLDER,
             "Open in File Explorer",
         )
         self.btn_open.clicked.connect(self._open_selected)
 
-        self.btn_delete = self._icon_button(
-            QStyle.StandardPixmap.SP_TrashIcon, "Delete"
-        )
+        self.btn_delete = self._icon_button(ICON_TRASH, "Delete")
         self.btn_delete.setObjectName("runsActionDelete")
         self.btn_delete.clicked.connect(self._delete_selected)
 
-        self.btn_cache = self._icon_button(
-            QStyle.StandardPixmap.SP_DriveHDIcon, "Clear tile cache"
-        )
+        self.btn_cache = self._icon_button(ICON_BROOM, "Clear tile cache")
         self.btn_cache.clicked.connect(self._clear_tile_cache)
 
         hlay.addWidget(self.btn_refresh)
@@ -461,14 +240,27 @@ class RunsPanel(QWidget):
         self._buttons = (
             self.btn_refresh, self.btn_open, self.btn_delete, self.btn_cache
         )
+        theme_changed.connect(lambda _tid: self._refresh_header_icons())
         return frame
 
-    def _icon_button(self, pixmap, tooltip_key: str) -> QToolButton:
+    def _refresh_header_icons(self) -> None:
+        fg = THEME_COLORS["text"]
+        for btn, icon_path in (
+            (self.btn_refresh, ICON_REFRESH),
+            (self.btn_open, ICON_FOLDER),
+            (self.btn_delete, ICON_TRASH),
+            (self.btn_cache, ICON_BROOM),
+        ):
+            btn.setIcon(svg_icon(icon_path, fg, 14))
+
+    def _icon_button(self, icon_path: str, tooltip_key: str) -> QToolButton:
         """Create an icon-only button with a translatable tooltip."""
         btn = QToolButton(self)
-        btn.setIcon(self.style().standardIcon(pixmap))
-        btn.setIconSize(btn.iconSize())
-        btn.setFixedSize(26, 26)
+        btn.setObjectName("runsAction")
+        btn.setIcon(svg_icon(icon_path, THEME_COLORS["text"], 14))
+        btn.setIconSize(QSize(14, 14))
+        btn.setFixedSize(24, 24)
+        btn.setAutoRaise(True)
         btn.setProperty("origTip_en", tooltip_key)
         btn.setToolTip(t(tooltip_key))
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -478,20 +270,15 @@ class RunsPanel(QWidget):
     # Public API
     # ------------------------------------------------------------------
 
-    def set_session_root(self, session_root: Optional[Path]) -> None:
-        """Set the effective project session root.
-
-        The panel still lists sessions from every project; the value is kept
-        for future filtering or navigation features.
-        """
-        self._session_root = Path(session_root) if session_root else None
+    def set_session_root(self, session_root: Path | None) -> None:
+        """Refresh sessions after a project root change."""
         self.refresh()
 
-    def set_active_check(self, active_check: Optional[Callable[[Path], bool]]) -> None:
+    def set_active_check(self, active_check: Callable[[Path], bool] | None) -> None:
         """Set the callback used to identify the active session."""
         self._active_check = active_check or (lambda _p: False)
 
-    def set_run_active_check(self, check: Optional[Callable[[], bool]]) -> None:
+    def set_run_active_check(self, check: Callable[[], bool] | None) -> None:
         """Set the callback reporting whether any pipeline run is active."""
         self._run_active_check = check or (lambda: False)
 
@@ -506,172 +293,14 @@ class RunsPanel(QWidget):
         self._collect_in(out, origins)
         return origins
 
-    @staticmethod
-    def _group_origins(
-        origins: dict[Path, list[Path]], root: Path
-    ) -> list[tuple[str, list[tuple[str, list[Path]]]]]:
-        """Nest origins as ``[(group, [(source, [sessions])])`` for the tree.
-
-        The first relative segment is the project group, including
-        ``_default_project``: unsaved runs read as
-        ``output → _default_project → las`` like any other project instead
-        of spilling loose sources at the root. Groups sort with the root
-        group first, then alphabetically; sources alphabetically; sessions
-        keep collection order (newest first).
-        """
-        grouped: dict[str, dict[str, list[Path]]] = {}
-        for origin, sessions in origins.items():
-            try:
-                rel = origin.relative_to(root)
-            except ValueError:
-                continue
-            parts = rel.parts
-            if not parts:
-                group, source = "", ""
-            elif len(parts) == 1:
-                group, source = parts[0], ""
-            else:
-                group, source = parts[0], parts[1]
-            target = grouped.setdefault(group, {}).setdefault(source, [])
-            for session in sessions:
-                if session not in target:
-                    target.append(session)
-        ordered = []
-        for group in sorted(grouped, key=lambda g: (g != "", g.lower())):
-            sources = sorted(grouped[group].items(), key=lambda kv: kv[0].lower())
-            ordered.append((group, sources))
-        return ordered
-
-    @staticmethod
-    def _session_badge(session: Path) -> str:
-        """One-line session summary: status · time · source · N products.
-
-        Status prefers the QA verdict (PASS/FAIL); without a report the
-        pipeline status from ``session_meta.json`` applies (RUNNING /
-        COMPLETED / FAILED / CANCELLED — motor tokens, English by design).
-        Source prefers the session_meta source files; without metadata the
-        line stays sparse (the tree context already locates the session).
-        Every file read is best-effort: legacy or running sessions show
-        whatever is on disk.
-        """
-        verdict: Optional[str] = None
-        products: Optional[int] = None
-        try:
-            report = json.loads(
-                (session / "quality_report.json").read_text(encoding="utf-8")
-            )
-        except (OSError, ValueError):
-            report = None
-        if isinstance(report, dict):
-            if report.get("verdict") in ("PASS", "FAIL"):
-                verdict = report["verdict"]
-            counts = report.get("counts") or {}
-            if isinstance(counts.get("products_written"), int):
-                products = counts["products_written"]
-        status: Optional[str] = None
-        source: Optional[str] = None
-        cancelled = False
-        try:
-            meta = json.loads(
-                (session / "session_meta.json").read_text(encoding="utf-8")
-            )
-        except (OSError, ValueError):
-            meta = None
-        if isinstance(meta, dict):
-            if meta.get("pipeline_status") == "cancelled":
-                # Display-only: a stopped run reads CANCELLED, never FAIL —
-                # the quality verdict on partial runs misleads otherwise.
-                cancelled = True
-            if verdict is None and not cancelled:
-                raw = meta.get("pipeline_status")
-                if isinstance(raw, str) and raw.strip():
-                    status = raw.strip().upper()
-            files: list[str] = []
-            entries = meta.get("sources")
-            if isinstance(entries, list):
-                for entry in entries:
-                    name = (
-                        entry.get("file")
-                        if isinstance(entry, dict)
-                        else entry
-                    )
-                    if isinstance(name, str) and name.strip():
-                        base = Path(name.strip()).name
-                        if base and base not in files:
-                            files.append(base)
-            if not files:
-                single = meta.get("source_file")
-                if isinstance(single, str) and single.strip():
-                    base = Path(single.strip()).name
-                    if base:
-                        files.append(base)
-            if files:
-                shown = ", ".join(files[:2])
-                if len(files) > 2:
-                    shown += f" +{len(files) - 2}"
-                source = shown
-        parts = [(
-            "CANCELLED" if cancelled
-            else (verdict if verdict is not None else status)
-        )]
-        parts.append(session.name)
-        if source:
-            parts.append(source)
-        if products is not None:
-            parts.append(f"{products} products")
-        return " · ".join(part for part in parts if part)
+    _group_origins = staticmethod(_group_origins)
+    _session_badge = staticmethod(_session_badge)
 
     def _collect_in(
         self, directory: Path, origins: dict[Path, list[Path]]
     ) -> None:
-        """Register each session under its containing directory.
-
-        Defensive per entry: one unreadable directory must never blank
-        the whole panel (a failed collect used to clear the tree first
-        and abort mid-way, hiding sessions that were still on disk).
-
-        ``cache/`` and ``artifacts/`` subtrees are never descended into:
-        they hold tile/product files by the hundred thousand, never
-        sessions (segments live under ``lotes/``, finals beside the
-        timestamp dirs). Same pre-existing convention as the purge and
-        the session rule for ``cache/``. This keeps collection
-        proportional to the session count, not the tile count.
-        """
-        try:
-            children = sorted(directory.iterdir())
-        except OSError as exc:
-            logger.warning("Runs collect skipped %s: %s", directory, exc)
-            return
-        for child in children:
-            try:
-                if not child.is_dir() or child.name.startswith("."):
-                    continue
-                if child.name.startswith("_tiles_tmp_"):
-                    continue
-                if child.name in ("cache", "artifacts"):
-                    continue
-            except OSError:
-                continue
-                if child.name.startswith("_tiles_tmp_"):
-                    continue  # per-run temp tiles, never sessions
-            except OSError:
-                continue
-            try:
-                is_session = _is_session_dir(child)
-            except OSError:
-                continue
-            if is_session:
-                origins.setdefault(directory, []).append(child)
-            else:
-                self._collect_in(child, origins)
-        sessions = origins.get(directory)
-        if sessions:
-            try:
-                sessions.sort(
-                    key=lambda p: p.stat().st_mtime_ns, reverse=True
-                )
-            except OSError:
-                pass
+        """Register each session under its containing directory."""
+        _collect_sessions_in(directory, origins)
 
     def refresh(self) -> None:
         """Rebuild the session tree while preserving the current selection.
@@ -847,7 +476,7 @@ class RunsPanel(QWidget):
     # Header actions
     # ------------------------------------------------------------------
 
-    def _selected_path(self) -> Optional[Path]:
+    def _selected_path(self) -> Path | None:
         item = self.tree.currentItem()
         if item is None:
             return None
@@ -1039,6 +668,53 @@ class RunsPanel(QWidget):
     # Context menu
     # ------------------------------------------------------------------
 
+    def _open_qgis_project(self, session: Path) -> None:
+        """Open an existing session project or build it on demand."""
+        project = session / "lynceus.qgz"
+        if not project.is_file():
+            try:
+                from lynceus.processing.qgis_project import build_qgis_project
+
+                built = build_qgis_project(session)
+            except Exception as exc:
+                show_critical(
+                    self,
+                    t("QGIS Project"),
+                    t("Could not create the QGIS project:\n{reason}").format(
+                        reason=exc
+                    ),
+                )
+                return
+            if built is None:
+                show_info(
+                    self,
+                    t("QGIS Project"),
+                    t("This session has no GIS products to export."),
+                )
+                return
+            project = built
+        exe = str(
+            QSettings(SETTINGS_ORG, SETTINGS_APP).value(QGIS_EXECUTABLE_KEY, "")
+            or ""
+        ).strip()
+        if exe and Path(exe).is_file():
+            res = QProcess.startDetached(exe, [str(project)])
+            opened = bool(res[0] if isinstance(res, tuple) else res)
+        else:
+            opened = bool(QDesktopServices.openUrl(QUrl.fromLocalFile(str(project))))
+        if opened:
+            return
+        show_warning(
+            self,
+            t("QGIS Project"),
+            t(
+                "Could not open the QGIS project. It is saved at:\n{path}\n\n"
+                "QGIS is not required to use the outputs: every layer is a "
+                "standard GeoTIFF, GeoPackage or CSV file that any GIS "
+                "application can open."
+            ).format(path=project),
+        )
+
     def _show_context_menu(self, pos) -> None:
         item = self.tree.itemAt(pos)
         if item is None:
@@ -1062,6 +738,16 @@ class RunsPanel(QWidget):
                 lambda: self.session_preview_requested.emit(Path(path))
             )
             menu.addAction(act_preview)
+            session_path = Path(path)
+            project = session_path / "lynceus.qgz"
+            if project.is_file():
+                act_qgis = QAction(t("Open QGIS Project"), menu)
+            else:
+                act_qgis = QAction(t("Create QGIS Project"), menu)
+            act_qgis.triggered.connect(
+                lambda: self._open_qgis_project(session_path)
+            )
+            menu.addAction(act_qgis)
             menu.addSeparator()
             act_delete = QAction(t("Delete"), menu)
             act_delete.triggered.connect(lambda: self._delete_session(Path(path)))

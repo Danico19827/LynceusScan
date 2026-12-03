@@ -149,16 +149,16 @@
       "src_out": 1,
       "dst": "2b2c7799",
       "dst_in": 0,
-      "out_type": "dtm_mosaic",
-      "in_type": "dtm_mosaic"
+      "out_type": "raster",
+      "in_type": "raster"
     },
     {
       "src": "0930636f",
       "src_out": 1,
       "dst": "2b2c7799",
       "dst_in": 1,
-      "out_type": "dsm_mosaic",
-      "in_type": "dsm_mosaic"
+      "out_type": "raster",
+      "in_type": "raster"
     },
     {
       "src": "5b1a7730",
@@ -205,8 +205,8 @@
       "src_out": 1,
       "dst": "5dce8b57",
       "dst_in": 1,
-      "out_type": "dtm_mosaic",
-      "in_type": "dtm_mosaic"
+      "out_type": "raster",
+      "in_type": "raster"
     },
     {
       "src": "45794873",
@@ -238,12 +238,174 @@
     "cx": 185.53270042194094,
     "cy": -14.074894514767934
   },
-  "name": "Análisis profundo de archivo LiDAR",
+  "name": "Deep LiDAR File Analysis",
   "template": {
-    "name": "Análisis profundo de archivo LiDAR",
-    "description": "Flujo completo de productos desde un archivo LiDAR (.las/.laz): informe File Info, nube clasificada con PMF exportada a LAZ, DTM/DSM/CHM a 0.3 m, penetración de dosel, cobertura de franjas, métricas de grilla, vegetación por celda y ortofoto de intensidad. Parte de una nube que ya pasó limpieza (o se ve bastante limpia): no hay filtrado de ruido aquí, así que con nubes ruidosas agrega la cadena de limpieza antes del Classify. Elige tu archivo LiDAR en el Load y corre: todos los productos salen listos para QGIS con estilos incluidos.",
+    "name": "Deep LiDAR File Analysis",
+    "description": "Full product suite from a single LiDAR file (.las/.laz): File Info QA report, PMF-classified cloud exported to LAZ, 0.3 m DTM/DSM/CHM, canopy penetration, flightline coverage, grid metrics, cell vegetation and intensity orthophoto. Assumes an already cleaned (or fairly clean) cloud — add noise filtering before Classify for noisy flights. Pick your LiDAR file in Load and run: every output exports QGIS-ready with styles included.",
     "author": "Taritolay, Nicolás Daniel",
     "version": "0.1",
-    "tags": ["lidar", "analisis", "productos", "terreno", "vegetacion"]
+    "tags": [
+      "lidar",
+      "analysis",
+      "products",
+      "terrain",
+      "vegetation"
+    ],
+    "i18n": {
+      "ar": {
+        "name": "تحليل معمّق لملف LiDAR",
+        "description": "مجموعة منتجات متكاملة من ملف LiDAR واحد (.las/.laz): تقرير QA من File Info، وسحابة نقاط مصنّفة بخوارزمية PMF ومصدّرة إلى LAZ، ونماذج DTM/DSM/CHM بدقة 0.3 م، واختراق المظلة الشجرية، وتغطية خطوط الطيران، ومقاييس الشبكة، وغطاء الخلايا النباتي، وصورة شاملة للشدة (Intensity Orthophoto). يفترض أن السحابة منظّفة مسبقاً (أو نظيفة نسبياً) — أضف ترشيح الضوضاء قبل Classify للرحلات ذات الضوضاء. اختر ملف LiDAR في عقدة Load وشغّل المسار: تُصدّر جميع المخرجات جاهزة لـ QGIS مع أنماطها.",
+        "tags": [
+          "lidar",
+          "تحليل",
+          "منتجات",
+          "تضاريس",
+          "غطاء-نباتي"
+        ]
+      },
+      "bn": {
+        "name": "LiDAR ফাইলের গভীর বিশ্লেষণ",
+        "description": "একটি একক LiDAR ফাইল (.las/.laz) থেকে সম্পূর্ণ প্রোডাক্ট স্যুট তৈরি করে: File Info QA রিপোর্ট, PMF-শ্রেণিবদ্ধ ক্লাউড যা LAZ হিসেবে এক্সপোর্ট হয়, 0.3 m DTM/DSM/CHM, ক্যানোপি পেনিট্রেশন, ফ্লাইটলাইন কভারেজ, গ্রিড মেট্রিক্স, সেল ভেজিটেশন এবং ইনটেনসিটি অর্থোফটো। এটি ধরে নেয় যে ক্লাউড ইতিমধ্যে পরিষ্কার (বা মোটামুটি পরিষ্কার) — নয়েজযুক্ত ফ্লাইটের জন্য Classify-এর আগে নয়েজ ফিল্টারিং যোগ করুন। Load নোডে আপনার LiDAR ফাইল নির্বাচন করে চালান: সব আউটপুট স্টাইলসহ QGIS-প্রস্তুত অবস্থায় এক্সপোর্ট হয়।",
+        "tags": [
+          "lidar",
+          "বিশ্লেষণ",
+          "প্রোডাক্ট",
+          "ভূপ্রকৃতি",
+          "উদ্ভিদ"
+        ]
+      },
+      "de": {
+        "name": "Umfassende LiDAR-Dateianalyse",
+        "description": "Vollständige Produktsuite aus einer einzigen LiDAR-Datei (.las/.laz): QA-Bericht (File Info), mit PMF klassifizierte und als LAZ exportierte Punktwolke, 0,3-m-DTM/DSM/CHM, Kronendurchdringung, Flugstreifenabdeckung, Rastermetriken, Zellvegetation und Intensitäts-Orthofoto. Setzt eine bereits bereinigte (oder weitgehend saubere) Punktwolke voraus — fügen Sie bei verrauschten Flügen vor Classify eine Rauschfilterung hinzu. Wählen Sie Ihre LiDAR-Datei in Load aus und starten Sie den Lauf: Alle Ergebnisse werden QGIS-fertig inklusive Stilen exportiert.",
+        "tags": [
+          "lidar",
+          "analyse",
+          "produkte",
+          "gelaende",
+          "vegetation"
+        ]
+      },
+      "es": {
+        "name": "Análisis profundo de archivo LiDAR",
+        "description": "Suite completa de productos desde un único archivo LiDAR (.las/.laz): reporte de control de calidad (File Info), nube clasificada con PMF exportada a LAZ, DTM/DSM/CHM a 0,3 m, penetración del dosel, cobertura de pasadas, métricas por grilla, vegetación por celda y ortofoto de intensidad. Asume una nube ya limpia (o razonablemente limpia); agrega filtrado de ruido antes de Clasificar en vuelos ruidosos. Elige tu archivo LiDAR en Cargar y ejecuta: cada salida se exporta lista para QGIS con estilos incluidos.",
+        "tags": [
+          "lidar",
+          "análisis",
+          "productos",
+          "terreno",
+          "vegetación"
+        ]
+      },
+      "fr": {
+        "name": "Analyse approfondie d'un fichier LiDAR",
+        "description": "Suite complète de produits à partir d'un seul fichier LiDAR (.las/.laz) : rapport QA File Info, nuage classé par PMF exporté en LAZ, MNT/MNS/MHC (DTM/DSM/CHM) à 0,3 m, pénétration de la canopée, couverture des lignes de vol, métriques de grille, végétation par cellule et orthophoto d'intensité. Suppose un nuage déjà nettoyé (ou relativement propre) — ajoutez un filtrage du bruit avant Classify pour les vols bruités. Choisissez votre fichier LiDAR dans Load et exécutez : chaque sortie est exportée prête pour QGIS avec styles inclus.",
+        "tags": [
+          "lidar",
+          "analyse",
+          "produits",
+          "terrain",
+          "vegetation"
+        ]
+      },
+      "hi": {
+        "name": "LiDAR फ़ाइल गहन विश्लेषण",
+        "description": "एकल LiDAR फ़ाइल (.las/.laz) से उत्पादों का पूरा सेट तैयार करता है: File Info QA रिपोर्ट, LAZ में निर्यात किया गया PMF-वर्गीकृत पॉइंट क्लाउड, 0.3 m DTM/DSM/CHM, कैनोपी प्रवेश, उड़ान-रेखा कवरेज, ग्रिड मेट्रिक्स, सेल वनस्पति और तीव्रता ऑर्थोफ़ोटो। यह मानता है कि क्लाउड पहले से साफ़ (या काफ़ी हद तक साफ़) है — शोर वाली उड़ानों के लिए Classify से पहले नॉइज़ फ़िल्टरिंग जोड़ें। Load में अपनी LiDAR फ़ाइल चुनें और चलाएँ: सभी आउटपुट स्टाइल सहित QGIS-तैयार रूप में निर्यात होते हैं।",
+        "tags": [
+          "lidar",
+          "विश्लेषण",
+          "उत्पाद",
+          "भूभाग",
+          "वनस्पति"
+        ]
+      },
+      "id": {
+        "name": "Analisis Mendalam File LiDAR",
+        "description": "Paket produk lengkap dari satu file LiDAR (.las/.laz): laporan QA File Info, point cloud terklasifikasi PMF yang diekspor ke LAZ, DTM/DSM/CHM 0,3 m, penetrasi kanopi, cakupan jalur terbang, metrik grid, vegetasi sel, dan ortofoto intensitas. Mengasumsikan cloud sudah bersih (atau cukup bersih) — tambahkan penyaringan derau sebelum Classify untuk penerbangan yang berderau. Pilih file LiDAR Anda di Load lalu jalankan: seluruh keluaran diekspor siap pakai untuk QGIS lengkap dengan gaya.",
+        "tags": [
+          "lidar",
+          "analisis",
+          "produk",
+          "medan",
+          "vegetasi"
+        ]
+      },
+      "it": {
+        "name": "Analisi approfondita di file LiDAR",
+        "description": "Suite completa di prodotti da un singolo file LiDAR (.las/.laz): report QA di File Info, nuvola classificata con PMF esportata in LAZ, DTM/DSM/CHM a 0,3 m, penetrazione della chioma, copertura delle strisciate di volo, metriche di griglia, vegetazione per cella e ortofoto di intensità. Presuppone una nuvola già pulita (o sufficientemente pulita) — aggiungi un filtro del rumore prima di Classify per voli rumorosi. Seleziona il file LiDAR in Load ed esegui: ogni output viene esportato pronto per QGIS con stili inclusi.",
+        "tags": [
+          "lidar",
+          "analisi",
+          "prodotti",
+          "terreno",
+          "vegetazione"
+        ]
+      },
+      "ja": {
+        "name": "LiDAR ファイル詳細解析",
+        "description": "単一の LiDAR ファイル (.las/.laz) からフルセットのプロダクトを生成します：File Info QA レポート、PMF 分類済み点群の LAZ エクスポート、0.3 m 解像度の DTM/DSM/CHM、樹冠透過率、飛行ライン被覆率、グリッド統計量、セル植生指標、反射強度オルソフォト。すでにノイズ除去済み（または比較的クリーン）な点群を前提としています — ノイズの多い計測では Classify の前にノイズフィルタリングを追加してください。Load ノードで LiDAR ファイルを選択して実行すると、すべての出力がスタイル付きで QGIS 向けにエクスポートされます。",
+        "tags": [
+          "lidar",
+          "解析",
+          "プロダクト",
+          "地形",
+          "植生"
+        ]
+      },
+      "ko": {
+        "name": "LiDAR 파일 심층 분석",
+        "description": "단일 LiDAR 파일(.las/.laz)에서 전체 산출물 세트를 생성합니다: File Info QA 보고서, PMF로 분류되어 LAZ로 내보낸 포인트 클라우드, 0.3m DTM/DSM/CHM, 수관 투과율, 비행 경로 커버리지, 격자 메트릭, 셀 식생 지수 및 반사 강도 정사영상. 이미 정제되었거나 비교적 깨끗한 포인트 클라우드를 전제로 합니다 — 노이즈가 많은 비행 데이터는 Classify 앞에 노이즈 필터링을 추가하세요. Load 노드에서 LiDAR 파일을 선택해 실행하면 모든 결과가 스타일이 포함된 QGIS 호환 형식으로 내보내집니다.",
+        "tags": [
+          "lidar",
+          "분석",
+          "산출물",
+          "지형",
+          "식생"
+        ]
+      },
+      "pl": {
+        "name": "Dogłębna analiza pliku LiDAR",
+        "description": "Pełny zestaw produktów z pojedynczego pliku LiDAR (.las/.laz): raport QA z File Info, chmura sklasyfikowana metodą PMF wyeksportowana do LAZ, DTM/DSM/CHM 0,3 m, penetracja koron, pokrycie szeregów nalotu, metryki siatki, roślinność komórkowa oraz ortofotomapa intensywności. Zakłada wstępnie oczyszczoną (lub względnie czystą) chmurę — w przypadku zaszumionych nalotów dodaj filtrowanie szumu przed Classify. Wskaż plik LiDAR w węźle Load i uruchom: wszystkie wyniki są eksportowane jako gotowe dla QGIS wraz ze stylami.",
+        "tags": [
+          "lidar",
+          "analiza",
+          "produkty",
+          "teren",
+          "roslinnosc"
+        ]
+      },
+      "pt-BR": {
+        "name": "Análise Profunda de Arquivo LiDAR",
+        "description": "Conjunto completo de produtos a partir de um único arquivo LiDAR (.las/.laz): relatório QA do File Info, nuvem classificada com PMF exportada para LAZ, DTM/DSM/CHM de 0,3 m, penetração do dossel, cobertura de faixas de voo, métricas de grade, vegetação por célula e ortofoto de intensidade. Pressupõe uma nuvem já limpa (ou razoavelmente limpa) — adicione filtragem de ruído antes de Classify para voos ruidosos. Selecione seu arquivo LiDAR em Load e execute: todas as saídas são exportadas prontas para QGIS com estilos incluídos.",
+        "tags": [
+          "lidar",
+          "analise",
+          "produtos",
+          "terreno",
+          "vegetacao"
+        ]
+      },
+      "ru": {
+        "name": "Глубокий анализ файла LiDAR",
+        "description": "Полный набор продуктов из одного файла LiDAR (.las/.laz): отчёт QA из File Info, облако с классификацией PMF и экспортом в LAZ, DTM/DSM/CHM с шагом 0,3 м, проникновение под полог, покрытие маршрутов съёмки, метрики сетки, растительность по ячейкам и ортофотоплан интенсивности. Предполагается уже очищенное (или достаточно чистое) облако — для зашумлённых залётов добавьте фильтрацию шума перед Classify. Выберите файл LiDAR в узле Load и запустите расчёт: все выходные данные экспортируются готовыми для QGIS со стилями.",
+        "tags": [
+          "lidar",
+          "анализ",
+          "продукты",
+          "рельеф",
+          "растительность"
+        ]
+      },
+      "zh": {
+        "name": "LiDAR 文件深度分析",
+        "description": "从单个 LiDAR 文件 (.las/.laz) 生成全套成果：File Info 质检 (QA) 报告、经 PMF 分类并导出为 LAZ 的点云、0.3 m DTM/DSM/CHM、冠层穿透率、航线覆盖范围、格网指标、像元植被特征以及强度正射影像。假定输入点云已去噪（或较为干净）——若航测噪声较多，请在 Classify 之前添加去噪滤波。在 Load 节点中选择您的 LiDAR 文件并运行：所有输出均会附带样式直接导出为 QGIS 就绪格式。",
+        "tags": [
+          "lidar",
+          "分析",
+          "成果",
+          "地形",
+          "植被"
+        ]
+      }
+    }
   }
 }

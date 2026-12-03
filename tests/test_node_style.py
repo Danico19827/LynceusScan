@@ -141,6 +141,85 @@ class NodeStyleTests(unittest.TestCase):
         finally:
             view.deleteLater()
 
+    def test_wire_drag_port_label_visible_in_light_and_dark_themes(self) -> None:
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QFontMetrics
+        from PySide6.QtWidgets import QStyleOptionGraphicsItem
+
+        from lynceus.ui.nodes import node_item
+        from lynceus.ui.theming import apply_theme
+
+        def rgb_dist(a, b) -> float:
+            return (
+                (a.red() - b.red()) ** 2
+                + (a.green() - b.green()) ** 2
+                + (a.blue() - b.blue()) ** 2
+            ) ** 0.5
+
+        view = NodeCanvasView()
+        try:
+            item = view.add_node(
+                "lynceus.nodes.lidar.terrain.generate_dtm", QPointF(0, 0)
+            )
+            port = item.outputs()[0]
+            item.set_wire_drag_state(True, compatible={port}, snapped=port)
+            rect = item.boundingRect()
+            pad = 20
+            img_w = int(rect.width()) + pad * 2
+            img_h = int(rect.height()) + pad * 2
+            off_x = -rect.left() + pad
+            off_y = -rect.top() + pad
+
+            font = node_item._port_label_font()
+            font.setBold(True)
+            fm = QFontMetrics(font)
+            center = item.port_center(port)
+            width = fm.horizontalAdvance(port.name)
+            radius = node_item.PORT_DOT_SIZE / 2
+            if port.kind == "input":
+                label_x = center.x() + radius + node_item.PORT_LABEL_SPACING
+            else:
+                label_x = (
+                    center.x() - radius - node_item.PORT_LABEL_SPACING - width
+                )
+            x0 = max(0, int(label_x + off_x) - 2)
+            x1 = min(img_w, int(label_x + width + off_x) + 3)
+            y0 = max(0, int(center.y() - fm.height() / 2 + off_y) - 2)
+            y1 = min(img_h, int(center.y() + fm.height() / 2 + off_y) + 3)
+
+            for theme_id in ("default", "light", "sepia"):
+                with self.subTest(theme_id=theme_id):
+                    apply_theme(theme_id)
+                    image = QImage(img_w, img_h, QImage.Format.Format_ARGB32)
+                    image.fill(node_item.FILL)
+                    painter = QPainter(image)
+                    try:
+                        painter.translate(off_x, off_y)
+                        option = QStyleOptionGraphicsItem()
+                        option.rect = rect.toRect()
+                        item.paint(painter, option, None)
+                    finally:
+                        painter.end()
+
+                    expected_text = node_item._port_label_color(True)
+                    visible_glyph_pixels = 0
+                    for y in range(y0, y1):
+                        for x in range(x0, x1):
+                            px = image.pixelColor(x, y)
+                            if (
+                                rgb_dist(px, node_item.FILL) > 80.0
+                                and rgb_dist(px, expected_text) < 70.0
+                            ):
+                                visible_glyph_pixels += 1
+                    self.assertGreater(
+                        visible_glyph_pixels,
+                        10,
+                        msg=f"No visible active port label pixels rendered for {theme_id}",
+                    )
+        finally:
+            apply_theme("default")
+            view.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()

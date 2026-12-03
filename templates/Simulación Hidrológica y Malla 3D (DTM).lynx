@@ -1,0 +1,337 @@
+{
+  "format": "lynceus-project",
+  "version": 2,
+  "saved_at": "2026-11-28T11:43:00+00:00",
+  "nodes": [
+    {
+      "iid": "dtm00001",
+      "id": "lynceus.nodes.raster.input_raster",
+      "x": -380.0,
+      "y": -60.0,
+      "label": "",
+      "config": {
+        "pipeline": {
+          "strategy": "dtm"
+        }
+      }
+    },
+    {
+      "iid": "hyd00001",
+      "id": "lynceus.nodes.raster.ops.hydrology",
+      "x": -60.0,
+      "y": -180.0,
+      "label": "",
+      "config": {
+        "pipeline": {
+          "output_product": "twi"
+        }
+      }
+    },
+    {
+      "iid": "str00001",
+      "id": "lynceus.nodes.raster.ops.stream_network",
+      "x": -60.0,
+      "y": 0.0,
+      "label": "",
+      "config": {
+        "pipeline": {
+          "min_catchment_m2": 1500.0,
+          "min_length_m": 10.0
+        }
+      }
+    },
+    {
+      "iid": "msh00001",
+      "id": "lynceus.nodes.raster.ops.terrain_mesh",
+      "x": 280.0,
+      "y": -180.0,
+      "label": "",
+      "config": {
+        "pipeline": {
+          "max_grid_dim": 512,
+          "color_mode": "elevation",
+          "extra_export": "none"
+        }
+      }
+    },
+    {
+      "iid": "fld00001",
+      "id": "lynceus.nodes.raster.ops.flood_simulation",
+      "x": 280.0,
+      "y": 20.0,
+      "label": "",
+      "config": {
+        "pipeline": {
+          "simulation_mode": "overflow",
+          "water_depth_m": 1.5,
+          "manning_n": 0.035,
+          "head_loss_per_m": 0.0015,
+          "max_grid_dim": 384
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "src": "dtm00001",
+      "src_out": 0,
+      "dst": "hyd00001",
+      "dst_in": 0,
+      "out_type": "raster",
+      "in_type": "raster"
+    },
+    {
+      "src": "dtm00001",
+      "src_out": 0,
+      "dst": "str00001",
+      "dst_in": 0,
+      "out_type": "raster",
+      "in_type": "raster"
+    },
+    {
+      "src": "dtm00001",
+      "src_out": 0,
+      "dst": "msh00001",
+      "dst_in": 0,
+      "out_type": "raster",
+      "in_type": "raster"
+    },
+    {
+      "src": "hyd00001",
+      "src_out": 0,
+      "dst": "msh00001",
+      "dst_in": 1,
+      "out_type": "raster",
+      "in_type": "raster"
+    },
+    {
+      "src": "dtm00001",
+      "src_out": 0,
+      "dst": "fld00001",
+      "dst_in": 0,
+      "out_type": "raster",
+      "in_type": "raster"
+    },
+    {
+      "src": "str00001",
+      "src_out": 0,
+      "dst": "fld00001",
+      "dst_in": 1,
+      "out_type": "vector",
+      "in_type": "vector"
+    },
+    {
+      "src": "hyd00001",
+      "src_out": 0,
+      "dst": "fld00001",
+      "dst_in": 2,
+      "out_type": "raster",
+      "in_type": "raster"
+    }
+  ],
+  "view": {
+    "scale": 0.85,
+    "cx": 20.0,
+    "cy": -60.0
+  },
+  "name": "3D Terrain Mesh & Hydrological Flood Simulation",
+  "template": {
+    "name": "3D Terrain Mesh & Hydrological Flood Simulation",
+    "description": "Complete georeferenced 3D terrain and flood-flow workflow from a bare-earth DTM: computes TWI wetness, extracts 3D drainage vectors (Stream Network), builds a continuous 3D Terrain Mesh, and simulates connected flood accumulation with animated flow direction in the interactive 3D viewer.",
+    "author": "Taritolay, Nicolás Daniel",
+    "version": "0.1",
+    "tags": [
+      "3d",
+      "mesh",
+      "hydrology",
+      "flood",
+      "dtm",
+      "flow",
+      "streams"
+    ],
+    "i18n": {
+      "ar": {
+        "name": "شبكة تضاريس ثلاثية الأبعاد ومحاكاة فيضانات هيدرولوجية",
+        "description": "مسار عمل متكامل للتضاريس ثلاثية الأبعاد المرجعة جغرافياً وتدفق الفيضانات انطلاقاً من نموذج DTM مجرد: يحسب مؤشر الرطوبة TWI، ويستخرج متجهات التصريف ثلاثية الأبعاد (Stream Network)، ويبني شبكة 3D Terrain Mesh متصلة، ويحاكي تراكم الفيضان المترابط مع اتجاه جريان متحرك داخل العارض التفاعلي ثلاثي الأبعاد.",
+        "tags": [
+          "3d",
+          "شبكة",
+          "هيدرولوجيا",
+          "فيضان",
+          "dtm",
+          "جريان",
+          "مجاري-مائية"
+        ]
+      },
+      "bn": {
+        "name": "3D ভূপ্রকৃতি মেশ ও জলতাত্ত্বিক বন্যা সিমুলেশন",
+        "description": "বেয়ার-আর্থ DTM থেকে সম্পূর্ণ ভৌগোলিকভাবে রেফারেন্সকৃত 3D ভূপ্রকৃতি এবং বন্যা-প্রবাহ ওয়ার্কফ্লো: TWI আর্দ্রতা সূচক হিসাব করে, 3D ড্রেনেজ ভেক্টর (Stream Network) বের করে, নিরবচ্ছিন্ন 3D Terrain Mesh তৈরি করে এবং ইন্টারঅ্যাক্টিভ 3D ভিউয়ারে অ্যানিমেটেড প্রবাহের দিকনির্দেশসহ সংযুক্ত বন্যা সঞ্চয়ন সিমুলেট করে।",
+        "tags": [
+          "3d",
+          "মেশ",
+          "জলতত্ত্ব",
+          "বন্যা",
+          "dtm",
+          "প্রবাহ",
+          "জলধারা"
+        ]
+      },
+      "de": {
+        "name": "3D-Geländenetz & hydrologische Überflutungssimulation",
+        "description": "Vollständiger georeferenzierter 3D-Gelände- und Hochwasserabfluss-Workflow auf Basis eines reinen Boden-DTM: berechnet den Feuchteindex TWI, extrahiert 3D-Entwässerungsvektoren (Stream Network), erzeugt ein durchgehendes 3D Terrain Mesh und simuliert die zusammenhängende Überflutungsakkumulation mit animierter Fließrichtung im interaktiven 3D-Viewer.",
+        "tags": [
+          "3d",
+          "mesh",
+          "hydrologie",
+          "hochwasser",
+          "dtm",
+          "abfluss",
+          "gewaesser"
+        ]
+      },
+      "es": {
+        "name": "Simulación hidrológica y malla 3D (DTM)",
+        "description": "Flujo completo de terreno 3D georreferenciado y escorrentía a partir de un DTM de suelo desnudo: calcula índice de humedad TWI, extrae vectores de drenaje 3D (Red de drenaje), construye una Malla 3D continua del terreno y simula acumulación de inundación conectada con dirección de flujo animada en el visor 3D interactivo.",
+        "tags": [
+          "3d",
+          "malla",
+          "hidrología",
+          "inundación",
+          "dtm",
+          "flujo",
+          "cauces"
+        ]
+      },
+      "fr": {
+        "name": "Maillage de terrain 3D et simulation hydrologique d'inondation",
+        "description": "Workflow complet de terrain 3D géoréférencé et d'écoulement d'inondation à partir d'un DTM nu : calcule l'indice d'humidité TWI, extrait les vecteurs de drainage 3D (Stream Network), construit un maillage continu 3D Terrain Mesh et simule l'accumulation d'inondation connectée avec direction d'écoulement animée dans la visionneuse 3D interactive.",
+        "tags": [
+          "3d",
+          "maillage",
+          "hydrologie",
+          "inondation",
+          "dtm",
+          "ecoulement",
+          "cours-deau"
+        ]
+      },
+      "hi": {
+        "name": "3D भूभाग मेश और जलवैज्ञानिक बाढ़ सिमुलेशन",
+        "description": "बेयर-अर्थ DTM से पूर्ण भू-संदर्भित 3D भूभाग और बाढ़-प्रवाह वर्कफ़्लो: TWI नमी सूचकांक की गणना करता है, 3D जल निकासी वेक्टर (Stream Network) निकालता है, सतत 3D Terrain Mesh बनाता है और इंटरैक्टिव 3D व्यूअर में एनिमेटेड प्रवाह दिशा के साथ संबद्ध बाढ़ संचय का सिमुलेशन करता है।",
+        "tags": [
+          "3d",
+          "मेश",
+          "जलविज्ञान",
+          "बाढ़",
+          "dtm",
+          "प्रवाह",
+          "जलधाराएँ"
+        ]
+      },
+      "id": {
+        "name": "Mesh Medan 3D & Simulasi Banjir Hidrologis",
+        "description": "Alur kerja lengkap medan 3D bergeoreferensi dan aliran banjir dari DTM tanah terbuka: menghitung indeks kebasahan TWI, mengekstrak vektor drainase 3D (Stream Network), membangun 3D Terrain Mesh kontinu, serta menyimulasikan akumulasi banjir terhubung dengan animasi arah aliran pada penampil 3D interaktif.",
+        "tags": [
+          "3d",
+          "mesh",
+          "hidrologi",
+          "banjir",
+          "dtm",
+          "aliran",
+          "sungai"
+        ]
+      },
+      "it": {
+        "name": "Mesh del terreno 3D e simulazione idrologica di alluvione",
+        "description": "Flusso completo georiferito di terreno 3D e deflusso di alluvione a partire da un DTM nudo: calcola l'indice di umidità TWI, estrae i vettori di drenaggio 3D (Stream Network), costruisce una mesh continua 3D Terrain Mesh e simula l'accumulo idrico connesso con direzione del flusso animata nel visualizzatore 3D interattivo.",
+        "tags": [
+          "3d",
+          "mesh",
+          "idrologia",
+          "alluvione",
+          "dtm",
+          "flusso",
+          "corsi-dacqua"
+        ]
+      },
+      "ja": {
+        "name": "3D 地形メッシュ・水文浸水シミュレーション",
+        "description": "裸地 DTM から地理参照付き 3D 地形と洪水流下を一貫して構築するワークフローです：TWI 湿潤指数を計算し、3D 水系ベクター（Stream Network）を抽出し、連続した 3D Terrain Mesh を生成したうえで、インタラクティブ 3D ビューア上で流向アニメーション付きの連続浸水シミュレーションを実行します。",
+        "tags": [
+          "3d",
+          "メッシュ",
+          "水文",
+          "浸水",
+          "dtm",
+          "流向",
+          "水系"
+        ]
+      },
+      "ko": {
+        "name": "3D 지형 메시 및 수문 침수 시뮬레이션",
+        "description": "지면 DTM으로부터 지리참조된 3D 지형과 홍수 흐름을 완성하는 워크플로입니다: TWI 습윤 지수를 계산하고, 3D 하천망 벡터(Stream Network)를 추출하며, 연속된 3D Terrain Mesh를 구축한 뒤 대화형 3D 뷰어에서 흐름 방향 애니메이션과 함께 연결된 침수 누적을 시뮬레이션합니다.",
+        "tags": [
+          "3d",
+          "메시",
+          "수문",
+          "침수",
+          "dtm",
+          "흐름",
+          "하천"
+        ]
+      },
+      "pl": {
+        "name": "Siatka terenu 3D i hydrologiczna symulacja powodziowa",
+        "description": "Kompletny georeferencyjny przepływ terenu 3D i spływu powodziowego na podstawie czystego DTM gruntu: oblicza wskaźnik wilgotności TWI, wyodrębnia wektory drenażu 3D (Stream Network), buduje ciągłą siatkę 3D Terrain Mesh oraz symuluje połączoną akumulację zalewową z animowanym kierunkiem przepływu w interaktywnej przeglądarce 3D.",
+        "tags": [
+          "3d",
+          "siatka",
+          "hydrologia",
+          "powodz",
+          "dtm",
+          "przeplyw",
+          "cieki"
+        ]
+      },
+      "pt-BR": {
+        "name": "Malha de Terreno 3D e Simulação Hidrológica de Inundação",
+        "description": "Fluxo completo de terreno 3D georreferenciado e escoamento de inundação a partir de um DTM de solo nu: calcula o índice de umidade TWI, extrai vetores de drenagem 3D (Stream Network), constrói uma malha contínua 3D Terrain Mesh e simula o acúmulo conectado de inundação com direção de fluxo animada no visualizador 3D interativo.",
+        "tags": [
+          "3d",
+          "malha",
+          "hidrologia",
+          "inundacao",
+          "dtm",
+          "fluxo",
+          "cursos-dagua"
+        ]
+      },
+      "ru": {
+        "name": "3D-сетка рельефа и гидрологическое моделирование затопления",
+        "description": "Полный геопривязанный процесс создания 3D-рельефа и моделирования паводкового стока на основе чистого DTM земли: вычисляет индекс влажности TWI, извлекает 3D-векторы водотоков (Stream Network), строит непрерывную сетку 3D Terrain Mesh и моделирует связанное накопление затопления с анимированным направлением потока в интерактивном 3D-просмотрщике.",
+        "tags": [
+          "3d",
+          "сетка",
+          "гидрология",
+          "затопление",
+          "dtm",
+          "сток",
+          "водотоки"
+        ]
+      },
+      "zh": {
+        "name": "3D 地形网格与水文洪水模拟",
+        "description": "基于裸地 DTM 的完整地理参考 3D 地形与洪水演进工作流：计算 TWI 地形湿度指数，提取 3D 河网矢量（Stream Network），构建连续的 3D Terrain Mesh，并在交互式 3D 查看器中模拟带动态流向指示的连通洪水累积过程。",
+        "tags": [
+          "3d",
+          "网格",
+          "水文",
+          "洪水",
+          "dtm",
+          "水流",
+          "河网"
+        ]
+      }
+    }
+  }
+}

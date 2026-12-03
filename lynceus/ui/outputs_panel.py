@@ -13,11 +13,15 @@ import os
 import re
 from pathlib import Path
 
-from PySide6.QtCore import QUrl, Qt
+from PySide6.QtCore import QSize, QUrl, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QBoxLayout,
+    QHBoxLayout,
+    QHeaderView,
     QLabel,
     QMenu,
+    QPushButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -25,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from lynceus.plugins.locale import t
+from lynceus.ui.icons import ICON_LAYERS, bind_themed_icon
 from lynceus.ui.outputs_model import (
     OutputProduct,
     display_labels,
@@ -77,20 +82,51 @@ def _segment_block_label(label: str) -> str:
 class OutputsPanel(QWidget):
     """Gallery of visualizable products from the latest run."""
 
-    def __init__(self, parent: QWidget | None = None):
+    def __init__(self, parent: QWidget | None = None, external_bar: QBoxLayout | None = None):
         super().__init__(parent)
         self.setObjectName("outputsPanel")
         self._products: list[OutputProduct] = []
         self._open_viewers: list[QWidget] = []
+        self._map_2d_viewer = None
+        self._map_2d_window = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(6)
+
+        self._open_2d_btn = QPushButton(t("Open 2D Layered Viewer"), self)
+        self._open_2d_btn.setProperty("origText_en", "Open 2D Layered Viewer")
+        self._open_2d_btn.setToolTip(
+            t("Open all 2D raster and vector layers together in the layered viewer.")
+        )
+        bind_themed_icon(self._open_2d_btn, ICON_LAYERS, "text", 13)
+        self._open_2d_btn.setIconSize(QSize(13, 13))
+        self._open_2d_btn.setFixedHeight(28)
+        self._open_2d_btn.clicked.connect(self._open_all_in_map_2d)
+        self._open_2d_btn.hide()
+
+        if external_bar is not None:
+            external_bar.addWidget(self._open_2d_btn)
+        else:
+            bar = QHBoxLayout()
+            bar.setContentsMargins(0, 0, 0, 0)
+            bar.addStretch(1)
+            bar.addWidget(self._open_2d_btn)
+            layout.addLayout(bar)
 
         self.tree = QTreeWidget(self)
         self.tree.setObjectName("outputsTree")
         self.tree.setAlternatingRowColors(True)
         self.tree.setRootIsDecorated(True)
-        self.tree.setColumnWidth(0, 200)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setIndentation(12)
+        self.tree.setColumnCount(3)
+        self.tree.setHeaderLabels([t("Product"), t("Viewer"), t("Size")])
+        hdr = self.tree.header()
+        hdr.setStretchLastSection(False)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.itemDoubleClicked.connect(self._on_double_clicked)
         self.tree.customContextMenuRequested.connect(self._on_context_menu)
@@ -109,6 +145,8 @@ class OutputsPanel(QWidget):
 
     def set_products(self, products: list[OutputProduct]) -> None:
         self._products = list(products)
+        has_2d = any(p.viewer in ("raster", "vector", "grid_metrics") for p in self._products)
+        self._open_2d_btn.setVisible(has_2d)
         self._rebuild()
 
     def clear(self) -> None:
@@ -163,7 +201,7 @@ class OutputsPanel(QWidget):
         labels = self._labels()
         label_of = {
             id(product): label
-            for product, label in zip(self._products, labels)
+            for product, label in zip(self._products, labels, strict=False)
         }
         if not segment_labels:
             # Plain node grouping (no segmented run): one top-level per node.
@@ -171,7 +209,7 @@ class OutputsPanel(QWidget):
             for product in self._products:
                 node_map.setdefault(product.node_name, []).append(product)
             for node_name, prods in node_map.items():
-                parent = QTreeWidgetItem([t(node_name)])
+                parent = _make_group_header(t(node_name))
                 for p in prods:
                     parent.addChild(
                         _item_for_product(
@@ -179,6 +217,7 @@ class OutputsPanel(QWidget):
                         )
                     )
                 self.tree.addTopLevelItem(parent)
+                parent.setFirstColumnSpanned(True)
                 parent.setExpanded(True)
             self.tree.setVisible(True)
             self._empty_hint.setVisible(False)
@@ -197,9 +236,11 @@ class OutputsPanel(QWidget):
             node_map.setdefault(product.node_name, []).append(product)
 
         def add_block(label: str, node_map) -> None:
-            parent = QTreeWidgetItem([label])
+            parent = _make_group_header(label)
+            self.tree.addTopLevelItem(parent)
+            parent.setFirstColumnSpanned(True)
             for node_name, prods in node_map.items():
-                node_item = QTreeWidgetItem([t(node_name)])
+                node_item = _make_group_header(t(node_name))
                 for p in prods:
                     node_item.addChild(
                         _item_for_product(
@@ -207,7 +248,8 @@ class OutputsPanel(QWidget):
                         )
                     )
                 parent.addChild(node_item)
-            self.tree.addTopLevelItem(parent)
+                node_item.setFirstColumnSpanned(True)
+                node_item.setExpanded(True)
             parent.setExpanded(True)
 
         for label in segment_labels:
@@ -229,19 +271,62 @@ class OutputsPanel(QWidget):
     def _on_double_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
         product = item.data(0, Qt.ItemDataRole.UserRole)
         if isinstance(product, OutputProduct):
-            self._open_preview(product)
+            if product.viewer in ("raster", "vector", "grid_metrics"):
+                self._open_in_map_2d(product)
+            else:
+                self._open_preview(product)
 
     def _on_context_menu(self, pos) -> None:
         product = self._selected_product()
         if product is None:
             return
         menu = QMenu(self)
+        if product.viewer in ("raster", "vector", "grid_metrics"):
+            menu.addAction(
+                t("Add to 2D Layered Viewer"),
+                lambda: self._open_in_map_2d(product),
+            )
         menu.addAction(t("Open preview"), lambda: self._open_preview(product))
         menu.addAction(
             t("Open containing folder"),
             lambda: self._open_folder(product),
         )
         menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def _available_2d_products(self) -> list[OutputProduct]:
+        return [
+            p for p in self._products
+            if p.viewer in ("raster", "vector", "grid_metrics") and p.path
+        ]
+
+    def _ensure_map_2d(self):
+        from lynceus.ui.preview_window import show_preview
+        from lynceus.ui.viewers.map_2d import Map2DViewer
+
+        if self._map_2d_window is not None and self._map_2d_window.isVisible():
+            self._map_2d_window.raise_()
+            self._map_2d_window.activateWindow()
+            return self._map_2d_viewer
+        viewer = Map2DViewer(available_products_fn=self._available_2d_products)
+        window = show_preview(viewer)
+        self._prune_closed_viewers()
+        self._open_viewers.append(window)
+        self._map_2d_viewer = viewer
+        self._map_2d_window = window
+        return viewer
+
+    def _open_in_map_2d(self, product: OutputProduct) -> None:
+        viewer = self._ensure_map_2d()
+        viewer.add_product(product)
+
+    def _open_all_in_map_2d(self) -> None:
+        items = self._available_2d_products()
+        if not items:
+            return
+        viewer = self._ensure_map_2d()
+        for p in items:
+            viewer.add_product(p)
+        viewer.fit_all()
 
     def _open_preview(self, product: OutputProduct) -> None:
         from lynceus.ui.preview_window import show_preview
@@ -281,8 +366,8 @@ class OutputsPanel(QWidget):
         target = product.path or first_tile
         if not target:
             return
-        folder = os.path.dirname(target)
-        if os.path.isdir(folder):
+        folder = os.path.dirname(target)  # noqa: PTH120  # dirname("") must stay empty
+        if os.path.isdir(folder):  # noqa: PTH112  # empty folder must be false
             QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
 
     def _prune_closed_viewers(self) -> None:
@@ -294,6 +379,16 @@ def _flow_text(product: OutputProduct) -> str:
     if len(product.flow) < 2:
         return ""
     return render_flow(product.flow, t)
+
+
+def _make_group_header(label: str) -> QTreeWidgetItem:
+    """Create a bold, full-tooltip group header item for the outputs tree."""
+    item = QTreeWidgetItem([label])
+    font = item.font(0)
+    font.setBold(True)
+    item.setFont(0, font)
+    item.setToolTip(0, label)
+    return item
 
 
 def _item_for_product(product: OutputProduct, label: str | None = None) -> QTreeWidgetItem:
@@ -309,10 +404,15 @@ def _item_for_product(product: OutputProduct, label: str | None = None) -> QTree
     flow = _flow_text(product)
     if flow:
         tip = f"{tip}\n{flow}" if tip else flow
-    item = QTreeWidgetItem(
-        [label or name, _kind_label(product.viewer), _human_size(product.size)]
-    )
+    kind_text = _kind_label(product.viewer)
+    size_text = _human_size(product.size)
+    item = QTreeWidgetItem([label or name, kind_text, size_text])
     item.setData(0, Qt.ItemDataRole.UserRole, product)
+    item.setTextAlignment(2, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
     if tip:
         item.setToolTip(0, tip)
+    if kind_text:
+        item.setToolTip(1, kind_text)
+    if size_text:
+        item.setToolTip(2, size_text)
     return item

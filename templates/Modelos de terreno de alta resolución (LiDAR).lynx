@@ -80,16 +80,16 @@
       "src_out": 1,
       "dst": "2b2c7799",
       "dst_in": 0,
-      "out_type": "dtm_mosaic",
-      "in_type": "dtm_mosaic"
+      "out_type": "raster",
+      "in_type": "raster"
     },
     {
       "src": "0930636f",
       "src_out": 1,
       "dst": "2b2c7799",
       "dst_in": 1,
-      "out_type": "dsm_mosaic",
-      "in_type": "dsm_mosaic"
+      "out_type": "raster",
+      "in_type": "raster"
     },
     {
       "src": "5b1a7730",
@@ -105,12 +105,189 @@
     "cx": 184.20675105485233,
     "cy": -23.48945147679325
   },
-  "name": "Modelos de terreno de alta resolución (LiDAR)",
+  "name": "High-Resolution Terrain Models (LiDAR)",
   "template": {
-    "name": "Modelos de terreno de alta resolución (LiDAR)",
-    "description": "Modelo de altura de dosel (CHM) a 0.3 m desde un archivo LiDAR (.las/.laz): clasifica el suelo con PMF, genera DTM y DSM, y los resta para el CHM. Parte de una nube que ya pasó limpieza (o se ve bastante limpia): no hay filtrado de ruido aquí, así que con nubes ruidosas agrega la cadena de limpieza antes del Classify. Elige tu archivo LiDAR en el Load y corre: obtienes los tres mosaicos listos para QGIS con estilos incluidos. Para terreno llano/agrícola puedes cambiar el método a SMRF en el nodo Classify.",
+    "name": "High-Resolution Terrain Models (LiDAR)",
+    "description": "0.3 m Canopy Height Model (CHM) from a LiDAR file (.las/.laz): classifies ground with PMF, builds DTM and DSM, and subtracts them for the CHM. Assumes an already cleaned (or fairly clean) cloud — add noise filtering before Classify for noisy flights. Pick your LiDAR file in Load and run to export all three QGIS-ready mosaics with styles. For flat/agricultural terrain, switch Classify Ground to SMRF.",
     "author": "Taritolay, Nicolás Daniel",
     "version": "0.1",
-    "tags": ["lidar", "chm", "dtm", "dsm", "dosel", "terreno"]
+    "tags": [
+      "lidar",
+      "chm",
+      "dtm",
+      "dsm",
+      "canopy",
+      "terrain"
+    ],
+    "i18n": {
+      "ar": {
+        "name": "نماذج تضاريس عالية الدقة (LiDAR)",
+        "description": "نموذج ارتفاع المظلة الشجرية (CHM) بدقة 0.3 م من ملف LiDAR (.las/.laz): يصنّف الأرض بخوارزمية PMF، ويبني DTM و DSM، ثم يطرحهما لاستخراج CHM. يفترض سحابة منظّفة مسبقاً (أو نظيفة نسبياً) — أضف ترشيح الضوضاء قبل Classify للرحلات ذات الضوضاء. اختر ملف LiDAR في Load وشغّل المسار لتصدير الموزاييك الثلاثة جاهزة لـ QGIS مع أنماطها. للتضاريس المسطحة أو الزراعية، بدّل Classify Ground إلى SMRF.",
+        "tags": [
+          "lidar",
+          "chm",
+          "dtm",
+          "dsm",
+          "مظلة-شجرية",
+          "تضاريس"
+        ]
+      },
+      "bn": {
+        "name": "উচ্চ-রেজোলিউশনের ভূপ্রকৃতি মডেল (LiDAR)",
+        "description": "LiDAR ফাইল (.las/.laz) থেকে 0.3 m ক্যানোপি হাইট মডেল (CHM): PMF দিয়ে গ্রাউন্ড শ্রেণিবদ্ধ করে, DTM ও DSM তৈরি করে এবং CHM পেতে সেগুলো বিয়োগ করে। এটি ধরে নেয় ক্লাউড ইতিমধ্যে পরিষ্কার (বা মোটামুটি পরিষ্কার) — নয়েজযুক্ত ফ্লাইটের জন্য Classify-এর আগে নয়েজ ফিল্টারিং যোগ করুন। স্টাইলসহ তিনটি QGIS-প্রস্তুত মোজাইক এক্সপোর্ট করতে Load-এ LiDAR ফাইল নির্বাচন করে চালান। সমতল বা কৃষিজমির জন্য Classify Ground পরিবর্তন করে SMRF দিন।",
+        "tags": [
+          "lidar",
+          "chm",
+          "dtm",
+          "dsm",
+          "ক্যানোপি",
+          "ভূপ্রকৃতি"
+        ]
+      },
+      "de": {
+        "name": "Hochauflösende Geländemodelle (LiDAR)",
+        "description": "0,3-m-Kronenhöhenmodell (CHM) aus einer LiDAR-Datei (.las/.laz): klassifiziert den Boden mit PMF, erstellt DTM und DSM und subtrahiert sie für das CHM. Setzt eine bereits bereinigte (oder weitgehend saubere) Punktwolke voraus — fügen Sie bei verrauschten Flügen vor Classify eine Rauschfilterung hinzu. Wählen Sie Ihre LiDAR-Datei in Load aus und starten Sie den Lauf, um alle drei Mosaike QGIS-fertig mit Stilen zu exportieren. Für flaches oder landwirtschaftliches Gelände stellen Sie Classify Ground auf SMRF um.",
+        "tags": [
+          "lidar",
+          "chm",
+          "dtm",
+          "dsm",
+          "kronendach",
+          "gelaende"
+        ]
+      },
+      "es": {
+        "name": "Modelos de terreno de alta resolución (LiDAR)",
+        "description": "Modelo de Altura de Dosel (CHM) a 0,3 m desde un archivo LiDAR (.las/.laz): clasifica suelo con PMF, genera DTM y DSM, y los resta para obtener el CHM. Asume una nube ya limpia (o razonablemente limpia); agrega filtrado de ruido antes de Clasificar en vuelos ruidosos. Elige tu archivo LiDAR en Cargar y ejecuta para exportar los tres mosaicos listos para QGIS con estilos. Para terreno llano o agrícola, cambia Clasificar suelo a SMRF.",
+        "tags": [
+          "lidar",
+          "chm",
+          "dtm",
+          "dsm",
+          "dosel",
+          "terreno"
+        ]
+      },
+      "fr": {
+        "name": "Modèles de terrain haute résolution (LiDAR)",
+        "description": "Modèle de hauteur de canopée (CHM) à 0,3 m à partir d'un fichier LiDAR (.las/.laz) : classe le sol avec PMF, génère le DTM et le DSM puis les soustrait pour obtenir le CHM. Suppose un nuage déjà nettoyé (ou relativement propre) — ajoutez un filtrage du bruit avant Classify pour les vols bruités. Choisissez votre fichier LiDAR dans Load et exécutez pour exporter les trois mosaïques prêtes pour QGIS avec styles. Pour les terrains plats ou agricoles, basculez Classify Ground sur SMRF.",
+        "tags": [
+          "lidar",
+          "chm",
+          "dtm",
+          "dsm",
+          "canopee",
+          "terrain"
+        ]
+      },
+      "hi": {
+        "name": "उच्च-रिज़ॉल्यूशन भूभाग मॉडल (LiDAR)",
+        "description": "LiDAR फ़ाइल (.las/.laz) से 0.3 m कैनोपी हाइट मॉडल (CHM): PMF से ग्राउंड वर्गीकृत करता है, DTM और DSM बनाता है, और CHM पाने के लिए उन्हें घटाता है। यह मानता है कि क्लाउड पहले से साफ़ (या काफ़ी हद तक साफ़) है — शोर वाली उड़ानों के लिए Classify से पहले नॉइज़ फ़िल्टरिंग जोड़ें। Load में अपनी LiDAR फ़ाइल चुनें और स्टाइल सहित तीनों QGIS-तैयार मोज़ेक निर्यात करने के लिए चलाएँ। समतल या कृषि भूमि के लिए Classify Ground को SMRF पर बदलें।",
+        "tags": [
+          "lidar",
+          "chm",
+          "dtm",
+          "dsm",
+          "कैनोपी",
+          "भूभाग"
+        ]
+      },
+      "id": {
+        "name": "Model Medan Resolusi Tinggi (LiDAR)",
+        "description": "Model Tinggi Kanopi (CHM) 0,3 m dari file LiDAR (.las/.laz): mengklasifikasikan tanah dengan PMF, membangun DTM dan DSM, lalu mengurangkannya untuk menghasilkan CHM. Mengasumsikan cloud sudah bersih (atau cukup bersih) — tambahkan penyaringan derau sebelum Classify untuk penerbangan yang berderau. Pilih file LiDAR Anda di Load lalu jalankan untuk mengekspor ketiga mosaik siap pakai QGIS lengkap dengan gaya. Untuk medan datar atau pertanian, ubah Classify Ground ke SMRF.",
+        "tags": [
+          "lidar",
+          "chm",
+          "dtm",
+          "dsm",
+          "kanopi",
+          "medan"
+        ]
+      },
+      "it": {
+        "name": "Modelli del terreno ad alta risoluzione (LiDAR)",
+        "description": "Canopy Height Model (CHM) a 0,3 m da un file LiDAR (.las/.laz): classifica il terreno con PMF, costruisce DTM e DSM e li sottrae per ricavare il CHM. Presuppone una nuvola già pulita (o sufficientemente pulita) — aggiungi un filtro del rumore prima di Classify per voli rumorosi. Seleziona il file LiDAR in Load ed esegui per esportare tutti e tre i mosaici pronti per QGIS con stili. Per terreni pianeggianti o agricoli, imposta Classify Ground su SMRF.",
+        "tags": [
+          "lidar",
+          "chm",
+          "dtm",
+          "dsm",
+          "chioma",
+          "terreno"
+        ]
+      },
+      "ja": {
+        "name": "高解像度地形モデル（LiDAR）",
+        "description": "LiDAR ファイル (.las/.laz) から 0.3 m 解像度の樹冠高モデル（CHM）を生成します：PMF で地盤点を分類して DTM と DSM を構築し、両者の差分から CHM を算出します。すでにノイズ除去済み（または比較的クリーン）な点群を前提としています — ノイズの多い計測では Classify の前にノイズフィルタリングを追加してください。Load で LiDAR ファイルを選択して実行すると、3つのモザイクすべてがスタイル付きで QGIS 向けにエクスポートされます。平坦地や農地では Classify Ground を SMRF に切り替えてください。",
+        "tags": [
+          "lidar",
+          "chm",
+          "dtm",
+          "dsm",
+          "樹冠",
+          "地形"
+        ]
+      },
+      "ko": {
+        "name": "고해상도 지형 모델 (LiDAR)",
+        "description": "LiDAR 파일(.las/.laz)에서 0.3m 수관고 모델(CHM)을 생성합니다: PMF로 지면을 분류하고 DTM과 DSM을 생성한 뒤 둘을 빼서 CHM을 구합니다. 이미 정제되었거나 비교적 깨끗한 포인트 클라우드를 전제로 합니다 — 노이즈가 많은 비행 데이터는 Classify 앞에 노이즈 필터링을 추가하세요. Load에서 LiDAR 파일을 선택해 실행하면 세 가지 모자이크가 모두 스타일과 함께 QGIS용으로 내보내집니다. 평탄지나 농경지에서는 Classify Ground를 SMRF로 전환하세요.",
+        "tags": [
+          "lidar",
+          "chm",
+          "dtm",
+          "dsm",
+          "수관",
+          "지형"
+        ]
+      },
+      "pl": {
+        "name": "Wysokorozdzielcze modele terenu (LiDAR)",
+        "description": "Model wysokości koron (CHM) o rozdzielczości 0,3 m z pliku LiDAR (.las/.laz): klasyfikuje grunt metodą PMF, buduje DTM i DSM oraz odejmuje je w celu uzyskania CHM. Zakłada wstępnie oczyszczoną (lub względnie czystą) chmurę — w przypadku zaszumionych nalotów dodaj filtrowanie szumu przed Classify. Wskaż plik LiDAR w Load i uruchom, aby wyeksportować wszystkie trzy mozaiki jako gotowe dla QGIS wraz ze stylami. Dla terenów płaskich lub rolniczych przełącz Classify Ground na SMRF.",
+        "tags": [
+          "lidar",
+          "chm",
+          "dtm",
+          "dsm",
+          "korony",
+          "teren"
+        ]
+      },
+      "pt-BR": {
+        "name": "Modelos de Terreno de Alta Resolução (LiDAR)",
+        "description": "Modelo de Altura do Dossel (CHM) de 0,3 m a partir de um arquivo LiDAR (.las/.laz): classifica o solo com PMF, constrói DTM e DSM e os subtrai para obter o CHM. Pressupõe uma nuvem já limpa (ou razoavelmente limpa) — adicione filtragem de ruído antes de Classify para voos ruidosos. Selecione seu arquivo LiDAR em Load e execute para exportar todos os três mosaicos prontos para QGIS com estilos. Para terrenos planos ou agrícolas, altere Classify Ground para SMRF.",
+        "tags": [
+          "lidar",
+          "chm",
+          "dtm",
+          "dsm",
+          "dossel",
+          "terreno"
+        ]
+      },
+      "ru": {
+        "name": "Модели рельефа высокого разрешения (LiDAR)",
+        "description": "Модель высоты полога (CHM) с разрешением 0,3 м из файла LiDAR (.las/.laz): классифицирует землю методом PMF, строит DTM и DSM и вычитает их для получения CHM. Предполагается уже очищенное (или достаточно чистое) облако — для зашумлённых залётов добавьте фильтрацию шума перед Classify. Выберите файл LiDAR в узле Load и запустите расчёт, чтобы экспортировать все три мозаики готовыми для QGIS со стилями. Для ровной или сельскохозяйственной местности переключите Classify Ground на SMRF.",
+        "tags": [
+          "lidar",
+          "chm",
+          "dtm",
+          "dsm",
+          "полог",
+          "рельеф"
+        ]
+      },
+      "zh": {
+        "name": "高分辨率地形模型（LiDAR）",
+        "description": "从 LiDAR 文件 (.las/.laz) 生成 0.3 m 冠层高度模型 (CHM)：使用 PMF 进行地面点分类，构建 DTM 与 DSM，并将两者相减得到 CHM。假定输入点云已去噪（或较为干净）——若航测噪声较多，请在 Classify 之前添加去噪滤波。在 Load 中选择您的 LiDAR 文件并运行，即可导出附带样式的三个 QGIS 就绪镶嵌栅格。对于平坦或农田地形，请将 Classify Ground 切换为 SMRF。",
+        "tags": [
+          "lidar",
+          "chm",
+          "dtm",
+          "dsm",
+          "冠层",
+          "地形"
+        ]
+      }
+    }
   }
 }

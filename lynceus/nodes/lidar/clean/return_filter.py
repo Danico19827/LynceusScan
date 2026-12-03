@@ -16,19 +16,22 @@ from lynceus.nodes.ports import PortType
 
 NODE_ID = "lynceus.nodes.lidar.clean.return_filter"
 NODE_NAME = "Filter by Return"
-NODE_CATEGORY = "LiDAR"
+NODE_CATEGORY = "Geospatial/LiDAR"
 
 NODE_SUBCATEGORY = "Cleaning"
 
 NODE_DESCRIPTION = (
-    "<b>Filter by Return</b> -- Keep by Pulse Position<br><br>"
-    "Keeps only the selected returns of each pulse (first/last/single/"
-    "multiple) and deletes the rest permanently. Single-return pulses are "
-    "solid surfaces; multiple returns mark porous targets (canopy, wires, "
-    "fences).<br><br>"
-    "<b>Tips:</b> First returns for surfaces and canopy tops, last returns "
-    "for ground under vegetation. This node always removes (never tags): "
-    "review on a sample before chaining deletes."
+    "<b>Filter by Return</b> -- Select by Laser Pulse Echo<br><br>"
+    "Keeps points based on their arrival order within each laser pulse -- "
+    "such as <i>First returns</i> (treetops and roofs), <i>Last returns</i> "
+    "(ground beneath leaves), <i>Single</i> (solid targets), or "
+    "<i>Multiple</i> (porous foliage).<br><br>"
+    "<b>How it works:</b> Reads each point's pulse return order and deletes "
+    "returns that do not match your choice (supports both LAS 1.4 and older "
+    "LAS formats).<br><br>"
+    "<b>Tips:</b> Keep <i>First returns</i> before surface mapping when you "
+    "want clean upper-canopy surfaces, or isolate <i>Last returns</i> to focus "
+    "on ground-penetrating echoes under trees."
 )
 
 INPUTS = (PortType.POINT_CLOUD,)
@@ -45,17 +48,27 @@ PROCESSING_SPECS = {
         "return_mode": {
             "type": "str",
             "default": "first",
-            "options": ["first", "last", "single", "multiple"],
-            "description": "Which returns to keep by pulse position.",
-            "impact": "First returns outline surfaces and canopy tops; last returns reach the ground under vegetation. Single keeps only solid-surface pulses; multiple keeps only porous targets (canopy, wires). Dropped points are deleted permanently.",
+            "label": "Returns to keep",
+            "options": [
+                ("First returns (upper surface / canopy top)", "first"),
+                ("Last returns (deepest / ground-reaching)", "last"),
+                ("Single returns only (solid hard surfaces)", "single"),
+                ("Multiple returns only (foliage / wires)", "multiple"),
+            ],
+            "option_hints": {
+                "first": "Keeps return #1 of every laser shot -- outlines roofs, outer canopy, and exposed terrain cleanly.",
+                "last": "Keeps the final echo of every laser shot -- ignores upper branches and favors echoes reaching near the ground.",
+                "single": "Keeps only pulses with a single echo -- highlights solid pavement, roofs, and open bare ground.",
+                "multiple": "Keeps only echoes from pulses that split two or more times -- highlights tree crowns, understory, and power lines.",
+            },
+            "description": "Which laser pulse return order to keep.",
+            "impact": "Non-matching returns are deleted from this branch; wire an untouched branch from Load LAS/LAZ if another product needs all echoes.",
             "group": "Returns",
         },
     },
 }
 
 
-def get_config_defaults() -> dict:
-    return {k: v["default"] for k, v in PROCESSING_SPECS["config_schema"].items()}
 
 
 def tile_return_filter(tile: dict, ctx: dict) -> dict:

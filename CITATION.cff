@@ -9,17 +9,23 @@ authors:
   - family-names: Taritolay
     given-names: Nicolás Daniel
     email: lynceusscan@gmail.com
-version: 0.1.0b5
+version: 0.1.0b6
 repository-code: "https://github.com/Danico19827/LynceusScan"
 license: GPL-3.0-or-later
-abstract: "Node-based GUI for large-scale LiDAR processing: tiled parallel
-  pipelines, terrain products (DTM/DSM/CHM), forestry metrics and project
-  templates."
+abstract: "Out-of-core visual ETL desktop application and headless CLI for
+  large-scale geospatial workflows: tiled parallel LiDAR processing
+  (DTM/DSM/CHM, ground classification, contours), raster & satellite STAC
+  imagery analysis, vector/tabular transforms, and automated QGIS (.qgz)
+  project generation."
 keywords:
   - etl
   - geospatial
   - lidar
   - point-cloud
+  - raster
+  - satellite-imagery
+  - stac
+  - qgis
   - forestry
   - DTM
   - CHM

@@ -50,8 +50,9 @@ class ReadRampStopsTests(unittest.TestCase):
             minimum, maximum, stops = parsed
             self.assertEqual((minimum, maximum), (10.0, 73.0))
             self.assertEqual(len(stops), len(RAMPS["slope"]["stops"]))
+            # Stops and reference ramp are length-checked above.
             for (value, color, _label), (pos, want, _wlabel) in zip(
-                stops, RAMPS["slope"]["stops"]
+                stops, RAMPS["slope"]["stops"], strict=True
             ):
                 self.assertAlmostEqual(
                     value, 10.0 + pos * 63.0, places=4)
@@ -897,6 +898,121 @@ class RasterStatsStreamTests(unittest.TestCase):
             assert parsed is not None
             self.assertAlmostEqual(parsed[0], float(arr.min()), places=2)
             self.assertAlmostEqual(parsed[1], float(arr.max()), places=2)
+
+    def test_style_outputs_parallel_dedup_and_fixed_ramps(self) -> None:
+        from lynceus.processing.qml_style import read_ramp_stops, style_outputs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rng = np.random.default_rng(14)
+            dtm = _write_tif(
+                root / "dtm_mosaic.tif",
+                rng.uniform(200.0, 300.0, (64, 64)).astype(np.float32),
+                -9999.0,
+            )
+            hs = _write_tif(
+                root / "hillshade.tif",
+                rng.uniform(10.0, 200.0, (64, 64)).astype(np.float32),
+                -9999.0,
+            )
+            asp = _write_tif(
+                root / "aspect.tif",
+                rng.uniform(0.0, 350.0, (64, 64)).astype(np.float32),
+                -9999.0,
+            )
+            void_hs = _write_tif(
+                root / "hillshade_void.tif",
+                np.full((64, 64), -9999.0, dtype=np.float32),
+                -9999.0,
+            )
+
+            outputs = {
+                # Advertise the same path under two keys -> must deduplicate to 1 QML write
+                "n_dtm": {"file": str(dtm), "raster": str(dtm)},
+                "n_hs": {"file": str(hs)},
+                "n_asp": {"file": str(asp)},
+                "n_void": {"file": str(void_hs)},
+            }
+            specs = {
+                "n_hs": {"hillshade.tif": "hillshade"},
+                "n_asp": {"aspect.tif": "aspect"},
+                "n_void": {"hillshade_void.tif": "hillshade"},
+            }
+            written = style_outputs(outputs, specs)
+            self.assertEqual(written, 3)
+            self.assertFalse(void_hs.with_suffix(".qml").exists())
+            self.assertEqual(read_ramp_stops(str(hs.with_suffix(".qml")))[:2], (0.0, 255.0))
+            self.assertEqual(read_ramp_stops(str(asp.with_suffix(".qml")))[:2], (0.0, 360.0))
+
+    def test_multiband_qml_applies_band_scales_and_offsets(self) -> None:
+        import xml.etree.ElementTree as ET
+        import rasterio
+        from rasterio.transform import from_origin
+        from lynceus.processing.qml_style import generate_multiband_qml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "satellite_imagery.tif"
+            rng = np.random.default_rng(7)
+            data = rng.integers(200, 2501, size=(3, 64, 64), dtype=np.uint16)
+            with rasterio.open(
+                path,
+                "w",
+                driver="GTiff",
+                height=64,
+                width=64,
+                count=3,
+                dtype="uint16",
+                nodata=65535,
+                crs="EPSG:32720",
+                transform=from_origin(500000.0, 7500000.0, 10.0, 10.0),
+            ) as dst:
+                dst.scales = (0.0001, 0.0001, 0.0001)
+                dst.offsets = (0.0, 0.0, 0.0)
+                dst.write(data)
+
+            self.assertTrue(generate_multiband_qml(str(path)))
+            root = ET.parse(path.with_suffix(".qml")).getroot()
+            for tag in ("redContrastEnhancement", "greenContrastEnhancement", "blueContrastEnhancement"):
+                lo = float(root.findtext(f".//{tag}/minValue"))
+                hi = float(root.findtext(f".//{tag}/maxValue"))
+                self.assertGreaterEqual(lo, 0.01)
+                self.assertLessEqual(hi, 0.30)
+                self.assertGreater(hi, lo)
+
+    def test_vector_qml_never_clips_single_feature_by_rounding_lower(self) -> None:
+        import json
+        import xml.etree.ElementTree as ET
+        from lynceus.processing.qml_style import style_vector_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vpath = Path(tmp) / "scan_boundary.geojson"
+            area_val = 4.6632  # .1f would round UP to 4.7, hiding the feature in QGIS
+            vpath.write_text(
+                json.dumps(
+                    {
+                        "type": "FeatureCollection",
+                        "features": [
+                            {
+                                "type": "Feature",
+                                "properties": {"area_ha": area_val},
+                                "geometry": {
+                                    "type": "Polygon",
+                                    "coordinates": [[[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]],
+                                },
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(style_vector_file(str(vpath), field="area_ha"))
+            root = ET.parse(vpath.with_suffix(".qml")).getroot()
+            ranges = root.findall(".//range")
+            self.assertEqual(len(ranges), 5)
+            lo0 = float(ranges[0].get("lower"))
+            hi0 = float(ranges[0].get("upper"))
+            self.assertLessEqual(lo0, area_val)
+            self.assertGreaterEqual(hi0, area_val)
 
 
 if __name__ == "__main__":

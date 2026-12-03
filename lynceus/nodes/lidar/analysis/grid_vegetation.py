@@ -2,64 +2,71 @@
 # Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
 """Node -- Grid Vegetation (per-cell vegetation statistics from points).
 
-Tile task: normalizes heights against a wired DTM mosaic when the optional
-DTM input is connected (per-point ground sampling, exact on any slope),
-and falls back to the tile ground median otherwise (self-contained, no
-DTM needed, approximate on slopes). Vegetation points are binned into
-global grid cells with 1 m histograms. Tiles without ground points
-produce no partials (there is no datum to normalize against). Barrier
-task: merges partials exactly by cell key and derives distributional
-metrics (percentiles, LAI, VCI, FHD, stratum densities, L-skewness).
+Tile task: normalizes heights against a wired DTM (bilinear sampling) when
+available, or interpolates the tile's ground points with IDW when not.
+Tiles without a datum (no DTM and no ground points) or without a
+classification dimension write explicit NODATA rows and warn: point metrics
+never fall back to absolute heights or unclassified returns.
+Vegetation returns are binned into global grid cells with 1 m histograms;
+first returns feed canopy cover and effective LAI (FUSION/lidR semantics).
+Barrier task: merges partials exactly by cell key and derives
+distributional metrics (percentiles, LAIe, gap fraction, FHD, Shannon
+entropy, stratum fractions, Bowley skewness).
 
 Histogram-estimated metrics (percentiles and everything derived from the
-distribution shape) are approximations at 1 m binning, consistent with the
-histogram metrics of area-based forestry. Counts, sums, min/max and covers
-are exact.
+distribution shape) are approximations at 1 m binning. Counts, sums, covers
+and first-return denominators are exact.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
+
+from lynceus.nodes import _veg_metrics as vm
 from lynceus.nodes._point_source import clean_crs, point_src
 from lynceus.nodes.ports import PortDef, PortType
 
 NODE_ID = "lynceus.nodes.lidar.analysis.grid_vegetation"
 NODE_NAME = "Grid Vegetation"
-NODE_CATEGORY = "LiDAR"
+NODE_CATEGORY = "Geospatial/LiDAR"
 
 NODE_SUBCATEGORY = "Analysis"
 
 NODE_DESCRIPTION = (
-    "<b>Grid Vegetation</b> -- Per-Cell Vegetation Statistics<br><br>"
-    "Computes vegetation structure per grid cell from normalized point "
-    "heights: percentiles, canopy cover, LAI, VCI, FHD and stratum "
-    "densities. No CHM needed: heights normalize by the tile ground "
-    "median.<br><br>"
-    "<b>Process:</b> Vegetation points are binned into global grid cells "
-    "with 1 m histograms in one streaming pass; tables merge exactly by "
-    "cell key.<br><br>"
-    "<b>Tips:</b> Percentiles and diversity indices are histogram estimates "
-    "(1 m bins). Cells without vegetation produce no rows."
+    "<b>Grid Vegetation</b> -- Forest &amp; Canopy Structure<br><br>"
+    "Measures vertical vegetation structure inside each grid square -- height "
+    "percentiles (p10-p99), canopy cover, effective Leaf Area Index (LAI), gap "
+    "fraction, foliage height diversity, and height strata.<br><br>"
+    "<b>How it works:</b> Converts elevations into height above ground using an "
+    "optional wired <i>DTM</i> (or nearby ground points when no DTM is "
+    "connected), then builds 1 m vertical profiles per cell matching forestry "
+    "standards (FUSION/lidR) and saves a GPKG vector grid plus CSV table.<br><br>"
+    "<b>Tips:</b> Wiring a <i>DTM</i> gives the cleanest terrain reference on "
+    "slopes. Keep <i>Exclude overlap</i> on so double-scanned swath edges do not "
+    "bias cover estimates. For sparse surveys, use 5-20 m cells."
 )
 
-INPUTS = (PortType.POINT_CLOUD, PortDef(PortType.DTM_MOSAIC, required=False))
-OUTPUTS = (PortType.GRID_VEGETATION,)
+INPUTS = (PortType.POINT_CLOUD, PortDef(PortType.RASTER, "DTM", required=False))
+OUTPUTS = (PortType.VECTOR,)
 
-HIST_BINS = 61
-HIST_MAX_M = 60.0
+HIST_MAX_M = float(vm.DEFAULT_MAX_HEIGHT_M)
+HIST_BINS = vm.hist_bins(vm.DEFAULT_MAX_HEIGHT_M)
 
 METRICS_COMPUTED = (
     "point_count",
+    "first_return_count",
     "cover",
     "lai",
-    "vci",
+    "lai_saturated",
+    "gap_fraction",
     "fhd",
     "shannon_h",
-    "density_0_2m",
-    "density_2_10m",
-    "density_above_10m",
-    "l_skewness",
+    "frac_0_2m",
+    "frac_2_10m",
+    "frac_above_10m",
+    "quantile_skewness",
     "p10",
     "p25",
     "p50",
@@ -71,7 +78,16 @@ METRICS_COMPUTED = (
 )
 """Final metric columns, in order (gallery sidecar + viewer default)."""
 
-BOOKKEEPING_COLS = ("cell_col", "cell_row", "gid")
+DEPRECATED_ALIASES = {
+    "vci": "gap_fraction",
+    "l_skewness": "quantile_skewness",
+    "density_0_2m": "frac_0_2m",
+    "density_2_10m": "frac_2_10m",
+    "density_above_10m": "frac_above_10m",
+}
+"""Old column names written alongside the canonical ones (deprecated)."""
+
+BOOKKEEPING_COLS = ("cell_col", "cell_row", "gid", "n_returns")
 
 PERCENTILES = (10, 25, 50, 75, 90, 95, 99)
 
@@ -83,8 +99,8 @@ PROCESSING_SPECS = {
     "tile_task": "tile_grid_vegetation",
     "barrier_task": "barrier_grid_vegetation",
     "input_port": "point_cloud",
-    "output_files": {"grid_vegetation": "grid_vegetation.gpkg"},
-    "output_port": "grid_vegetation",
+    "output_files": {"vector": "grid_vegetation.gpkg"},
+    "output_port": "vector",
     "input_globs": ("grid_vegetation/**/*.gpkg",),
     "output_globs": (
         "grid_vegetation/**/*.gpkg",
@@ -97,53 +113,108 @@ PROCESSING_SPECS = {
         "resolution": {
             "type": "float",
             "default": 1.0,
-            "minimum": 0.1,
+            "minimum": 0.01,
             "maximum": 10.0,
-            "description": "Grid cell size in meters for the metrics grid.",
-            "impact": "Smaller cells reveal finer density detail but increase row counts and file size.",
+            "label": "Grid cell size (m)",
+            "description": "Size in meters of each square analysis cell.",
+            "impact": "Forestry stand metrics typically use 10-20 m cells (or 1-5 m for fine mapping) so every cell holds enough vegetation points for reliable percentiles.",
             "group": "Grid",
-        },
-        "nodata_value": {
-            "type": "float",
-            "default": -9999.0,
-            "minimum": -99999.0,
-            "maximum": 99999.0,
-            "description": "Value used for missing statistics (empty dimensions).",
-            "impact": "Should match the convention of your GIS software. Almost always -9999.0.",
-            "group": "Advanced",
-            "advanced": True,
         },
         "canopy_threshold_m": {
             "type": "float",
             "default": 2.0,
             "minimum": 0.0,
             "maximum": 50.0,
-            "description": "Minimum height (meters) to consider a point as canopy.",
-            "impact": "Used by canopy_cover and LAI calculations. Lower values include more of the understory as 'canopy', increasing cover estimates. Higher values restrict to dominant canopy only.",
+            "label": "Canopy height cutoff (m)",
+            "description": "Minimum height above ground in meters for a return to count as tree canopy.",
+            "impact": "Governs canopy cover, LAI, and gap fraction. Raise (3-5 m) to ignore tall shrubs; lower (0.5-1.5 m) to include young regeneration.",
             "group": "Vegetation",
+        },
+        "max_height_m": {
+            "type": "int",
+            "default": vm.DEFAULT_MAX_HEIGHT_M,
+            "minimum": 5,
+            "maximum": 200,
+            "label": "Max canopy height bin (m)",
+            "description": "Upper ceiling in meters of the 1 m vertical height profile.",
+            "impact": "Returns taller than this accumulate in the top bin without being dropped. Raise above 60 m for giant conifers or tropical emergents.",
+            "group": "Vegetation",
+        },
+        "vegetation_classes": {
+            "type": "str",
+            "default": "",
+            "label": "Vegetation class IDs",
+            "description": "Optional comma-separated ASPRS classes counted as vegetation (empty = all except ground and noise).",
+            "impact": "Leave empty unless urban buildings are still in the cloud -- then type 3,4,5 (low/medium/high vegetation) so roofs do not look like trees.",
+            "group": "Vegetation",
+        },
+        "exclude_overlap": {
+            "type": "bool",
+            "default": True,
+            "label": "Exclude flight-line overlap",
+            "description": "Ignores points carrying the LAS flight-line overlap flag.",
+            "impact": "Prevents double-scanned swath borders from distorting density and vertical weights. Turn off only if overlap flags mark whole flight lines wrongly.",
+            "group": "Quality",
+        },
+        "min_points_per_cell": {
+            "type": "int",
+            "default": 1,
+            "minimum": 1,
+            "maximum": 100000,
+            "label": "Min points for stats",
+            "description": "Minimum valid vegetation points a cell needs before structural metrics are reported.",
+            "impact": "Raising this (for example to 20-50 points on forestry plots) filters out sparse, noisy cells while still keeping point counts.",
+            "group": "Quality",
+            "advanced": True,
         },
         "lai_k": {
             "type": "float",
             "default": 0.5,
             "minimum": 0.1,
             "maximum": 2.0,
-            "description": "Beer-Lambert extinction coefficient (k) for LAI estimation.",
-            "impact": "Controls the relationship between canopy cover and LAI. Lower k values produce higher LAI estimates for the same cover. Typical range for forests: 0.4-0.7.",
+            "label": "LAI extinction coefficient (k)",
+            "description": "Beer-Lambert light extinction factor translating canopy cover into effective LAI.",
+            "impact": "Standard random foliage angle uses k = 0.5. Lower k yields higher LAI for the same canopy cover; conifers often use 0.4-0.6.",
             "group": "Vegetation",
+            "advanced": True,
         },
-        "vegetation_classes": {
-            "type": "str",
-            "default": "",
-            "description": "LAS classes counted as vegetation (comma-separated).",
-            "impact": "Empty (default) counts every class except ground (2) and noise (7, 18). List specific classes (e.g. 3,4,5) to restrict vegetation to them; class 2 is always excluded and counted as ground instead.",
+        "lai_max": {
+            "type": "float",
+            "default": vm.DEFAULT_LAI_MAX,
+            "minimum": 1.0,
+            "maximum": 50.0,
+            "label": "Max effective LAI cap",
+            "description": "Saturation ceiling applied when canopy cover approaches 100%.",
+            "impact": "Prevents closed-canopy cells from spiking to infinity; saturated cells set lai_saturated = 1 in the output table.",
             "group": "Vegetation",
+            "advanced": True,
+        },
+        "ground_radius_m": {
+            "type": "float",
+            "default": vm.DEFAULT_GROUND_RADIUS_M,
+            "minimum": 1.0,
+            "maximum": 500.0,
+            "label": "Fallback ground search radius (m)",
+            "description": "Search distance in meters around nearby ground points when no DTM input is connected.",
+            "impact": "Ignored when a DTM is wired. Raise in dense closed forests with few ground hits; lower to avoid inventing heights across large unmeasured gaps.",
+            "group": "Quality",
+            "advanced": True,
+        },
+        "nodata_value": {
+            "type": "float",
+            "default": -9999.0,
+            "minimum": -99999.0,
+            "maximum": 99999.0,
+            "label": "Missing-stat value (NoData)",
+            "description": "Numeric code written to cells lacking valid ground reference or meeting minimum counts.",
+            "impact": "Standard GIS convention is -9999.0. Change only if downstream software requires a different value.",
+            "group": "Advanced",
+            "advanced": True,
         },
     },
 }
 
 
-def get_config_defaults() -> dict:
-    return {k: v["default"] for k, v in PROCESSING_SPECS["config_schema"].items()}
 
 
 def _parse_vegetation_classes(raw: str) -> set[int] | None:
@@ -161,8 +232,6 @@ def _parse_vegetation_classes(raw: str) -> set[int] | None:
 
 
 def _vegetation_mask(cls, allowed):
-    import numpy as np
-
     if allowed is None:
         return (cls != 2) & (cls != 7) & (cls != 18)
     keep = np.zeros(cls.shape, dtype=bool)
@@ -171,7 +240,11 @@ def _vegetation_mask(cls, allowed):
     return keep
 
 
-def _empty_frame(crs):
+def _hist_columns(nbins: int) -> list[str]:
+    return [f"h{b}" for b in range(nbins)] + [f"f{b}" for b in range(nbins)]
+
+
+def _empty_frame(crs, nbins: int = HIST_BINS):
     import geopandas as gpd
 
     data = {
@@ -179,30 +252,77 @@ def _empty_frame(crs):
         "cell_row": gpd.pd.Series([], dtype="int64"),
         "gid": gpd.pd.Series([], dtype="object"),
         "n": gpd.pd.Series([], dtype="int64"),
+        "nf_all": gpd.pd.Series([], dtype="int64"),
+        "na": gpd.pd.Series([], dtype="int64"),
         "ground": gpd.pd.Series([], dtype="int64"),
-        **{f"h{b}": gpd.pd.Series([], dtype="int64") for b in range(HIST_BINS)},
+        **{f"h{b}": gpd.pd.Series([], dtype="int64")
+           for b in range(nbins)},
+        **{f"f{b}": gpd.pd.Series([], dtype="int64")
+           for b in range(nbins)},
     }
     return gpd.GeoDataFrame(data, geometry=[], crs=crs)
+
+
+def _nodata_frame(x, y, res: float, crs, nbins: int = HIST_BINS):
+    """Rows for cells with points but no datum: metrics are explicit NODATA.
+
+    The partial keeps zero histograms and zero normalized counts, so the
+    finalizer gates every point metric to NODATA instead of dropping the
+    cells or, worse, using absolute heights.
+    """
+    import geopandas as gpd
+
+    cells = np.unique(
+        np.stack((np.floor(y / res).astype(np.int64),
+                  np.floor(x / res).astype(np.int64)), axis=1),
+        axis=0,
+    )
+    zeros = np.zeros(len(cells), dtype=np.int64)
+    data = {
+        "cell_col": cells[:, 1],
+        "cell_row": cells[:, 0],
+        "gid": [f"{c}_{r}" for c, r in zip(
+            cells[:, 1].tolist(), cells[:, 0].tolist(), strict=False)],
+        "n": zeros,
+        "nf_all": zeros,
+        "na": zeros,
+        "ground": zeros,
+        **{f"h{b}": zeros for b in range(nbins)},
+        **{f"f{b}": zeros for b in range(nbins)},
+    }
+    return gpd.GeoDataFrame(
+        data,
+        geometry=gpd.GeoSeries.from_xy(
+            (cells[:, 1] + 0.5) * res, (cells[:, 0] + 0.5) * res,
+            crs=crs,
+        ),
+        crs=crs,
+    )
 
 
 def tile_grid_vegetation(tile: dict, ctx: dict) -> dict:
     """Accumulate normalized vegetation histograms per cell (partials)."""
     import laspy
-    import numpy as np
 
+    from lynceus.nodes._paths import scoped_dir
     from lynceus.processing import provenance
     from lynceus.processing.raster import core_mask
     from lynceus.processing.tiler import _laz_backend
-    from lynceus.nodes._paths import scoped_dir
 
     out_path = scoped_dir(ctx, "grid_vegetation") / f"{tile['tile_id']}.gpkg"
     if out_path.exists():
-        return {"tile_id": tile["tile_id"], "node": NODE_ID, "output": str(out_path)}
+        return {"tile_id": tile["tile_id"], "node": NODE_ID,
+                "output": str(out_path)}
 
     res = float(ctx.get("resolution", 1.0))
+    max_h = int(ctx.get("max_height_m", vm.DEFAULT_MAX_HEIGHT_M))
+    nbins = vm.hist_bins(max_h)
     crs = clean_crs(ctx.get("crs"))
+    vm.require_projected_crs(crs, "Grid Vegetation")
     src = point_src(tile, ctx)
     warnings: list[str] = []
+    exclude_overlap = bool(ctx.get("exclude_overlap", True))
+    radius_m = float(ctx.get("ground_radius_m", vm.DEFAULT_GROUND_RADIUS_M))
     try:
         allowed = _parse_vegetation_classes(str(ctx.get("vegetation_classes", "")))
     except ValueError:
@@ -211,181 +331,312 @@ def tile_grid_vegetation(tile: dict, ctx: dict) -> dict:
             f"{ctx.get('vegetation_classes')!r} (comma-separated integers)"
         )
 
-    parts: list[tuple] = []
-    ground_z: list = []
-    ground_total = 0
+    xs_parts: list[np.ndarray] = []
+    ys_parts: list[np.ndarray] = []
+    zs_parts: list[np.ndarray] = []
+    cls_parts: list[np.ndarray] = []
+    rn_parts: list[np.ndarray] = []
+    gx_parts: list[np.ndarray] = []
+    gy_parts: list[np.ndarray] = []
+    gz_parts: list[np.ndarray] = []
+    overlap_excluded = 0
     with laspy.open(src, laz_backend=_laz_backend()) as reader:
         dims = set(reader.header.point_format.dimension_names)
         has_class = "classification" in dims
         has_withheld = "withheld" in dims
+        has_overlap = "overlap" in dims
+        has_return = "return_number" in dims
         if not has_class:
             warnings.append(
                 "Source has no classification dimension; vegetation "
                 "columns set to NODATA."
             )
+        if not has_return:
+            warnings.append(
+                "Source has no return_number dimension; every return is "
+                "treated as a first return for cover/LAI."
+            )
         for chunk in reader.chunk_iterator(2_000_000):
-            x = np.asarray(chunk.x)
-            y = np.asarray(chunk.y)
+            x = np.asarray(chunk.x, dtype=np.float64)
+            y = np.asarray(chunk.y, dtype=np.float64)
+            z = np.asarray(chunk.z, dtype=np.float64)
             mask = core_mask(x, y, tile)
             if has_withheld:
-                # Vendor-withheld points are excluded from metrics.
-                mask = mask & ~np.asarray(chunk.withheld, dtype=bool)
+                mask &= ~np.asarray(chunk.withheld, dtype=bool)
+            if has_overlap and exclude_overlap:
+                overlap = np.asarray(chunk.overlap, dtype=bool)
+                overlap_excluded += int((mask & overlap).sum())
+                mask &= ~overlap
             if not mask.any():
                 continue
-            # Compact retention (~25 B/pt): the tile ground median is only
-            # known after the full pass, so binning happens below.
-            xm = x[mask]
-            ym = y[mask]
-            zm = np.asarray(chunk.z)[mask]
-            if has_class:
-                cls_m = np.asarray(chunk.classification)[mask]
-                gz = zm[cls_m == 2]
-                if gz.size:
-                    ground_z.append(gz)
-                ground_total += int((cls_m == 2).sum())
-            else:
-                cls_m = np.zeros(zm.shape, dtype=np.uint8)
-            parts.append((xm, ym, zm, cls_m))
+            cls_m = (
+                np.asarray(chunk.classification, dtype=np.uint8)[mask]
+                if has_class else np.zeros(int(mask.sum()), dtype=np.uint8)
+            )
+            noise = (cls_m == 7) | (cls_m == 18)
+            keep = ~noise
+            if not keep.any():
+                continue
+            xm, ym, zm = x[mask][keep], y[mask][keep], z[mask][keep]
+            cls_m = cls_m[keep]
+            rn = (
+                np.asarray(chunk.return_number, dtype=np.uint8)[mask][keep]
+                if has_return else np.ones(zm.shape, dtype=np.uint8)
+            )
+            xs_parts.append(xm)
+            ys_parts.append(ym)
+            zs_parts.append(zm)
+            cls_parts.append(cls_m)
+            rn_parts.append(rn)
+            ground = cls_m == 2
+            if ground.any():
+                gx_parts.append(xm[ground])
+                gy_parts.append(ym[ground])
+                gz_parts.append(zm[ground])
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     dropped = 0
-    if not parts or ground_total <= 0:
-        if parts and ground_total <= 0:
-            warnings.append(
-                "No ground points in tile; no vegetation partials written."
-            )
-        _empty_frame(crs).to_file(str(out_path), driver="GPKG")
+    if not xs_parts:
+        _empty_frame(crs, nbins).to_file(str(out_path), driver="GPKG")
     else:
-        median = float(np.median(np.concatenate(ground_z)))
-        base_z, dropped, dtm_warning = _dtm_reference(parts, tile, ctx)
-        if dtm_warning is not None:
-            warnings.append(dtm_warning)
-        frame, extra_dropped = _partials_to_frame(
-            parts, median, res, crs, allowed, base_z=base_z,
-        )
-        frame.to_file(str(out_path), driver="GPKG")
-        dropped += extra_dropped
+        x = np.concatenate(xs_parts)
+        y = np.concatenate(ys_parts)
+        z = np.concatenate(zs_parts)
+        cls = np.concatenate(cls_parts)
+        rn = np.concatenate(rn_parts)
+        gx = np.concatenate(gx_parts) if gx_parts else np.zeros(0)
+        gy = np.concatenate(gy_parts) if gy_parts else np.zeros(0)
+        gz = np.concatenate(gz_parts) if gz_parts else np.zeros(0)
 
+        finite_z = np.isfinite(z)
+        if not finite_z.all():
+            x, y, z = x[finite_z], y[finite_z], z[finite_z]
+            cls, rn = cls[finite_z], rn[finite_z]
+            finite_ground = np.isfinite(gz)
+            gx, gy, gz = gx[finite_ground], gy[finite_ground], gz[finite_ground]
+
+        if not x.size:
+            _empty_frame(crs, nbins).to_file(str(out_path), driver="GPKG")
+        elif not has_class:
+            _nodata_frame(x, y, res, crs, nbins).to_file(
+                str(out_path), driver="GPKG")
+        else:
+            dtm_ref = (
+                ctx.get("dtm_mosaic_path")
+                or ctx.get("in1_path")
+                or ctx.get("raster_path")
+                or ""
+            )
+            ref, dropped, datum_warning = vm.ground_reference(
+                x, y, gx, gy, gz, dtm_ref,
+                "Grid Vegetation", radius_m,
+            )
+            if datum_warning is not None:
+                warnings.append(datum_warning)
+            if ref is None or not np.isfinite(ref).any():
+                _nodata_frame(x, y, res, crs, nbins).to_file(
+                    str(out_path), driver="GPKG")
+            else:
+                frame, extra_dropped = _partials_frame(
+                    x, y, z, cls, rn, ref, res, crs, allowed, max_h,
+                )
+                dropped += extra_dropped
+                frame.to_file(str(out_path), driver="GPKG")
+
+    if overlap_excluded:
+        warnings.append(
+            "Overlap-flagged points were excluded from vegetation metrics "
+            "(exclude_overlap=True)."
+        )
     prov_doc = provenance.build_provenance(ctx, f"{tile['tile_id']}.gpkg")
     provenance.embed_gpkg_metadata(str(out_path), prov_doc)
-    result = {"tile_id": tile["tile_id"], "node": NODE_ID, "output": str(out_path)}
+    result = {"tile_id": tile["tile_id"], "node": NODE_ID,
+              "output": str(out_path)}
     if dropped:
         result["unnormalized_dropped"] = dropped
+    if overlap_excluded:
+        result["overlap_excluded"] = overlap_excluded
     if warnings:
         result["warnings"] = warnings
     return result
 
 
-def _dtm_reference(parts: list, tile: dict, ctx: dict):
-    """Per-point ground heights from the wired DTM mosaic.
+def _partials_frame(x, y, z, cls, rn, ref, res: float, crs, allowed,
+                    max_h: int):
+    """Bin ground-referenced vegetation returns into per-cell histograms."""
+    veg = _vegetation_mask(cls, allowed)
+    hv = z - ref
+    valid_h = veg & np.isfinite(hv)
+    dropped = int((veg & ~valid_h).sum())
+    vox, voy = x[valid_h], y[valid_h]
+    vh = hv[valid_h]
+    vrn = rn[valid_h]
+    if vox.size == 0:
+        return _empty_frame(crs, vm.hist_bins(max_h)), dropped
 
-    Optional DTM input: sample the provider mosaic (injected as
-    ``dtm_mosaic_path``) at every retained point with a tile-windowed
-    read. Returns ``(base_arrays, dropped, warning)`` aligned with
-    ``parts``; ``(None, 0, None)`` when unwired or unreadable, in which
-    case the legacy tile-median reference applies. Points outside DTM
-    coverage carry no valid datum and are dropped (counted, never warned
-    per tile to avoid status-bar spam).
+    cols = np.floor(vox / res).astype(np.int64)
+    rows = np.floor(voy / res).astype(np.int64)
+    veg_cells, veg_inv = np.unique(
+        np.stack((rows, cols), axis=1), axis=0, return_inverse=True)
+    n_cells = len(veg_cells)
+    nbins = vm.hist_bins(max_h)
+    bins = vm.height_bins(vh, max_h)
+    hists = np.bincount(
+        veg_inv * nbins + bins, minlength=n_cells * nbins,
+    ).reshape(n_cells, nbins)
+    first = vrn <= 1
+    first_hists = np.bincount(
+        veg_inv[first] * nbins + bins[first], minlength=n_cells * nbins,
+    ).reshape(n_cells, nbins)
+
+    # Denominators: every normalized return (including ground/non-vegetation
+    # classes) and every normalized first return in the same cells. Points
+    # without a ground datum are excluded from both denominators, not from
+    # the count of unnormalizable vegetation (``dropped`` above).
+    datum = np.isfinite(ref)
+    all_cells, all_inv = np.unique(
+        np.stack((np.floor(y / res).astype(np.int64),
+                  np.floor(x / res).astype(np.int64)), axis=1),
+        axis=0, return_inverse=True,
+    )
+    na_all = np.bincount(
+        all_inv, weights=datum.astype(np.float64),
+        minlength=len(all_cells),
+    ).astype(np.int64)
+    nf_all = np.bincount(
+        all_inv, weights=((rn <= 1) & datum).astype(np.float64),
+        minlength=len(all_cells),
+    ).astype(np.int64)
+    ground = np.bincount(
+        all_inv, weights=((cls == 2) & datum).astype(np.float64),
+        minlength=len(all_cells),
+    ).astype(np.int64)
+    combined, combined_inv = np.unique(
+        np.vstack((all_cells, veg_cells)), axis=0, return_inverse=True,
+    )
+    base = len(all_cells)
+    counts_na = np.bincount(
+        combined_inv[:base], weights=na_all, minlength=len(combined),
+    ).astype(np.int64)
+    counts_nf = np.bincount(
+        combined_inv[:base], weights=nf_all, minlength=len(combined),
+    ).astype(np.int64)
+    counts_g = np.bincount(
+        combined_inv[:base], weights=ground, minlength=len(combined),
+    ).astype(np.int64)
+    veg_pos = combined_inv[base:]
+
+    col = {
+        "cell_col": veg_cells[:, 1],
+        "cell_row": veg_cells[:, 0],
+        "gid": [f"{c}_{r}" for c, r in zip(
+            veg_cells[:, 1].tolist(), veg_cells[:, 0].tolist(), strict=False)],
+        "n": hists.sum(axis=1).astype(np.int64),
+        "nf_all": counts_nf[veg_pos],
+        "na": counts_na[veg_pos],
+        "ground": counts_g[veg_pos],
+        **{f"h{b}": hists[:, b].astype(np.int64) for b in range(nbins)},
+        **{f"f{b}": first_hists[:, b].astype(np.int64)
+           for b in range(nbins)},
+    }
+    import geopandas as gpd
+
+    gdf = gpd.GeoDataFrame(
+        col,
+        geometry=gpd.GeoSeries.from_xy(
+            (veg_cells[:, 1] + 0.5) * res, (veg_cells[:, 0] + 0.5) * res,
+            crs=crs,
+        ),
+        crs=crs,
+    )
+    return gdf, dropped
+
+
+# ---------------------------------------------------------------------------
+# Merge + finalize.
+# ---------------------------------------------------------------------------
+
+def _agg_columns(nbins: int) -> dict:
+    columns = {
+        "n": ("int64", "sum"),
+        "nf_all": ("int64", "sum"),
+        "na": ("int64", "sum"),
+        "ground": ("int64", "sum"),
+    }
+    for b in range(nbins):
+        columns[f"h{b}"] = ("int64", "sum")
+        columns[f"f{b}"] = ("int64", "sum")
+    return columns
+
+
+def _infer_bins(paths) -> int:
+    """Number of 1 m bins from the first readable partial (0 if none)."""
+    import geopandas as gpd
+
+    for path in paths:
+        try:
+            frame = gpd.read_file(str(path), rows=1)
+        except Exception:
+            continue
+        cols = list(frame.columns)
+        h = sum(1 for c in cols if c.startswith("h") and c[1:].isdigit())
+        if h:
+            return h
+    return HIST_BINS
+
+
+def _merge_counts(frame):
+    """Normalize partial/final tables to the merge count columns.
+
+    Tile partials already carry ``n``/``nf_all``/``na``/``ground``; segment
+    finals expose the same information as visible counts. Consolidation
+    reads either form, so the merge never depends on which one it sees.
     """
-    import numpy as np
-
-    dtm_path = ctx.get("dtm_mosaic_path", "") or ""
-    if not dtm_path:
-        return None, 0, None
-    from pathlib import Path
-
-    if not Path(dtm_path).is_file():
-        return None, 0, "DTM product missing; tile-median reference used"
-    try:
-        import rasterio
-    except Exception:
-        return None, 0, "DTM sampling unavailable; tile-median reference used"
-    try:
-        base = []
-        dropped = 0
-        with rasterio.open(str(dtm_path)) as src:
-            tr = src.transform
-            if tr.b != 0 or tr.d != 0:
-                return None, 0, "Rotated DTM unsupported; tile-median used"
-            nodata = src.nodata
-            height, width = src.shape
-            for xm, ym, _zm, _cls in parts:
-                if xm.size == 0:
-                    base.append(np.full(0, np.nan))
-                    continue
-                cols_g = np.floor(
-                    (np.asarray(xm, dtype=np.float64) - tr.c) / tr.a
-                ).astype(np.int64)
-                if tr.e > 0:
-                    rows_g = np.floor(
-                        (np.asarray(ym, dtype=np.float64) - tr.f) / tr.e
-                    ).astype(np.int64)
-                else:
-                    rows_g = np.floor(
-                        (tr.f - np.asarray(ym, dtype=np.float64)) / (-tr.e)
-                    ).astype(np.int64)
-                # One integer window per chunk part (points plus one cell
-                # of margin); global indices minus the window offsets.
-                c0 = max(int(cols_g.min()) - 1, 0)
-                r0 = max(int(rows_g.min()) - 1, 0)
-                c1 = min(int(cols_g.max()) + 1, width - 1)
-                r1 = min(int(rows_g.max()) + 1, height - 1)
-                if c1 < c0 or r1 < r0:
-                    base.append(np.full(xm.shape, np.nan))
-                    dropped += int(xm.size)
-                    continue
-                from rasterio.windows import Window
-
-                band = src.read(
-                    1, window=Window(c0, r0, c1 - c0 + 1, r1 - r0 + 1)
-                ).astype(np.float64)
-                rows = rows_g - r0
-                cols = cols_g - c0
-                ref = np.full(xm.shape, np.nan)
-                ok = (
-                    (rows >= 0) & (rows < band.shape[0])
-                    & (cols >= 0) & (cols < band.shape[1])
-                )
-                ref[ok] = band[rows[ok], cols[ok]]
-                if nodata is not None:
-                    ref[ref == float(nodata)] = np.nan
-                dropped += int(np.isnan(ref).sum())
-                base.append(ref)
-    except Exception:
-        return None, 0, "DTM sampling failed; tile-median reference used"
-    return base, dropped, None
-
-
-VEG_AGG_COLUMNS = {f"h{b}": ("int64", "sum") for b in range(HIST_BINS)}
-"""Keyed-aggregation spec for histogram partials (sums only; cell
-columns derive from the gid, geometry from the grid)."""
+    out = frame.copy()
+    hcols = [c for c in out.columns
+             if c.startswith("h") and c[1:].isdigit()]
+    if "n" not in out.columns:
+        out["n"] = out[hcols].sum(axis=1) if hcols else 0
+    if "nf_all" not in out.columns:
+        source = ("first_return_count"
+                  if "first_return_count" in out.columns else None)
+        out["nf_all"] = out[source] if source else 0
+    if "na" not in out.columns:
+        source = "n_returns" if "n_returns" in out.columns else None
+        out["na"] = out[source] if source else 0
+    if "ground" not in out.columns:
+        source = "ground_count" if "ground_count" in out.columns else None
+        out["ground"] = out[source] if source else 0
+    return out
 
 
 def read_vegetation_partials(path: str):
-    """Read one partial table for the streaming merge (no geometry)."""
+    """Read one partial or segment-final table for the streaming merge."""
     import geopandas as gpd
 
     frame = gpd.read_file(path)
     if frame is None or len(frame) == 0:
         return frame
-    keep = ["gid", *[f"h{b}" for b in range(HIST_BINS)]]
+    frame = _merge_counts(frame)
+    keep = ["gid", "n", "nf_all", "na", "ground",
+            *[c for c in frame.columns
+              if (c.startswith("h") or c.startswith("f"))
+              and c[1:].isdigit()]]
     return frame[[c for c in keep if c in frame.columns]]
 
 
-def merge_vegetation_stream(files, *, batch_rows: int = 200_000):
-    """Yield ``(gids, cols, rows, hists, n)`` batches with bounded RAM.
-
-    Same sums as :func:`merge_vegetation_frames` via the shared keyed
-    engine; each batch feeds :func:`finalize_vegetation_frame` directly.
-    """
-    import numpy as np
-
+def merge_vegetation_stream(files, nbins: int | None = None,
+                            *, batch_rows: int = 200_000):
+    """Yield ``(gids, cols, rows, hists, first_hists, counts)`` batches."""
     from lynceus.processing.chunked_merge import stream_keyed_groups
 
-    hcols = [f"h{b}" for b in range(HIST_BINS)]
+    nbins = nbins or _infer_bins(files)
+    hcols = [f"h{b}" for b in range(nbins)]
+    fcols = [f"f{b}" for b in range(nbins)]
     stream = stream_keyed_groups(
-        [str(p) for p in files], key="gid", columns=VEG_AGG_COLUMNS,
-        reader=read_vegetation_partials, batch_rows=batch_rows)
+        [str(p) for p in files], key="gid",
+        columns=_agg_columns(nbins), reader=read_vegetation_partials,
+        batch_rows=batch_rows)
     for batch in stream:
         gids = batch["gid"].tolist()
         split = [g.rsplit("_", 1) for g in gids]
@@ -393,103 +644,306 @@ def merge_vegetation_stream(files, *, batch_rows: int = 200_000):
         rows = np.array([int(s[1]) for s in split], dtype=np.int64)
         hists = np.stack(
             [batch[c].to_numpy(dtype=np.int64) for c in hcols], axis=1)
-        yield gids, cols, rows, hists, hists.sum(axis=1).astype(np.int64)
+        first = np.stack(
+            [batch[c].to_numpy(dtype=np.int64) for c in fcols], axis=1)
+        counts = {
+            "n": hists.sum(axis=1).astype(np.int64),
+            "nf_all": batch["nf_all"].to_numpy(dtype=np.int64),
+            "na": batch["na"].to_numpy(dtype=np.int64),
+            "ground": batch["ground"].to_numpy(dtype=np.int64),
+        }
+        yield gids, cols, rows, hists, first, counts
 
 
-def merge_vegetation_frames(frames):
-    """Merge tile/segment partial tables into exact per-cell histograms.
-
-    Shared by the barrier (tiles of one session) and the consolidate
-    variant (segment finals): both carry ``h0..h60`` partial columns, so
-    one code path merges either. Returns ``(gids, cols, rows, hists,
-    n)`` with histograms summed exactly by cell key.
-    """
+def merge_vegetation_frames(frames, nbins: int | None = None):
+    """Merge partial tables into exact per-cell histograms and counts."""
     import geopandas as gpd
-    import numpy as np
 
+    if not frames:
+        return None
+    frames = [_merge_counts(frame) for frame in frames]
+    if nbins is None:
+        nbins = sum(
+            1 for c in frames[0].columns
+            if c.startswith("h") and c[1:].isdigit()
+        ) or HIST_BINS
     merged = gpd.pd.concat(frames, ignore_index=True)
     grouped = merged.groupby("gid", sort=True)
     gids = list(grouped.groups.keys())
     first = grouped.first()
-    hcols = [f"h{b}" for b in range(HIST_BINS)]
+    hcols = [f"h{b}" for b in range(nbins)]
+    fcols = [f"f{b}" for b in range(nbins)]
     hists = np.stack(
-        [grouped[c].sum().reindex(gids).to_numpy(dtype=np.int64) for c in hcols],
-        axis=1,
-    )
-    n = hists.sum(axis=1).astype(np.int64)
+        [grouped[c].sum().reindex(gids).to_numpy(dtype=np.int64)
+         for c in hcols], axis=1)
+    first_hists = np.stack(
+        [grouped[c].sum().reindex(gids).to_numpy(dtype=np.int64)
+         for c in fcols], axis=1)
+    counts = {
+        "n": hists.sum(axis=1).astype(np.int64),
+        "nf_all": grouped["nf_all"].sum().reindex(gids).to_numpy(
+            dtype=np.int64),
+        "na": grouped["na"].sum().reindex(gids).to_numpy(dtype=np.int64),
+        "ground": grouped["ground"].sum().reindex(gids).to_numpy(
+            dtype=np.int64),
+    }
     cols = first["cell_col"].reindex(gids).to_numpy(dtype=np.int64)
     rows = first["cell_row"].reindex(gids).to_numpy(dtype=np.int64)
-    return gids, cols, rows, hists, n
+    return gids, cols, rows, hists, first_hists, counts
 
 
-def finalize_vegetation_frame(gids, cols, rows, hists, n, res: float,
-                              threshold_m: float, lai_k: float,
-                              nodata: float):
+def finalize_vegetation_frame(gids, cols, rows, hists, first_hists, counts,
+                              res: float, threshold_m: float, lai_k: float,
+                              nodata: float, lai_max: float = vm.DEFAULT_LAI_MAX,
+                              min_points: int = 1):
     """Distributional finals from merged histograms (fully vectorized)."""
-    import numpy as np
-
+    n = np.asarray(counts["n"], dtype=np.int64)
+    nf_all = np.asarray(counts["nf_all"], dtype=np.int64)
+    na = np.asarray(counts["na"], dtype=np.int64)
+    ground = np.asarray(counts["ground"], dtype=np.int64)
     totals = np.maximum(n.astype(np.float64), 1)
-    canopy_bin = min(max(int(threshold_m), 0), HIST_BINS - 1)
-    canopy = hists[:, canopy_bin:].sum(axis=1).astype(np.float64)
-    cover = canopy / totals
+    nbins = hists.shape[1]
+    canopy_bin = min(max(int(np.floor(threshold_m)), 0), nbins - 1)
+    canopy = first_hists[:, canopy_bin:].sum(axis=1).astype(np.float64)
     with np.errstate(invalid="ignore", divide="ignore"):
-        lai = np.where(
-            cover <= 0, 0.0,
-            np.minimum(5.0, -np.log(np.maximum(1.0 - cover, 1e-9)) / lai_k),
-        )
-        vci = 1.0 - cover
-        props = hists / totals[:, None]
-        safe = np.where(hists > 0, props, 1.0)
-        fhd = -np.sum(np.where(hists > 0, safe * np.log(safe), 0.0), axis=1)
-        s3 = np.stack([
-            hists[:, 0:2].sum(axis=1),
-            hists[:, 2:10].sum(axis=1),
-            hists[:, 10:].sum(axis=1),
-        ], axis=1).astype(np.float64)
-        s3 = s3 / totals[:, None]
-        s3safe = np.where(s3 > 0, s3, 1.0)
-        shannon_h = -np.sum(np.where(s3 > 0, s3safe * np.log(s3safe), 0.0), axis=1)
-        density_0_2m = hists[:, 0:2].sum(axis=1) / totals
-        density_2_10m = hists[:, 2:10].sum(axis=1) / totals
-        density_above_10m = hists[:, 10:].sum(axis=1) / totals
-
-        def _pct(p: float) -> np.ndarray:
-            target = p / 100.0 * totals
-            cum = np.cumsum(hists, axis=1)
-            idx = np.argmax(cum >= target[:, None], axis=1)
-            idx = np.clip(idx, 0, HIST_BINS - 1)
-            prev = np.where(
-                idx > 0, cum[np.arange(len(cum)), np.maximum(idx - 1, 0)], 0.0
-            )
-            width = hists[np.arange(len(cum)), idx].astype(np.float64)
-            frac = np.where(width > 0, (target - prev) / np.maximum(width, 1e-300), 0.5)
-            return idx + np.clip(frac, 0.0, 1.0)
-
-        percentiles = {p: _pct(float(p)) for p in PERCENTILES}
-        p10, p50, p90 = percentiles[10], percentiles[50], percentiles[90]
-        span = p90 - p10
-        l_skewness = np.where(span > 0, (p90 - 2 * p50 + p10) / np.maximum(span, 1e-300), 0.0)
+        cover = np.where(nf_all > 0, canopy / np.maximum(nf_all, 1), np.nan)
+    lai, saturated = vm.effective_lai(
+        np.where(np.isnan(cover), 0.0, cover), lai_k, lai_max)
+    lai = np.where(np.isnan(cover), np.nan, lai)
+    saturated = np.where(np.isnan(cover), False, saturated)
+    with np.errstate(invalid="ignore"):
+        gap = np.where(np.isnan(cover), np.nan, 1.0 - cover)
+    fhd = vm.fhd_from_hist(hists)
+    shannon_h = vm.shannon_strata(hists)
+    skew = vm.quantile_skewness(hists)
+    percentiles = vm.percentile_from_hist(hists, PERCENTILES)
+    fractions = {
+        "frac_0_2m": hists[:, 0:2].sum(axis=1) / totals,
+        "frac_2_10m": hists[:, 2:10].sum(axis=1) / totals,
+        "frac_above_10m": hists[:, 10:].sum(axis=1) / totals,
+    }
+    eligible = na >= max(1, int(min_points))
+    metric_arrays = {
+        "cover": cover,
+        "lai": lai,
+        "gap_fraction": gap,
+        "fhd": fhd,
+        "shannon_h": shannon_h,
+        "quantile_skewness": skew,
+        **fractions,
+        **{f"p{p}": percentiles[p] for p in PERCENTILES},
+    }
+    for key, values in metric_arrays.items():
+        metric_arrays[key] = np.where(
+            eligible & np.isfinite(values), values, nodata)
     records = {
         "gid": gids,
         "cell_col": cols,
         "cell_row": rows,
         "point_count": n,
-        "cover": cover,
-        "lai": lai,
-        "vci": vci,
-        "fhd": fhd,
-        "shannon_h": shannon_h,
-        "density_0_2m": density_0_2m,
-        "density_2_10m": density_2_10m,
-        "density_above_10m": density_above_10m,
-        "l_skewness": l_skewness,
-        **{f"p{p}": percentiles[p] for p in PERCENTILES},
+        "first_return_count": nf_all,
+        "n_returns": na,
+        "lai_saturated": np.where(eligible, saturated.astype(np.int64), 0),
+        "ground_count": ground,
+        **{k: v for k, v in metric_arrays.items()},
+        # Deprecated alias columns, same values as their canonical names.
+        "vci": metric_arrays["gap_fraction"],
+        "l_skewness": metric_arrays["quantile_skewness"],
+        "density_0_2m": metric_arrays["frac_0_2m"],
+        "density_2_10m": metric_arrays["frac_2_10m"],
+        "density_above_10m": metric_arrays["frac_above_10m"],
         # Hidden partials for exact cross-segment merges (bookkeeping:
-        # never styled, never in metrics_computed — the sidecar already
-        # lists them, and consolidates sum them like any other partial).
-        **{f"h{b}": hists[:, b].astype(np.int64) for b in range(HIST_BINS)},
+        # never styled, never in metrics_computed).
+        **{f"h{b}": hists[:, b].astype(np.int64) for b in range(nbins)},
+        **{f"f{b}": first_hists[:, b].astype(np.int64)
+           for b in range(nbins)},
     }
     return records
+
+
+def _column_definitions(max_h: int | None = None) -> dict:
+    """Per-column source and definition for sidecars/provenance."""
+    nbins = vm.hist_bins(
+        max_h if max_h is not None else vm.DEFAULT_MAX_HEIGHT_M)
+    definitions = {
+        "cell_col": {
+            "source": "grid",
+            "definition": "Global metric-grid column index.",
+            "units": "index",
+        },
+        "cell_row": {
+            "source": "grid",
+            "definition": "Global metric-grid row index.",
+            "units": "index",
+        },
+        "gid": {
+            "source": "grid",
+            "definition": "Stable cell identifier (column_row).",
+            "units": "text",
+        },
+        "n_returns": {
+            "source": "points",
+            "definition": "Normalized valid returns in the cell (all classes except noise; ground included); denominator gate for min_points_per_cell.",
+            "units": "count",
+        },
+        "point_count": {
+            "source": "points",
+            "definition": "Vegetation returns in the cell (all returns, normalized).",
+            "units": "count",
+        },
+        "first_return_count": {
+            "source": "points",
+            "definition": "Normalized valid first returns in the cell; denominator of cover.",
+            "units": "count",
+        },
+        "cover": {
+            "source": "points",
+            "definition": "Canopy cover: first returns at/above floor(canopy_threshold_m) (the 1 m histogram bin) divided by all valid first returns (ground included); FUSION GridMetrics semantics.",
+            "units": "fraction 0-1",
+        },
+        "lai": {
+            "source": "points",
+            "definition": "Effective LAI (LAIe) = -ln(max(1 - cover, 1e-12)) / lai_k, capped at lai_max.",
+            "units": "m2 leaf / m2 ground",
+        },
+        "lai_saturated": {
+            "source": "points",
+            "definition": "1 when raw LAIe exceeded lai_max and was capped.",
+            "units": "flag",
+        },
+        "gap_fraction": {
+            "source": "points",
+            "definition": "1 - cover (first-return gap fraction).",
+            "units": "fraction 0-1",
+        },
+        "fhd": {
+            "source": "points",
+            "definition": "Foliage Height Diversity: Shannon entropy of 1 m vegetation-return bins (0 with a single occupied bin).",
+            "units": "nats",
+        },
+        "shannon_h": {
+            "source": "points",
+            "definition": "Shannon entropy over the fixed strata [0,2), [2,10), [10,inf) m.",
+            "units": "nats",
+        },
+        "frac_0_2m": {
+            "source": "points",
+            "definition": "Fraction of vegetation returns in [0,2) m.",
+            "units": "fraction 0-1",
+        },
+        "frac_2_10m": {
+            "source": "points",
+            "definition": "Fraction of vegetation returns in [2,10) m.",
+            "units": "fraction 0-1",
+        },
+        "frac_above_10m": {
+            "source": "points",
+            "definition": "Fraction of vegetation returns at/above 10 m.",
+            "units": "fraction 0-1",
+        },
+        "quantile_skewness": {
+            "source": "points",
+            "definition": "Bowley skewness (p90 - 2 p50 + p10) / (p90 - p10) from the height histogram.",
+            "units": "dimensionless",
+        },
+        **{f"p{p}": {
+            "source": "points",
+            "definition": f"Height percentile p{p} from the 1 m histogram.",
+            "units": "m",
+        } for p in PERCENTILES},
+        "ground_count": {
+            "source": "points",
+            "definition": "Ground (class 2) returns with a ground datum in the cell.",
+            "units": "count",
+        },
+    }
+    for old, canonical in DEPRECATED_ALIASES.items():
+        definitions[old] = {
+            "source": "points",
+            "definition": f"Deprecated alias of {canonical}.",
+            "units": definitions[canonical]["units"],
+        }
+    for suffix, label in (
+        ("h", "all vegetation returns"),
+        ("f", "first vegetation returns"),
+    ):
+        for b in range(nbins):
+            definitions[f"{suffix}{b}"] = {
+                "source": "points",
+                "definition": (
+                    f"Internal 1 m histogram bin {b} m ({label}); kept "
+                    "for exact cross-segment merges."
+                ),
+                "units": "count",
+            }
+    return definitions
+
+
+def _veg_polygons(cols, rows, res):
+    import geopandas as gpd
+    from shapely.geometry import box as shp_box
+
+    return gpd.GeoSeries(
+        [shp_box(c * res, r * res, (c + 1) * res, (r + 1) * res)
+         for c, r in zip(cols.tolist(), rows.tolist(), strict=False)]
+    )
+
+
+def _write_vegetation_sidecar(ctx, out_path: str, nodata: float, res: float,
+                              n_cells: int, max_h: int | None = None,
+                              min_points: int | None = None,
+                              ground_total: int = 0) -> None:
+    """Write the product sidecar (metrics order, definitions, defaults)."""
+    import datetime
+
+    from lynceus.processing import provenance
+
+    max_h = int(max_h if max_h is not None else ctx.get(
+        "max_height_m", vm.DEFAULT_MAX_HEIGHT_M))
+    nbins = vm.hist_bins(max_h)
+    threshold_m = float(ctx.get("canopy_threshold_m", 2.0))
+    prov_doc = provenance.build_provenance(
+        ctx, {"name": "grid_vegetation.gpkg",
+              "column_definitions": _column_definitions(max_h)})
+    metadata = {
+        "generated_at": datetime.datetime.now().isoformat(),
+        "node_id": NODE_ID,
+        "grid_size_m": res,
+        "n_cells": n_cells,
+        "metrics_computed": list(METRICS_COMPUTED),
+        "default_metric": "cover",
+        "bookkeeping_cols": list(BOOKKEEPING_COLS) + [
+            f"h{b}" for b in range(nbins)
+        ] + [
+            f"f{b}" for b in range(nbins)
+        ] + list(DEPRECATED_ALIASES),
+        "nodata": nodata,
+        "hist_max_m": max_h,
+        "hist_bins": nbins,
+        "canopy_threshold_m": threshold_m,
+        "canopy_threshold_bin_m": float(vm.canopy_bin(threshold_m, max_h)),
+        "lai_k": float(ctx.get("lai_k", 0.5)),
+        "lai_max": float(ctx.get("lai_max", vm.DEFAULT_LAI_MAX)),
+        "min_points_per_cell": int(
+            min_points if min_points is not None
+            else ctx.get("min_points_per_cell", 1)),
+        "point_metric_gate": "n_returns>=min_points_per_cell",
+        "cover_denominator": "all_valid_first_returns_including_ground",
+        "exclude_withheld": True,
+        "exclude_overlap": bool(ctx.get("exclude_overlap", True)),
+        "ground_reference": vm.ground_reference_label(
+            str(
+                ctx.get("dtm_mosaic_path")
+                or ctx.get("in1_path")
+                or ctx.get("raster_path")
+                or ""
+            ),
+            ground_total,
+        ),
+        "column_definitions": _column_definitions(max_h),
+        "deprecated_aliases": dict(DEPRECATED_ALIASES),
+    }
+    provenance.write_sidecar(out_path, prov_doc, metadata)
 
 
 def barrier_grid_vegetation(ctx: dict) -> dict:
@@ -508,6 +962,10 @@ def barrier_grid_vegetation(ctx: dict) -> dict:
     nodata = float(ctx.get("nodata_value", -9999.0))
     threshold_m = float(ctx.get("canopy_threshold_m", 2.0))
     lai_k = float(ctx.get("lai_k", 0.5))
+    lai_max = float(ctx.get("lai_max", vm.DEFAULT_LAI_MAX))
+    max_h = int(ctx.get("max_height_m", vm.DEFAULT_MAX_HEIGHT_M))
+    min_points = int(ctx.get("min_points_per_cell", 1))
+    nbins = vm.hist_bins(max_h)
     paths = sorted(scoped_dir(ctx, "grid_vegetation").glob("*.gpkg"))
     if not paths:
         raise RuntimeError("No grid vegetation tiles generated")
@@ -515,14 +973,13 @@ def barrier_grid_vegetation(ctx: dict) -> dict:
     budget = ctx.get("_raster_grid_memory_budget_bytes")
 
     def _empty_result():
-        gdf = _empty_frame(clean_crs(ctx.get("crs")))
+        gdf = _empty_frame(clean_crs(ctx.get("crs")), nbins)
+        warning = "No vegetation points in tile cores; grid vegetation is empty."
         csv_path = _finalize_vegetation(
-            gdf, ctx, out_path, nodata, res,
-            ["No vegetation points in tile cores; grid vegetation is empty."],
+            gdf, ctx, out_path, nodata, res, [warning], max_h, min_points,
         )
         return {"file": out_path, "csv": csv_path, "kind": "grid_vegetation",
-                "node": NODE_ID,
-                "warnings": ["No vegetation points in tile cores; grid vegetation is empty."]}
+                "node": NODE_ID, "warnings": [warning]}
 
     if tables_fit([str(p) for p in paths], 4.0, budget):
         frames = []
@@ -532,9 +989,13 @@ def barrier_grid_vegetation(ctx: dict) -> dict:
                 frames.append(frame)
         if not frames:
             return _empty_result()
-        gids, cols, rows, hists, n = merge_vegetation_frames(frames)
+        merged = merge_vegetation_frames(frames, nbins)
+        if merged is None:
+            return _empty_result()
+        gids, cols, rows, hists, first_hists, counts = merged
         finals = finalize_vegetation_frame(
-            gids, cols, rows, hists, n, res, threshold_m, lai_k, nodata
+            gids, cols, rows, hists, first_hists, counts, res, threshold_m,
+            lai_k, nodata, lai_max, min_points,
         )
         gdf = gpd.GeoDataFrame(
             finals,
@@ -542,25 +1003,28 @@ def barrier_grid_vegetation(ctx: dict) -> dict:
             crs=frames[0].crs,
         )
         csv_path = _finalize_vegetation(
-            gdf, ctx, out_path, nodata, res, [], n_cells=len(gdf)
+            gdf, ctx, out_path, nodata, res, [], max_h, min_points,
+            n_cells=len(gdf),
         )
         return {"file": out_path, "csv": csv_path, "kind": "grid_vegetation",
                 "node": NODE_ID}
 
     # Streaming merge: same histogram sums, same finals per batch.
     note_streamed(ctx, "grid_vegetation.gpkg")
-    stream = merge_vegetation_stream([str(p) for p in paths])
+    stream = merge_vegetation_stream([str(p) for p in paths], nbins)
     first = next(stream, None)
     if first is None:
         return _empty_result()
     crs = _peek_vegetation_crs([str(p) for p in paths])
     n_cells = 0
+    ground_total = 0
     initialized = False
     batch = first
     while True:
-        gids, cols, rows, hists, n = batch
+        gids, cols, rows, hists, first_hists, counts = batch
         finals = finalize_vegetation_frame(
-            gids, cols, rows, hists, n, res, threshold_m, lai_k, nodata
+            gids, cols, rows, hists, first_hists, counts, res, threshold_m,
+            lai_k, nodata, lai_max, min_points,
         )
         gdf = gpd.GeoDataFrame(
             finals, geometry=_veg_polygons(cols, rows, res), crs=crs)
@@ -574,10 +1038,18 @@ def barrier_grid_vegetation(ctx: dict) -> dict:
                 csv_path, mode="a", header=False, index=False)
         append_gpkg(out_path, gdf)
         n_cells += len(gdf)
+        ground_total += int(gdf["ground_count"].sum())
         batch = next(stream, None)
         if batch is None:
             break
-    _write_vegetation_sidecar(ctx, out_path, nodata, res, n_cells)
+    from lynceus.processing import provenance
+
+    prov_doc = provenance.build_provenance(
+        ctx, {"name": "grid_vegetation.gpkg",
+              "column_definitions": _column_definitions(max_h)})
+    provenance.embed_gpkg_metadata(out_path, prov_doc)
+    _write_vegetation_sidecar(ctx, out_path, nodata, res, n_cells,
+                              max_h, min_points, ground_total)
     return {"file": out_path, "csv": csv_path, "kind": "grid_vegetation",
             "node": NODE_ID}
 
@@ -594,130 +1066,23 @@ def _peek_vegetation_crs(paths: list) -> object:
     return None
 
 
-def _veg_polygons(cols, rows, res):
-    import geopandas as gpd
-    from shapely.geometry import box as shp_box
-
-    return gpd.GeoSeries(
-        [shp_box(c * res, r * res, (c + 1) * res, (r + 1) * res)
-         for c, r in zip(cols.tolist(), rows.tolist())]
-    )
-
-
-def _write_vegetation_sidecar(ctx, out_path: str, nodata: float, res: float,
-                              n_cells: int) -> None:
-    """Write the product sidecar (metrics order, bookkeeping, defaults)."""
-    import datetime
-
-    from lynceus.processing import provenance
-
-    prov_doc = provenance.build_provenance(ctx, "grid_vegetation.gpkg")
-    metadata = {
-        "generated_at": datetime.datetime.now().isoformat(),
-        "node_id": NODE_ID,
-        "grid_size_m": res,
-        "n_cells": n_cells,
-        "metrics_computed": list(METRICS_COMPUTED),
-        "default_metric": "cover",
-        "bookkeeping_cols": list(BOOKKEEPING_COLS) + [
-            f"h{b}" for b in range(HIST_BINS)
-        ],
-        "nodata": nodata,
-        "canopy_threshold_m": float(ctx.get("canopy_threshold_m", 2.0)),
-        "lai_k": float(ctx.get("lai_k", 0.5)),
-    }
-    provenance.write_sidecar(out_path, prov_doc, metadata)
-
-
 def _finalize_vegetation(gdf, ctx, out_path: str, nodata: float, res: float,
-                         warnings: list, n_cells: int | None = None) -> str:
+                         warnings: list, max_h: int | None = None,
+                         min_points: int | None = None,
+                         n_cells: int | None = None) -> str:
     """Write the final product: GPKG + CSV twin + metadata + sidecar."""
     from lynceus.processing import provenance
 
-    prov_doc = provenance.build_provenance(ctx, "grid_vegetation.gpkg")
+    prov_doc = provenance.build_provenance(
+        ctx, {"name": "grid_vegetation.gpkg",
+              "column_definitions": _column_definitions(max_h)})
     gdf.to_file(out_path, driver="GPKG")
     provenance.embed_gpkg_metadata(out_path, prov_doc)
+    ground_total = (
+        int(gdf["ground_count"].sum()) if "ground_count" in gdf.columns else 0)
     _write_vegetation_sidecar(ctx, out_path, nodata, res,
-                              len(gdf) if n_cells is None else n_cells)
+                              len(gdf) if n_cells is None else n_cells,
+                              max_h, min_points, ground_total)
     csv_path = str(Path(out_path).with_suffix(".csv"))
     gdf.drop(columns=["geometry"]).to_csv(csv_path, index=False)
     return csv_path
-
-
-def _partials_to_frame(parts: list, median: float, res: float, crs,
-                       allowed, base_z=None):
-    """Bin retained chunk arrays into normalized per-cell histograms.
-
-    Two vectorized levels, no per-cell Python on the hot path: per chunk,
-    one bincount over (cell, bin) combined keys; at the end a single
-    unique + one bincount per bin merges chunks. ``base_z`` (optional,
-    aligned with ``parts``) carries per-point ground heights sampled from
-    a wired DTM; without it heights normalize by the tile ground median.
-    Points without a valid datum are dropped. Returns ``(frame,
-    dropped)``.
-    """
-    import numpy as np
-
-    import geopandas as gpd
-
-    chunk_cells: list[tuple] = []
-    dropped = 0
-    refs = base_z if base_z is not None else [None] * len(parts)
-    for (xm, ym, zm, cls_m), ref in zip(parts, refs):
-        veg = _vegetation_mask(cls_m, allowed)
-        if ref is None:
-            hv = zm[veg] - median
-        else:
-            hv = zm[veg] - np.asarray(ref)[veg]
-            keep_h = ~np.isnan(hv)
-            dropped += int((~keep_h).sum())
-            if not keep_h.all():
-                veg_idx = np.flatnonzero(veg)
-                veg = np.zeros(veg.shape, dtype=bool)
-                veg[veg_idx[keep_h]] = True
-                hv = hv[keep_h]
-        xv, yv = xm[veg], ym[veg]
-        if xv.size == 0:
-            continue
-        cols = np.floor(xv / res).astype(np.int64)
-        rows = np.floor(yv / res).astype(np.int64)
-        ukeys, inv, _ = np.unique(
-            np.stack((rows, cols), axis=1),
-            axis=0, return_inverse=True, return_counts=True,
-        )
-        hb = np.floor(np.clip(hv, 0.0, HIST_MAX_M)).astype(np.int64)
-        hb = np.minimum(hb, HIST_BINS - 1)
-        combo = inv.astype(np.int64) * HIST_BINS + hb
-        bc = np.bincount(combo, minlength=len(ukeys) * HIST_BINS)
-        chunk_cells.append((ukeys, bc.reshape(len(ukeys), HIST_BINS)))
-    if not chunk_cells:
-        return _empty_frame(crs), dropped
-    all_keys = np.concatenate([u for u, _ in chunk_cells])
-    cells, ginv, _ = np.unique(
-        all_keys, axis=0, return_inverse=True, return_counts=True
-    )
-    n_cells = len(cells)
-    hists = np.zeros((n_cells, HIST_BINS), dtype=np.int64)
-    for b in range(HIST_BINS):
-        hists[:, b] = np.bincount(
-            ginv,
-            weights=np.concatenate([bc[:, b] for _, bc in chunk_cells]),
-            minlength=n_cells,
-        ).astype(np.int64)
-    cols = cells[:, 1]
-    rows_idx = cells[:, 0]
-    col = {
-        "cell_col": cols,
-        "cell_row": rows_idx,
-        "gid": [f"{c}_{r}" for c, r in zip(cols.tolist(), rows_idx.tolist())],
-        "n": hists.sum(axis=1).astype(np.int64),
-        **{f"h{b}": hists[:, b].astype(np.int64) for b in range(HIST_BINS)},
-    }
-    gdf = gpd.GeoDataFrame(
-        col,
-        geometry=gpd.GeoSeries.from_xy(
-            (cols + 0.5) * res, (rows_idx + 0.5) * res, crs=crs
-        ),
-        crs=crs,
-    )
-    return gdf, dropped

@@ -1,11 +1,25 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
+import re
+from pathlib import Path
 from threading import Event
 
-from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, Signal
+from PySide6.QtCore import (
+    QObject,
+    QPoint,
+    QRunnable,
+    QSize,
+    QStandardPaths,
+    Qt,
+    QThreadPool,
+    Signal,
+)
+from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import (
+    QFileDialog,
     QLabel,
     QProgressBar,
+    QPushButton,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -13,6 +27,32 @@ from PySide6.QtWidgets import (
 
 from lynceus.plugins.locale import t
 from lynceus.ui.outputs_model import viewer_kind_label
+
+#: Physical pixels per logical pixel for viewer captures. Two covers the
+#: common HiDPI density and keeps a 4K window around 33 MP (≈100 MB RGB).
+SNAPSHOT_SCALE = 2.0
+
+
+def widget_image(
+    widget: QWidget,
+    scale: float = SNAPSHOT_SCALE,
+    background: QColor | None = None,
+) -> QImage:
+    """Render a widget into a physical-pixel image (high-quality capture).
+
+    ``scale`` multiplies the logical size while the widget keeps its exact
+    layout: the painter is scaled before ``render``, so text and vector
+    chrome stay crisp instead of being magnified afterwards.
+    """
+    width = max(1, int(round(widget.width() * scale)))
+    height = max(1, int(round(widget.height() * scale)))
+    image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(background if background is not None else Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.scale(scale, scale)
+    widget.render(painter, QPoint(0, 0))
+    painter.end()
+    return image
 
 PREVIEW_THREAD_POOL = QThreadPool()
 PREVIEW_THREAD_POOL.setMaxThreadCount(2)
@@ -113,6 +153,9 @@ class BaseViewer(QWidget):
         self._layout.addWidget(self._progress_slot)
         self._load_generation = 0
         self._async_jobs = {}
+        #: Whether the viewer currently shows something worth capturing
+        #: (viewers set it when their canvas takes over the placeholder).
+        self._has_content = False
         self._placeholder.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
@@ -148,8 +191,6 @@ class BaseViewer(QWidget):
         """Append a "?" button showing this viewer help (no-op without)."""
         if self.help_text() is None:
             return
-        from PySide6.QtWidgets import QPushButton
-
         from lynceus.ui.dialogs import show_info
 
         button = QPushButton("?", self)
@@ -161,11 +202,70 @@ class BaseViewer(QWidget):
         button.clicked.connect(
             lambda: show_info(self, t("Help"), t(self.help_text()))
         )
+        self._help_button = button
         layout.addWidget(button)
-        base = viewer_title(self._kind)
-        if self._product_title:
-            return f"{base} — {self._product_title}"
-        return base
+
+    def install_snapshot_button(self, layout) -> None:
+        """Append the "Save image" button (PNG capture of the current view)."""
+        button = QPushButton(t("Save image"), self)
+        button.setObjectName("viewerSnapshotButton")
+        button.setProperty("origText_en", "Save image")
+        button.setFixedHeight(24)
+        button.setToolTip(t("Save the current view as a PNG image"))
+        button.setProperty("origTip_en", "Save the current view as a PNG image")
+        button.clicked.connect(self.save_image)
+        self._snapshot_button = button
+        layout.addWidget(button)
+
+    def capture_image(self, scale: float = SNAPSHOT_SCALE) -> QImage | None:
+        """High-quality image of what the viewer shows right now.
+
+        ``None`` means there is nothing to save (no data on screen). The
+        default renders the whole widget; viewers with a resolution-
+        independent canvas (GL, raster windows) override it to re-render
+        the content at ``scale``.
+        """
+        if self.width() <= 1 or self.height() <= 1:
+            return None
+        if not self._has_content:
+            return None
+        return widget_image(self, scale)
+
+    def snapshot_stem(self) -> str:
+        """Filesystem-safe default file name for a capture."""
+        stem = re.sub(r"[^\w.-]+", "-", self._product_title).strip("-.")
+        return stem or "view"
+
+    def save_image(self) -> None:
+        """Ask for a path and write the current view as a PNG."""
+        from lynceus.ui.dialogs import show_info, show_warning
+
+        image = self.capture_image()
+        if image is None:
+            return
+        folder = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.PicturesLocation
+        ) or str(Path.home())
+        suggestion = str(Path(folder) / f"{self.snapshot_stem()}.png")
+        path, _selected = QFileDialog.getSaveFileName(
+            self, t("Save image"), suggestion, "*.png"
+        )
+        if not path:
+            return
+        if Path(path).suffix.lower() != ".png":
+            path += ".png"
+        if image.save(path, "PNG"):
+            show_info(
+                self,
+                t("Save image"),
+                t("Image saved to {path}").format(path=path),
+            )
+        else:
+            show_warning(
+                self,
+                t("Save image"),
+                t("Could not save the image to {path}").format(path=path),
+            )
 
     def set_payload(self, payload) -> None:
         """Receive the data to visualize (overridden in variants)."""
@@ -222,8 +322,13 @@ class BaseViewer(QWidget):
     def show_placeholder(self, text: str) -> None:
         self.cancel_async_loads()
         self._progress.hide()
+        self._has_content = False
         self._placeholder.setText(text)
         self._placeholder.show()
+
+    def mark_content(self) -> None:
+        """Record that the viewer is showing capturable content."""
+        self._has_content = True
 
     def closeEvent(self, event) -> None:
         self.cancel_async_loads()

@@ -54,6 +54,27 @@ class ScopedSessionMismatchTests(unittest.TestCase):
             self.assertIn("scoped_file", out)
 
 
+class RasterResolutionFloorTests(unittest.TestCase):
+    """Product rasters accept centimetre grids (0.01 m), not only 0.1 m."""
+
+    NODES = (
+        "lynceus.nodes.lidar.terrain.generate_dtm",
+        "lynceus.nodes.lidar.terrain.generate_dsm",
+        "lynceus.nodes.lidar.analysis.grid_metrics",
+        "lynceus.nodes.lidar.analysis.grid_vegetation",
+        "lynceus.nodes.lidar.analysis.canopy_penetration",
+        "lynceus.nodes.lidar.analysis.flightline_coverage",
+    )
+
+    def test_resolution_floor_is_one_centimetre(self) -> None:
+        from lynceus.processing.steps import discover_node_capabilities
+
+        for module in self.NODES:
+            spec = discover_node_capabilities(module)["config_schema"]["resolution"]
+            self.assertEqual(spec["minimum"], 0.01, module)
+            self.assertGreaterEqual(spec["default"], spec["minimum"], module)
+
+
 class GlobMismatchWarningTests(unittest.TestCase):
     def _controller(self, messages: list):
         from lynceus.processing.controller import PipelineController

@@ -160,7 +160,7 @@ class VegetationIndexTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             session = Path(tmp)
             with self.assertRaises(RuntimeError):
-                self._run(session, index="evi")
+                self._run(session, index="not_an_index")
 
     def test_missing_input_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -196,13 +196,138 @@ class VegetationIndexTests(unittest.TestCase):
             self.assertTrue(out.get("warnings"))
 
 
+class SpectralIndexStylingTests(unittest.TestCase):
+    def _write_gradient_ms(self, path: Path) -> None:
+        import rasterio
+
+        g = np.linspace(0.0, 1.0, 64, dtype=np.float32).reshape(8, 8)
+        b_blue = np.full((8, 8), 0.05, dtype=np.float32)
+        b_green = 0.12 + 0.08 * g
+        b_red = 0.10 + 0.10 * (1.0 - g)
+        b_re = 0.22 + 0.10 * (1.0 - g)
+        b_nir = 0.50 + 0.30 * g
+        b_swir1 = 0.18 + 0.25 * (1.0 - g)
+        b_swir2 = 0.12 + 0.20 * (1.0 - g)
+        cube = np.stack([b_blue, b_green, b_red, b_re, b_nir, b_swir1, b_swir2])
+        # Leave corner pixel as NODATA to ensure percentiles ignore NODATA.
+        cube[:, 0, 7] = NODATA
+        profile = {
+            "driver": "GTiff",
+            "height": 8,
+            "width": 8,
+            "count": 7,
+            "dtype": "float32",
+            "crs": "EPSG:32720",
+            "transform": rasterio.Affine(10.0, 0.0, 500000.0, 0.0, -10.0, 4900080.0),
+            "nodata": NODATA,
+        }
+        with rasterio.open(str(path), "w", **profile) as ds:
+            ds.write(cube)
+
+    def test_per_index_qml_ramps_stretch_modes_and_self_styled(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        from lynceus.nodes.raster.ops.vegetation_index import PROCESSING_SPECS
+        from lynceus.processing.qml_style import (
+            RAMPS,
+            read_ramp_stops,
+            style_outputs,
+        )
+        from lynceus.ui.viewers.raster_2d import _hex_rgb, _raster_to_image
+
+        QApplication.instance() or QApplication([])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "ms7.tif"
+            self._write_gradient_ms(src)
+
+            base = {
+                "raster_path": str(src),
+                "auto_bands": False,
+                "blue_band": 1,
+                "green_band": 2,
+                "red_band": 3,
+                "rededge_band": 4,
+                "nir_band": 5,
+                "swir1_band": 6,
+                "swir2_band": 7,
+                "nodata_value": NODATA,
+            }
+
+            expected_ramps = ("ndvi", "ndmi", "ndre", "ndwi", "nbr", "ndbi")
+            for idx_name in expected_ramps:
+                sess = root / f"sess_{idx_name}"
+                out = barrier_vegetation_index(
+                    {**base, "session_dir": str(sess), "index": idx_name}
+                )
+                qml_path = Path(out["file"]).with_suffix(".qml")
+                self.assertTrue(qml_path.is_file(), f"Missing QML for {idx_name}")
+                parsed = read_ramp_stops(str(qml_path))
+                self.assertIsNotNone(parsed)
+                assert parsed is not None
+                lo, hi, stops = parsed
+                want_stops = RAMPS[idx_name]["stops"]
+                self.assertEqual(stops[0][1].lower(), want_stops[0][1].lower())
+                self.assertEqual(stops[-1][1].lower(), want_stops[-1][1].lower())
+                # Parcel stretch focuses tightly on actual parcel variability, not [-1, 1].
+                self.assertGreater(lo, -1.0)
+                self.assertLess(hi, 1.0)
+                self.assertGreater(hi, lo)
+
+                # style_outputs must honor self_styled=True, keep custom QML untouched,
+                # and never treat display_name ("NDVI · vegetation_index.tif") as a path.
+                before = qml_path.read_text(encoding="utf-8")
+                with self.assertNoLogs("lynceus.processing.qml_style", level="WARNING"):
+                    style_outputs(
+                        {"vi": out},
+                        {"vi": PROCESSING_SPECS["qml"]},
+                    )
+                self.assertEqual(qml_path.read_text(encoding="utf-8"), before)
+
+                # Viewer image reproduces distinct endpoint ramp colors across parcel corners.
+                arr, _, _ = read_geotiff(out["file"])
+                ramp_arg = (lo, hi, [(v, _hex_rgb(c)) for v, c, _ in stops])
+                img, _ = _raster_to_image(arr, NODATA, ramp=ramp_arg)
+                self.assertIsNotNone(img)
+                assert img is not None
+                c_low = img.pixelColor(0, 0)
+                c_high = img.pixelColor(7, 7)
+                self.assertNotEqual(c_low.rgb(), c_high.rgb())
+                if idx_name == "ndmi":
+                    # Dry pixel has higher red than blue; wet pixel has dominant blue.
+                    self.assertGreater(c_low.red(), c_low.blue())
+                    self.assertGreater(c_high.blue(), c_high.red())
+
+            # Fixed (-1..1) and positive (0..1) stretch modes.
+            out_fixed = barrier_vegetation_index(
+                {**base, "session_dir": str(root / "sess_fixed"), "index": "ndvi", "stretch_mode": "fixed"}
+            )
+            fixed_parsed = read_ramp_stops(str(Path(out_fixed["file"]).with_suffix(".qml")))
+            self.assertIsNotNone(fixed_parsed)
+            assert fixed_parsed is not None
+            self.assertAlmostEqual(fixed_parsed[0], -1.0, places=5)
+            self.assertAlmostEqual(fixed_parsed[1], 1.0, places=5)
+
+            out_pos = barrier_vegetation_index(
+                {**base, "session_dir": str(root / "sess_pos"), "index": "ndvi", "stretch_mode": "positive"}
+            )
+            pos_parsed = read_ramp_stops(str(Path(out_pos["file"]).with_suffix(".qml")))
+            self.assertIsNotNone(pos_parsed)
+            assert pos_parsed is not None
+            self.assertAlmostEqual(pos_parsed[0], 0.0, places=5)
+            self.assertAlmostEqual(pos_parsed[1], 1.0, places=5)
+
+
 class MultispectralVariantTests(unittest.TestCase):
-    def test_variant_discovered_with_raster_port(self) -> None:
+    def test_input_raster_emits_direct_raster_port(self) -> None:
+        from lynceus.nodes.ports import PortType
+
         manager.discover()
-        keys = [v["key"] for v in manager.list_variants(
-            "lynceus.nodes.raster.input_raster"
-        )]
-        self.assertIn("multispectral", keys)
+        self.assertFalse(manager.has_variants("lynceus.nodes.raster.input_raster"))
+        inputs, outputs = manager.load_ports("lynceus.nodes.raster.input_raster")
+        self.assertEqual(inputs, ())
+        self.assertEqual(outputs, (PortType.RASTER,))
         info = manager.node_info("lynceus.nodes.raster.input_raster")
         self.assertIsNotNone(info)
 
@@ -214,11 +339,13 @@ class MultispectralVariantTests(unittest.TestCase):
             _write_multispectral(src)
             single = _raster_validation_warnings(src)
             multi = _raster_validation_warnings(src, multiband=True)
+            auto_mb = _raster_validation_warnings(src, multiband=None)
             self.assertTrue(
                 any("only band 1" in w for w in single),
                 single,
             )
             self.assertEqual(multi, [])
+            self.assertEqual(auto_mb, [])
 
     def test_single_band_multispectral_warns(self) -> None:
         import rasterio

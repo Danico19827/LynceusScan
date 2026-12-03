@@ -27,15 +27,20 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from collections.abc import Callable
 
-from lynceus.nodes._paths import scope_for
+from lynceus.nodes._paths import fs_safe_scope, scope_for
 from lynceus.nodes._variants import (
     current_variant_key,
     resolved_ports,
     variant_module,
 )
-from lynceus.nodes.ports import PortType, port_metadata
+from lynceus.nodes.ports import (
+    PortType,
+    ancestor_chain,
+    can_connect_port,
+    port_metadata,
+)
 from lynceus.plugins.registry import NodeLoadError, manager, run_file_node_task
 
 logger = logging.getLogger(__name__)
@@ -48,14 +53,18 @@ logger = logging.getLogger(__name__)
 _CAPABILITY_CACHE: dict[str, dict] = {}
 
 
-def discover_node_capabilities(node_id: str) -> dict:
+def discover_node_capabilities(node_id: str, *, strict: bool = False) -> dict:
     """Import a node module and resolve its PROCESSING_SPECS capabilities.
 
     Callable task entries are resolved lazily and missing declarations are
     retained as ``None`` so discovery failures remain diagnosable.
+    When ``strict=True``, unresolved or ambiguous node IDs raise
+    :class:`NodeLoadError` instead of returning empty placeholder capabilities.
     """
-    if node_id in _CAPABILITY_CACHE:
-        return _CAPABILITY_CACHE[node_id]
+    raw_id = str(node_id or "").strip()
+    canonical = (manager.resolve_node_id(raw_id) if raw_id else None) or raw_id
+    if canonical in _CAPABILITY_CACHE:
+        return _CAPABILITY_CACHE[canonical]
 
     result = {
         "tile_task": None,
@@ -78,10 +87,19 @@ def discover_node_capabilities(node_id: str) -> dict:
         "description": "",
     }
     try:
-        mod = manager.import_node(node_id)
+        mod = manager.import_node(canonical)
     except NodeLoadError as exc:
-        logger.warning(f"Node module {node_id} not found: {exc}")
-        _CAPABILITY_CACHE[node_id] = result
+        if strict:
+            raise NodeLoadError(
+                f"Cannot build pipeline: node '{node_id}' could not be resolved ({exc})"
+            ) from exc
+        matches = manager._ambiguous_matches(raw_id) if raw_id else []
+        hint = (
+            f" Ambiguous short id matches: {', '.join(matches)}."
+            if len(matches) > 1
+            else " Check plugin registration or use a full dotted node id."
+        )
+        logger.warning(f"Node module {node_id} not found: {exc}.{hint}")
         return result
 
     specs = getattr(mod, "PROCESSING_SPECS", {})
@@ -92,7 +110,7 @@ def discover_node_capabilities(node_id: str) -> dict:
             fn = getattr(mod, fn_name, None)
             if fn is None:
                 logger.warning(
-                    f"Node {node_id} declares {kind} '{fn_name}' "
+                    f"Node {canonical} declares {kind} '{fn_name}' "
                     "but function not found"
                 )
             result[kind] = fn
@@ -121,7 +139,7 @@ def discover_node_capabilities(node_id: str) -> dict:
     result["qml"] = specs.get("qml", {})
     result["description"] = getattr(mod, "NODE_DESCRIPTION", "")
 
-    _CAPABILITY_CACHE[node_id] = result
+    _CAPABILITY_CACHE[canonical] = result
     return result
 
 
@@ -153,14 +171,27 @@ def _run_barrier_task(fn, ctx):
     return _forward_bounded_notes(fn(ctx), ctx)
 
 
-def _task_exec(module_id: str, fn: Callable, args: tuple):
+def _task_exec(
+    module_id: str,
+    fn: Callable,
+    args: tuple,
+    config: dict | None = None,
+):
     """Return a (fn, args) pair that the `spawn` pool can pickle.
 
-    Extension modules load from file under a synthetic name that only exists
-    in the parent process; pickling their functions directly fails in the
-    workers. For them, dispatch through the module-level `run_file_node_task`
-    wrapper, which is importable by path from any process.
+    Extension modules and extension strategy variants load from file under a
+    synthetic name that only exists in the parent process; pickling their
+    functions directly fails in the workers. For them, dispatch through the
+    module-level `run_file_node_task` wrapper, which is importable by path
+    from any process.
     """
+    key = current_variant_key(module_id, config)
+    if key:
+        vinfo = manager.variant_info(module_id, key)
+        if vinfo is not None and not vinfo.get("builtin", True):
+            vmod = variant_module(module_id, key)
+            if vmod is not None and getattr(vmod, fn.__name__, None) is fn:
+                return run_file_node_task, (module_id, fn.__name__, args, key)
     info = manager.node_info(module_id)
     if info is not None and info.source == "extension":
         return run_file_node_task, (module_id, fn.__name__, args)
@@ -186,6 +217,7 @@ def _resolve_spec_overlay(module, base: dict) -> dict:
         "triggers_tiling",
         "consolidator",
         "memory_factor",
+        "tile_weight_factor",
         "provides",
         "requires",
         "passes_flags",
@@ -215,7 +247,9 @@ def _resolve_spec_overlay(module, base: dict) -> dict:
     return merged
 
 
-def effective_node_caps(node_id: str, config: dict | None = None) -> dict:
+def effective_node_caps(
+    node_id: str, config: dict | None = None, *, strict: bool = False
+) -> dict:
     """Per-instance capabilities for a strategy node.
 
     Non-variant nodes resolve to their static capabilities (the common case,
@@ -223,20 +257,35 @@ def effective_node_caps(node_id: str, config: dict | None = None) -> dict:
     PROCESSING_SPECS over the base, so its task/session/output contract
     follows the configured variant.
     """
-    caps = discover_node_capabilities(node_id)
-    key = current_variant_key(node_id, config)
+    raw_id = str(node_id or "").strip()
+    canonical = (manager.resolve_node_id(raw_id) if raw_id else None) or raw_id
+    caps = discover_node_capabilities(canonical, strict=strict)
+    key = current_variant_key(canonical, config)
     if key is None:
         return caps
     try:
-        variant_module_obj = variant_module(node_id, key)
+        variant_module_obj = variant_module(canonical, key)
     except (ImportError, AttributeError):
         # variant_module already degrades to None on failure; anything else
         # is unexpected, so fall back to static capabilities loudly.
-        logger.warning(f"Strategy variant {node_id}.{key} failed to load")
+        logger.warning(f"Strategy variant {canonical}.{key} failed to load")
         return caps
     if variant_module_obj is None:
         return caps
     return _resolve_spec_overlay(variant_module_obj, caps)
+
+
+def _config_defaults_for_module(mod, specs: dict) -> dict:
+    """Return default config values, deriving from config_schema when omitted."""
+    fn = getattr(mod, "get_config_defaults", None)
+    if callable(fn):
+        return fn()
+    schema = specs.get("config_schema") or {}
+    return {
+        k: v["default"]
+        for k, v in schema.items()
+        if isinstance(v, dict) and "default" in v
+    }
 
 
 def get_node_metadata(node_id: str) -> dict:
@@ -251,7 +300,7 @@ def get_node_metadata(node_id: str) -> dict:
         "outputs": tuple(getattr(mod, "OUTPUTS", ())),
         "capabilities": list(specs.keys()),
         "config_schema": specs.get("config_schema", {}),
-        "config_defaults": getattr(mod, "get_config_defaults", lambda: {})(),
+        "config_defaults": _config_defaults_for_module(mod, specs),
         "description": getattr(mod, "NODE_DESCRIPTION", ""),
     }
 
@@ -523,7 +572,7 @@ def prune_nodes(iids: list, edges: list, skipped: set) -> tuple[list, list]:
     if not skipped:
         return list(iids), list(edges)
     providers: dict[str, list] = {}
-    for s, d, out_t, in_t in edges:
+    for s, d, out_t, _in_t in edges:
         if d in skipped:
             providers.setdefault(d, []).append((s, out_t))
     keep = [i for i in iids if i not in skipped]
@@ -595,6 +644,20 @@ def _port_id(port) -> str:
     return str(port)
 
 
+def _output_file_for_port(source_caps: dict, out_type) -> str | None:
+    """Resolve the session-root file declared by ``source_caps`` for ``out_type``."""
+    source_files = source_caps.get("output_files") or {}
+    if not source_files:
+        return None
+    out_id = _port_id(out_type)
+    if out_id in source_files:
+        return source_files[out_id]
+    for anc in ancestor_chain(out_id):
+        if anc in source_files:
+            return source_files[anc]
+    return source_files.get("*")
+
+
 def _inject_input_paths(
     ctx: dict,
     module_id: str,
@@ -609,9 +672,10 @@ def _inject_input_paths(
     (per-instance by design, F2 path-by-port). Core mosaic producers
     (DTM/DSM/CHM/...) declare ``output_files`` and write the session root
     in legacy graphs, or ``session_dir/<scope>/<file>`` when the provider
-    instance is branch-scoped. Consumers receive both a type-based key
-    (for example ``chm_mosaic_path``) and a position-based ``in<pos>_path``
-    key so combiners can distinguish same-type inputs.
+    instance is branch-scoped. Consumers receive both type-based keys
+    (for example ``chm_mosaic_path``) and position-based ``in<pos>_path`` +
+    ``in<pos>_type`` keys so generic and multi-input nodes know exact
+    upstream types.
     """
     try:
         input_ports, _ = resolved_ports(module_id, config)
@@ -623,13 +687,14 @@ def _inject_input_paths(
         except Exception:
             input_ports = ()
     used_positions: set[int] = set()
+    dynamic_next = len(input_ports)
+    has_dynamic = any(port_metadata(p).dynamic for p in input_ports)
     for src_iid, _dst, out_type, in_type in input_edges:
         _sid, source_caps = caps_of(src_iid)
-        source_files = source_caps.get("output_files") or {}
-        mosaic_file = source_files.get(_port_id(out_type))
+        mosaic_file = _output_file_for_port(source_caps, out_type)
         if mosaic_file:
             # Mosaic producer: session root, or the provider's scope dir.
-            scope = (scope_map or {}).get(src_iid, "")
+            scope = fs_safe_scope((scope_map or {}).get(src_iid, ""))
             provider_path = str(Path(ctx.get("session_dir", "")) / scope / mosaic_file) if scope else str(
                 Path(ctx.get("session_dir", "")) / mosaic_file
             )
@@ -637,7 +702,9 @@ def _inject_input_paths(
             session_file = source_caps.get("session_file") or ""
             if session_file:
                 provider_path = str(
-                    Path(ctx.get("session_dir", "")) / src_iid / session_file
+                    Path(ctx.get("session_dir", ""))
+                    / fs_safe_scope(src_iid)
+                    / session_file
                 )
             else:
                 # Legacy forestry-table contract (table_output_file without an
@@ -646,59 +713,48 @@ def _inject_input_paths(
                 if not table_file:
                     continue
                 provider_path = str(Path(ctx.get("session_dir", "")) / table_file)
-        ctx.setdefault(f"{_port_id(out_type)}_path", provider_path)
+        out_id = _port_id(out_type)
         in_id = _port_id(in_type)
-        seen_same_type = False
+        ctx.setdefault(f"{out_id}_path", provider_path)
+        ctx.setdefault(f"{in_id}_path", provider_path)
+        matched_pos: int | None = None
         for pos, item in enumerate(input_ports):
             if pos in used_positions:
                 continue
             meta = port_metadata(item)
             if _port_id(meta.port_type) == in_id:
-                used_positions.add(pos)
-                ctx[f"in{pos}_path"] = provider_path
-                seen_same_type = True
+                matched_pos = pos
                 break
-        if not seen_same_type and input_ports:
-            # Fall back to edge order when AST metadata has no matching port.
+        if matched_pos is None:
             for pos, item in enumerate(input_ports):
                 if pos in used_positions:
                     continue
-                used_positions.add(pos)
-                ctx[f"in{pos}_path"] = provider_path
-                break
+                meta = port_metadata(item)
+                if can_connect_port(out_id, meta) or can_connect_port(in_id, meta):
+                    matched_pos = pos
+                    break
+        if matched_pos is None and has_dynamic:
+            matched_pos = dynamic_next
+            dynamic_next += 1
+        if matched_pos is None and input_ports:
+            # Fall back to edge order when AST metadata has no matching port.
+            for pos in range(len(input_ports)):
+                if pos not in used_positions:
+                    matched_pos = pos
+                    break
+        if matched_pos is not None:
+            used_positions.add(matched_pos)
+            ctx[f"in{matched_pos}_path"] = provider_path
+            ctx[f"in{matched_pos}_type"] = out_id
 
 
-def build_dag(
+def _resolve_all_node_flags(
     order: list[str],
-    edges: list[Edge],
-    tiles: list[dict],
-    ctx: dict,
-    modules: dict[str, str] | None = None,
-    configs: dict[str, dict] | None = None,
-) -> list[Task]:
-    """Compile the canvas graph into edge-dependent executable tasks.
-
-    ``order`` is topological. ``modules`` maps instance IDs to module IDs and
-    defaults to the instance ID for compatibility. Task identity remains per
-    instance, so same-type nodes cannot cross-contaminate.
-
-        Tile tasks depend on connected upstream tile tasks. Barrier tasks depend
-        on their own tiles and connected upstream barriers. Informational requires
-        are validated before task creation but never block execution.
-    """
-    modules = modules or {}
-    configs = configs or {}
-
-    def caps_of(iid: str) -> tuple[str, dict]:
-        module_id = modules.get(iid, iid)
-        return module_id, effective_node_caps(module_id, configs.get(iid))
-
-    input_edges_by_node: dict[str, list[Edge]] = {}
-    for edge in edges:
-        input_edges_by_node.setdefault(edge[1], []).append(edge)
-
-    # Resolve contract flags in topological order. A node inherits resolved
-    # provider flags so cleaning chains can pass signals such as classified.
+    input_edges_by_node: dict[str, list[Edge]],
+    modules: dict[str, str],
+    caps_of,
+) -> dict[str, dict]:
+    """Resolve contract flags in topological order."""
     resolved: dict[str, dict] = {}
     for iid in order:
         module_id, caps = caps_of(iid)
@@ -709,13 +765,15 @@ def build_dag(
             resolved,
             caps=caps,
         )
+    return resolved
 
-    # Tile domain per node: the loader (LiDAR source) feeding a subgraph.
-    # Tile tasks are restricted to their own domain; barriers/mosaics aggregate
-    # every tile.
-    # - a loader is its own domain
-    # - a node inherits the domain of its immediate tile-task provider
-    # - no loader upstream (barrier-only) => None => all tiles
+
+def _resolve_tile_domains(
+    order: list[str],
+    input_edges_by_node: dict[str, list[Edge]],
+    caps_of,
+) -> dict[str, str | None]:
+    """Resolve the upstream tiling loader domain per node."""
     domain_by_node: dict[str, str | None] = {}
     for iid in order:
         _mid, caps = caps_of(iid)
@@ -730,30 +788,47 @@ def build_dag(
             elif source_iid in domain_by_node and domain_by_node[source_iid]:
                 srcs.append(domain_by_node[source_iid])
         domain_by_node[iid] = srcs[0] if srcs else None
+    return domain_by_node
 
-    def _domain_tiles(iid: str) -> list:
-        """Tiles in the node's domain (all tiles when there is no upstream loader)."""
-        dom = domain_by_node.get(iid)
-        if not dom:
-            return tiles
-        return [t for t in tiles if t.get("src_iid") == dom]
 
-    # Branch isolation (F4.2): same-module instances over overlapping
-    # tiles write to instance-scoped directories; disjoint domains keep
-    # the shared layout (multi-source aggregation), chained instances
-    # keep sharing by design, per-instance writers never collide.
-    scope_map = _branch_scope_map(
-        order, edges, tiles, modules, configs, _domain_tiles
-    )
-    ctx = dict(ctx)
-    ctx["_scope_map"] = scope_map
+def _tile_task_deps(
+    input_edges: list[Edge],
+    tile_id: str,
+    caps_of,
+) -> set[str]:
+    """Compute dependency task IDs for a single tile task."""
+    deps: set[str] = set()
+    for source_iid, _dst, out_type, _in in input_edges:
+        _src_mod, source_caps = caps_of(source_iid)
+        if source_caps.get("triggers_tiling"):
+            continue
+        if (
+            _output_file_for_port(source_caps, out_type) is not None
+            and source_caps.get("barrier_task") is not None
+        ):
+            # Barrier final (mosaic/merge product): only stable
+            # after the provider merge, so the tile waits for it
+            # instead of racing the provider tiles.
+            deps.add(f"{source_iid}|merge")
+        elif source_caps.get("tile_task") is not None:
+            deps.add(f"{source_iid}|{tile_id}")
+    return deps
 
-    tasks: dict[str, Task] = {}
-    # Mosaic barriers for same-module instances wait for all same-module tile
-    # tasks because those instances share the output directory.
-    mosaic_deps: dict[str, set[str]] = {}
 
-    # First: tile tasks
+def _build_tile_tasks(
+    order: list[str],
+    input_edges_by_node: dict[str, list[Edge]],
+    modules: dict[str, str],
+    configs: dict[str, dict],
+    resolved: dict[str, dict],
+    ctx: dict,
+    scope_map: dict[str, str],
+    caps_of,
+    domain_tiles_fn,
+    tasks: dict[str, Task],
+    mosaic_deps: dict[str, set[str]],
+) -> None:
+    """Populate ``tasks`` and ``mosaic_deps`` with all tile tasks in topological order."""
     for iid in order:
         module_id, caps = caps_of(iid)
         tile_fn = caps.get("tile_task")
@@ -787,30 +862,13 @@ def build_dag(
             task_ctx["point_source_dir"] = point_source_dir
 
         produces_mosaic = caps.get("barrier_task") is not None
-        for tile in _domain_tiles(iid):
+        for tile in domain_tiles_fn(iid):
             tile_id = tile["tile_id"]
             task_id = f"{iid}|{tile_id}"
-            deps = set()
-            for source_iid, _dst, out_type, _in in input_edges:
-                _src_mod, source_caps = caps_of(source_iid)
-                if source_caps.get("triggers_tiling"):
-                    continue
-                out_id = _port_id(out_type)
-                source_files = source_caps.get("output_files") or {}
-                if (
-                    out_id in source_files
-                    and source_caps.get("barrier_task") is not None
-                ):
-                    # Barrier final (mosaic/merge product): only stable
-                    # after the provider merge, so the tile waits for it
-                    # instead of racing the provider tiles (a tile
-                    # sampling a mosaic being written reads partial or
-                    # missing data). Consolidate finals keep the legacy
-                    # behavior (different session scope).
-                    deps.add(f"{source_iid}|merge")
-                elif source_caps.get("tile_task") is not None:
-                    deps.add(f"{source_iid}|{tile_id}")
-            exec_fn, exec_args = _task_exec(module_id, tile_fn, (tile, task_ctx))
+            deps = _tile_task_deps(input_edges, tile_id, caps_of)
+            exec_fn, exec_args = _task_exec(
+                module_id, tile_fn, (tile, task_ctx), configs.get(iid)
+            )
             tasks[task_id] = Task(
                 task_id, iid, module_id, "tile", exec_fn, exec_args,
                 deps, tile_id, tile.get("point_count", 0),
@@ -821,7 +879,58 @@ def build_dag(
             if produces_mosaic:
                 mosaic_deps.setdefault(module_id, set()).add(task_id)
 
-    # Second: barrier tasks
+
+def _attach_point_cloud_export_sources(
+    input_edges: list[Edge],
+    caps_of,
+    domain_tiles_fn,
+    scope_map: dict[str, str],
+    deps: set[str],
+    task_ctx: dict,
+) -> None:
+    """Populate ``_point_cloud_sources`` and tile dependencies for export barriers."""
+    point_cloud_sources = []
+    for source_iid, _dst, _out, _in in input_edges:
+        source_module, source_caps = caps_of(source_iid)
+        if not (
+            source_caps.get("tile_task")
+            or source_caps.get("triggers_tiling")
+        ):
+            continue
+        source_tiles = domain_tiles_fn(source_iid)
+        deps.update(
+            f"{source_iid}|{tile['tile_id']}"
+            for tile in source_tiles
+            if source_caps.get("tile_task") is not None
+        )
+        point_cloud_sources.append(
+            {
+                "iid": source_iid,
+                "module": source_module,
+                "point_cloud_dir": scope_for(
+                    source_caps.get("point_cloud_dir", ""),
+                    scope_map.get(source_iid, ""),
+                ),
+                "tiles": source_tiles,
+            }
+        )
+    task_ctx["_point_cloud_sources"] = point_cloud_sources
+
+
+def _build_barrier_tasks(
+    order: list[str],
+    input_edges_by_node: dict[str, list[Edge]],
+    modules: dict[str, str],
+    configs: dict[str, dict],
+    resolved: dict[str, dict],
+    ctx: dict,
+    scope_map: dict[str, str],
+    caps_of,
+    domain_tiles_fn,
+    tasks: dict[str, Task],
+    mosaic_deps: dict[str, set[str]],
+) -> None:
+    """Populate ``tasks`` with all barrier and consolidator tasks in topological order."""
     # Same-module mosaic barriers (same output folder: dsm/, dtm/, ...)
     # write the same mosaic file; they are serialized in topological
     # order (each waits for the merge of the previous sibling) so
@@ -858,10 +967,8 @@ def build_dag(
         if caps.get("tile_task") is not None:
             same_mod = mosaic_deps.get(module_id)
             deps = set(same_mod) if same_mod else {
-                f"{iid}|{tile['tile_id']}" for tile in _domain_tiles(iid)
+                f"{iid}|{tile['tile_id']}" for tile in domain_tiles_fn(iid)
             }
-            # Mosaic serialization: wait for merge of siblings
-            # earlier in topological order.
             for sib in mosaic_siblings.get(module_id, []):
                 if sib == iid:
                     break
@@ -877,34 +984,13 @@ def build_dag(
                 deps.add(f"{source_iid}|merge")
 
         if caps.get("point_cloud_export"):
-            point_cloud_sources = []
-            for source_iid, _dst, _out, _in in input_edges:
-                source_module, source_caps = caps_of(source_iid)
-                if not (
-                    source_caps.get("tile_task")
-                    or source_caps.get("triggers_tiling")
-                ):
-                    continue
-                source_tiles = _domain_tiles(source_iid)
-                deps.update(
-                    f"{source_iid}|{tile['tile_id']}"
-                    for tile in source_tiles
-                    if source_caps.get("tile_task") is not None
-                )
-                point_cloud_sources.append(
-                    {
-                        "iid": source_iid,
-                        "module": source_module,
-                        "point_cloud_dir": scope_for(
-                            source_caps.get("point_cloud_dir", ""),
-                            scope_map.get(source_iid, ""),
-                        ),
-                        "tiles": source_tiles,
-                    }
-                )
-            task_ctx["_point_cloud_sources"] = point_cloud_sources
+            _attach_point_cloud_export_sources(
+                input_edges, caps_of, domain_tiles_fn, scope_map, deps, task_ctx
+            )
 
-        exec_fn, exec_args = _task_exec(module_id, barrier_fn, (task_ctx,))
+        exec_fn, exec_args = _task_exec(
+            module_id, barrier_fn, (task_ctx,), configs.get(iid)
+        )
         if exec_fn is barrier_fn:
             # Core barrier: same-process wrapper drains bounded-mode notes
             # into the payload warnings (extensions drain in the wrapper).
@@ -916,6 +1002,76 @@ def build_dag(
             merge_copies=caps.get("merge_copies", 0.0),
             merge_cell_bytes=caps.get("merge_cell_bytes", 0),
         )
+
+
+def build_dag(
+    order: list[str],
+    edges: list[Edge],
+    tiles: list[dict],
+    ctx: dict,
+    modules: dict[str, str] | None = None,
+    configs: dict[str, dict] | None = None,
+) -> list[Task]:
+    """Compile the canvas graph into edge-dependent executable tasks.
+
+    ``order`` is topological. ``modules`` maps instance IDs to module IDs and
+    defaults to the instance ID for compatibility. Task identity remains per
+    instance, so same-type nodes cannot cross-contaminate.
+
+        Tile tasks depend on connected upstream tile tasks. Barrier tasks depend
+        on their own tiles and connected upstream barriers. Informational requires
+        are validated before task creation but never block execution.
+    """
+    modules = modules or {}
+    configs = configs or {}
+    resolved_modules = {
+        k: (manager.resolve_node_id(v) or v) for k, v in modules.items()
+    }
+    for iid in order:
+        mid = resolved_modules.get(iid, iid)
+        resolved_modules[iid] = manager.resolve_node_id(mid) or mid
+
+    def caps_of(iid: str) -> tuple[str, dict]:
+        module_id = resolved_modules.get(iid, iid)
+        return module_id, effective_node_caps(
+            module_id, configs.get(iid), strict=True
+        )
+
+    input_edges_by_node: dict[str, list[Edge]] = {}
+    for edge in edges:
+        input_edges_by_node.setdefault(edge[1], []).append(edge)
+
+    resolved = _resolve_all_node_flags(
+        order, input_edges_by_node, resolved_modules, caps_of
+    )
+    domain_by_node = _resolve_tile_domains(
+        order, input_edges_by_node, caps_of
+    )
+
+    def _domain_tiles(iid: str) -> list:
+        """Tiles in the node's domain (all tiles when there is no upstream loader)."""
+        dom = domain_by_node.get(iid)
+        if not dom:
+            return tiles
+        return [t for t in tiles if t.get("src_iid") == dom]
+
+    scope_map = _branch_scope_map(
+        order, edges, tiles, resolved_modules, configs, _domain_tiles
+    )
+    ctx = dict(ctx)
+    ctx["_scope_map"] = scope_map
+
+    tasks: dict[str, Task] = {}
+    mosaic_deps: dict[str, set[str]] = {}
+
+    _build_tile_tasks(
+        order, input_edges_by_node, resolved_modules, configs, resolved, ctx,
+        scope_map, caps_of, _domain_tiles, tasks, mosaic_deps,
+    )
+    _build_barrier_tasks(
+        order, input_edges_by_node, resolved_modules, configs, resolved, ctx,
+        scope_map, caps_of, _domain_tiles, tasks, mosaic_deps,
+    )
 
     return list(tasks.values())
 
@@ -974,7 +1130,7 @@ def _branch_scope_map(order, edges, tiles, modules, configs, tiles_of) -> dict:
     for iid in order:
         if _caps(iid).get("tile_task"):
             by_module.setdefault(modules.get(iid, iid), []).append(iid)
-    for module_id, iids in by_module.items():
+    for _module_id, iids in by_module.items():
         if len(iids) < 2 or all(_safe(i) for i in iids):
             continue
         seen: dict[str, str] = {}
@@ -995,7 +1151,7 @@ def _branch_scope_map(order, edges, tiles, modules, configs, tiles_of) -> dict:
             and not _safe(iid)
         ):
             cousins.setdefault(modules.get(iid, iid), []).append(iid)
-    for module_id, iids in cousins.items():
+    for _module_id, iids in cousins.items():
         if len(iids) < 2:
             continue
         names = {iid: _barrier_output_names(_caps(iid)) for iid in iids}
@@ -1012,7 +1168,7 @@ def _branch_scope_map(order, edges, tiles, modules, configs, tiles_of) -> dict:
                     continue
                 scoped.add(left)
                 scoped.add(right)
-    return {iid: iid for iid in scoped}
+    return {iid: fs_safe_scope(iid) for iid in scoped}
 
 
 __all__ = [

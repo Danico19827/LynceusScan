@@ -18,10 +18,6 @@ def viewers_for(kind: str) -> list[type]:
     return list(_registry.get(kind, []))
 
 
-def kinds() -> list[str]:
-    return list(_registry)
-
-
 def discover() -> None:
     """Import every viewer module to trigger self-registration.
 

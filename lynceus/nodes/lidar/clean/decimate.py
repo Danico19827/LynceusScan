@@ -24,26 +24,20 @@ from lynceus.nodes.ports import PortType
 
 NODE_ID = "lynceus.nodes.lidar.clean.decimate"
 NODE_NAME = "Decimate"
-NODE_CATEGORY = "LiDAR"
+NODE_CATEGORY = "Geospatial/LiDAR"
 
 NODE_SUBCATEGORY = "Cleaning"
 
 NODE_DESCRIPTION = (
-    "<b>Decimate</b> -- Point Density Reduction<br><br>"
-    "Prunes every tile to a fraction of its points, keeping the pipeline "
-    "fast while exploring very dense clouds. Use it when the source LiDAR "
-    "density is far above what the downstream products need (e.g. grid "
-    "metrics at 1 m or coarser).<br><br>"
-    "<b>Modes:</b> <i>ratio</i> keeps a fixed percentage of points "
-    "(default 25%); <i>adaptive</i> targets a fixed number of points per "
-    "tile instead. When the tile already fits the target nothing is lost "
-    "(the node is a pass-through).<br><br>"
-    "<b>Strategy:</b> <i>nth</i> keeps every k-th point in file order — "
-    "fast and deterministic. <i>random</i> keeps the same count as a "
-    "random sample seeded per tile, avoiding any residual striping in "
-    "structured clouds.<br><br>"
-    "<b>Tip:</b> the tile cache below this node is untouched, so changing "
-    "the ratio only reprocesses this node, never the source tiling."
+    "<b>Decimate</b> -- Point Cloud Thinning<br><br>"
+    "Reduces point density cleanly to speed up testing or match the needs of "
+    "ultra-dense surveys (such as drone LiDAR) without altering coordinates.<br><br>"
+    "<b>How it works:</b> Keeps either a fixed percentage of points (<i>Fixed "
+    "percentage</i> mode) or caps very dense blocks at a target point count "
+    "(<i>Cap points per block</i> mode), leaving sparser blocks untouched.<br><br>"
+    "<b>Tips:</b> Great for quickly prototyping long pipelines at 10-25%, then "
+    "bypassing or raising back to 100% for final production exports. Key points "
+    "remain deterministic across re-runs."
 )
 
 INPUTS = (PortType.POINT_CLOUD,)
@@ -60,9 +54,17 @@ PROCESSING_SPECS = {
         "mode": {
             "type": "str",
             "default": "ratio",
-            "options": ["ratio", "adaptive"],
-            "description": "Decimation mode: ratio keeps a fixed percentage; adaptive targets a fixed number of points per tile.",
-            "impact": "ratio is the simplest way to thin a dense cloud (start at 25%). adaptive is more predictable across heterogeneous data: it keeps roughly the requested point count per tile regardless of its original density.",
+            "label": "Thinning mode",
+            "options": [
+                ("Keep fixed percentage (%)", "ratio"),
+                ("Cap max points per block (adaptive)", "adaptive"),
+            ],
+            "option_hints": {
+                "ratio": "Keeps roughly the chosen percentage across the whole cloud -- predictable and straightforward.",
+                "adaptive": "Thins only dense areas above the cap while leaving sparse blocks untouched -- great when flight overlap doubles point density.",
+            },
+            "description": "Rule used to decide how many points to retain in each block.",
+            "impact": "Percentage thins uniformly everywhere; Adaptive evens out overly dense UAV or overlap hotspots.",
             "group": "Sampling",
         },
         "sampling_ratio": {
@@ -70,33 +72,44 @@ PROCESSING_SPECS = {
             "default": 25.0,
             "minimum": 0.0,
             "maximum": 100.0,
-            "description": "Percentage of points to keep in ratio mode.",
-            "impact": "50 keeps every 2nd point, 25 every 4th, 10 every 10th. Lower values cut faster but can starve dense-cells below the grid resolution; a tiny minimum is always kept so the stream never empties.",
+            "label": "Points to keep (%)",
+            "description": "Approximate percentage of points retained in percentage mode.",
+            "impact": "50% halves the dataset; 25% keeps 1 in 4 points; 10% keeps 1 in 10. Higher values keep more surface detail.",
             "group": "Sampling",
+            "visible_when": {"mode": "ratio"},
         },
         "target_points": {
             "type": "int",
             "default": 500000,
             "minimum": 1,
             "maximum": 100000000,
-            "description": "Target points per tile in adaptive mode.",
-            "impact": "Tiles smaller than the target pass through unchanged (no loss); denser tiles are thinned just enough to reach it. Useful to bound the downstream processing time per tile.",
+            "label": "Target points per block",
+            "description": "Desired point limit per block when using adaptive thinning.",
+            "impact": "Blocks with fewer points keep 100% of their data; denser blocks trim down smoothly toward this ceiling.",
             "group": "Sampling",
+            "visible_when": {"mode": "adaptive"},
         },
         "strategy": {
             "type": "str",
             "default": "nth",
-            "options": ["nth", "random"],
-            "description": "Which points to drop when thinning.",
-            "impact": "nth keeps every k-th point in file order: fastest and fully deterministic, ideal for huge files. random keeps the same count but picks a different (still deterministic) subset per tile, removing potential striping in regularly structured clouds.",
+            "label": "Point picking pattern",
+            "options": [
+                ("Every Nth point in file order (fast)", "nth"),
+                ("Uniform random sample per block", "random"),
+            ],
+            "option_hints": {
+                "nth": "Fastest and uses minimal memory; keeps every Nth point in scan order.",
+                "random": "Picks a reproducible random subset per block to eliminate regular scan-line stripes.",
+            },
+            "description": "How individual points are chosen when reducing density.",
+            "impact": "Switch to Random if Every Nth point leaves subtle striped moire patterns in regularly gridded point clouds.",
             "group": "Strategy",
+            "advanced": True,
         },
     },
 }
 
 
-def get_config_defaults() -> dict:
-    return {k: v["default"] for k, v in PROCESSING_SPECS["config_schema"].items()}
 
 
 _SEED_CACHE: dict[str, int] = {}

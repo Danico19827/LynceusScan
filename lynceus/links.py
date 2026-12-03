@@ -11,6 +11,7 @@ below are the final ones and start working as soon as the site is live.
 
 WEBSITE_URL = "https://danico19827.github.io/LynceusScan-Web/"
 DOCS_URL = WEBSITE_URL + "docs/"
-EXTENSIONS_CATALOG_URL = WEBSITE_URL + "extensions/"
 CORE_REPO_URL = "https://github.com/Danico19827/LynceusScan"
+EXTENSIONS_REPO_URL = "https://github.com/Danico19827/LynceusScan-Extensions"
+EXTENSIONS_CATALOG_URL = EXTENSIONS_REPO_URL
 ISSUES_URL = CORE_REPO_URL + "/issues"

@@ -1,9 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QToolButton, QVBoxLayout, QWidget
 
 from lynceus.plugins.locale import t
+from lynceus.ui.branding import THEME_COLORS
+from lynceus.ui.icons import (
+    ICON_FIT,
+    ICON_GRID,
+    ICON_LAYOUT,
+    ICON_MINUS,
+    ICON_PAUSE,
+    ICON_PLAY,
+    ICON_PLUS,
+    ICON_RESET,
+    ICON_STOP,
+    svg_icon,
+)
+from lynceus.ui.theming import theme_changed
 
 
 class CanvasToolbar(QWidget):
@@ -17,6 +31,7 @@ class CanvasToolbar(QWidget):
     reset_requested = Signal()
     fit_requested = Signal()
     snap_toggled = Signal(bool)
+    layout_requested = Signal()
     run_requested = Signal()
     cancel_requested = Signal()
     pause_requested = Signal()
@@ -36,6 +51,8 @@ class CanvasToolbar(QWidget):
         root.addWidget(self._bar)
         root.addWidget(self._tab)
 
+        self._apply_icons()
+        theme_changed.connect(self._apply_icons)
         self.set_state("idle")
         self.set_collapsed(False)
 
@@ -43,13 +60,17 @@ class CanvasToolbar(QWidget):
         self._bar = QWidget(self)
         self._bar.setObjectName("canvasToolbarBar")
         layout = QHBoxLayout(self._bar)
-        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setContentsMargins(6, 4, 6, 4)
         layout.setSpacing(4)
 
-        self.btn_zoom_out = self._make_button("\u2212", "Zoom out (Ctrl+-)")
+        self.btn_zoom_out = self._make_button("", "Zoom out (Ctrl+-)")
+        self.btn_zoom_out.setObjectName("btnZoomOut")
+        self.btn_zoom_out.setFixedSize(26, 26)
         self.btn_zoom_out.clicked.connect(self.zoom_out_requested)
 
-        self.btn_zoom_in = self._make_button("+", "Zoom in (Ctrl+=)")
+        self.btn_zoom_in = self._make_button("", "Zoom in (Ctrl+=)")
+        self.btn_zoom_in.setObjectName("btnZoomIn")
+        self.btn_zoom_in.setFixedSize(26, 26)
         self.btn_zoom_in.clicked.connect(self.zoom_in_requested)
 
         self.zoom_label = QLabel("100%")
@@ -61,16 +82,26 @@ class CanvasToolbar(QWidget):
         separator.setFixedSize(1, 18)
 
         self.btn_reset = self._make_button("Reset", "Back to origin (Ctrl+0)")
+        self.btn_reset.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_reset.clicked.connect(self.reset_requested)
 
         self.btn_fit = self._make_button("Fit", "Fit all nodes in view")
+        self.btn_fit.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_fit.clicked.connect(self.fit_requested)
 
         self.btn_snap = self._make_button("Snap", "Snap nodes to grid (Ctrl+G)")
+        self.btn_snap.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_snap.setCheckable(True)
         self.btn_snap.setChecked(True)
         # Use toggled so keyboard shortcuts and programmatic changes are covered.
         self.btn_snap.toggled.connect(self.snap_toggled)
+
+        self.btn_layout = self._make_button(
+            "Auto-Layout", "Arrange nodes automatically"
+        )
+        self.btn_layout.setObjectName("btnAutoLayout")
+        self.btn_layout.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_layout.clicked.connect(self.layout_requested)
 
         separator2 = QFrame(self._bar)
         separator2.setObjectName("toolbarSeparator")
@@ -78,14 +109,17 @@ class CanvasToolbar(QWidget):
 
         self.btn_run = self._make_button("Run", "Execute the pipeline")
         self.btn_run.setObjectName("btnRun")
+        self.btn_run.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_run.clicked.connect(self.run_requested)
 
         self.btn_pause = self._make_button("Pause", "Pause pipeline (soft)")
         self.btn_pause.setObjectName("btnPause")
+        self.btn_pause.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_pause.clicked.connect(self._on_pause_clicked)
 
         self.btn_cancel = self._make_button("Cancel", "Cancel pipeline")
         self.btn_cancel.setObjectName("btnCancel")
+        self.btn_cancel.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.btn_cancel.clicked.connect(self.cancel_requested)
 
         self.btn_collapse = self._make_button("\u00ab", "Collapse toolbar")
@@ -95,12 +129,13 @@ class CanvasToolbar(QWidget):
 
         for widget in (
             self.btn_zoom_out,
-            self.btn_zoom_in,
             self.zoom_label,
+            self.btn_zoom_in,
             separator,
             self.btn_reset,
             self.btn_fit,
             self.btn_snap,
+            self.btn_layout,
             separator2,
             self.btn_run,
             self.btn_pause,
@@ -108,6 +143,28 @@ class CanvasToolbar(QWidget):
             self.btn_collapse,
         ):
             layout.addWidget(widget)
+
+    def _apply_icons(self, *_args) -> None:
+        try:
+            fg = THEME_COLORS["text"]
+            run_fg = THEME_COLORS["canvas_bg"]
+            sz = QSize(13, 13)
+            for btn, icon_path in (
+                (self.btn_zoom_out, ICON_MINUS),
+                (self.btn_zoom_in, ICON_PLUS),
+                (self.btn_reset, ICON_RESET),
+                (self.btn_fit, ICON_FIT),
+                (self.btn_snap, ICON_GRID),
+                (self.btn_layout, ICON_LAYOUT),
+                (self.btn_pause, ICON_PAUSE),
+                (self.btn_cancel, ICON_STOP),
+            ):
+                btn.setIcon(svg_icon(icon_path, fg, 13))
+                btn.setIconSize(sz)
+            self.btn_run.setIcon(svg_icon(ICON_PLAY, run_fg, 13))
+            self.btn_run.setIconSize(sz)
+        except RuntimeError:
+            return
 
     def _on_pause_clicked(self) -> None:
         # Use the English source property rather than translated text so the
@@ -143,9 +200,13 @@ class CanvasToolbar(QWidget):
             self.btn_pause.setProperty("origTip_en", "Pause pipeline (soft)")
             self.btn_pause.setToolTip(t("Pause pipeline (soft)"))
         self.btn_pause.setEnabled(pause_enabled)
+        active = state != "idle"
+        self.btn_pause.setVisible(active)
+        self.btn_cancel.setVisible(active)
 
         if cancelling:
             self.btn_pause.setEnabled(False)
+        self.reflow()
 
     def _build_tab(self) -> None:
         self._tab = QWidget(self)

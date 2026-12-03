@@ -59,11 +59,6 @@ class CollapsibleSection(QWidget):
     def content_layout(self) -> QVBoxLayout:
         return self._content_layout
 
-    def set_title(self, title_en: str) -> None:
-        """Set the section title (English source; translated on render)."""
-        self._title_en = title_en
-        self._update_state()
-
     def set_collapsed(self, collapsed: bool) -> None:
         self._collapsed = bool(collapsed)
         self._update_state()

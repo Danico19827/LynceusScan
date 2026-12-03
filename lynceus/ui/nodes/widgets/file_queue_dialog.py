@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
 """File-queue manager dialog (Qt): reorderable per-node file list."""
 
-import os
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -67,8 +67,8 @@ class FileQueueDialog(QDialog):
     # ---------- rows ----------
 
     def _add_row(self, path: str) -> None:
-        name = os.path.basename(path) or path
-        if os.path.isfile(path):
+        name = Path(path).name or path
+        if Path(path).is_file():
             text = name
         else:
             text = f"\u26a0 {name} {t('(file not found)')}"
@@ -85,6 +85,11 @@ class FileQueueDialog(QDialog):
 
     # ---------- actions ----------
 
+    def _set_rows(self, paths: list[str]) -> None:
+        self._list.clear()
+        for path in paths:
+            self._add_row(path)
+
     def _add_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
             self, t("Manage queue..."), "", self._filters)
@@ -93,9 +98,7 @@ class FileQueueDialog(QDialog):
         current = self.queue()
         updated, _added = fq.add_to_queue(current, paths)
         if len(updated) != len(current):
-            self._list.clear()
-            for path in updated:
-                self._add_row(path)
+            self._set_rows(updated)
         self._refresh_buttons()
 
     def _add_folder(self) -> None:
@@ -114,16 +117,17 @@ class FileQueueDialog(QDialog):
         current = self.queue()
         updated, _added = fq.add_to_queue(current, paths)
         if len(updated) != len(current):
-            self._list.clear()
-            for path in updated:
-                self._add_row(path)
+            self._set_rows(updated)
         self._refresh_buttons()
 
     def _remove_selected(self) -> None:
         row = self._list.currentRow()
         if row < 0:
             return
-        self._list.takeItem(row)
+        updated = fq.remove_from_queue(self.queue(), row)
+        self._set_rows(updated)
+        if updated:
+            self._list.setCurrentRow(min(row, len(updated) - 1))
         self._refresh_buttons()
 
     def _move_selected(self, delta: int) -> None:
@@ -131,8 +135,8 @@ class FileQueueDialog(QDialog):
         target = row + delta
         if row < 0 or not 0 <= target < self._list.count():
             return
-        row_item = self._list.takeItem(row)
-        self._list.insertItem(target, row_item)
+        updated = fq.move_in_queue(self.queue(), row, target)
+        self._set_rows(updated)
         self._list.setCurrentRow(target)
         self._refresh_buttons()
 

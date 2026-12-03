@@ -1,4 +1,9 @@
 [lint]
 # Dead-code maintenance: pyflakes (F) + unused noqa directives.
 # Deliberately minimal - the codebase is not style-formatted.
-select = ["F", "RUF100"]
+select = ["F", "RUF100", "B006", "B007", "B023", "B905", "UP", "PTH"]
+
+[lint.per-file-ignores]
+# Third-party/demo extensions and tests stay out of the core path cleanup.
+"extensions/**" = ["B007", "B023", "UP", "PTH"]
+"tests/**" = ["B007", "B023", "UP", "PTH"]

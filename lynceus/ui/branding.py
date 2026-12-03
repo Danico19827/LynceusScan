@@ -239,14 +239,6 @@ def splash_base_pixmap(
     )
 
 
-def splash_pixmap(
-    bg: str | None = None,
-    logo_path: str | None = None,
-) -> QPixmap:
-    """Back-compat alias: the static splash artwork (no progress)."""
-    return splash_base_pixmap(bg=bg, lockup_path=logo_path)
-
-
 def set_splash_progress(
     splash: QSplashScreen, base: QPixmap, fraction: float, message: str
 ) -> None:

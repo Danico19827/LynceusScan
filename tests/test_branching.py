@@ -81,13 +81,13 @@ class LegalShapesTests(unittest.TestCase):
     def test_chained_same_module_barriers_ok(self) -> None:
         tasks = build_dag(
             ["c1", "c2"],
-            [("c1", "c2", PortType.DTM_MOSAIC, PortType.DTM_MOSAIC)],
+            [("c1", "c2", PortType.RASTER, PortType.RASTER)],
             [],
             {"session_dir": "unused"},
             modules={"c1": CONS, "c2": CONS},
             configs={
-                "c1": {"strategy": "dtm"},
-                "c2": {"strategy": "dtm"},
+                "c1": {},
+                "c2": {},
             },
         )
         self.assertTrue(
@@ -124,8 +124,8 @@ class LegalShapesTests(unittest.TestCase):
             {"session_dir": "unused"},
             modules={"c1": CONS, "c2": CONS},
             configs={
-                "c1": {"strategy": "dtm"},
-                "c2": {"strategy": "chm"},
+                "c1": {},
+                "c2": {},
             },
         )
         self.assertEqual(
@@ -140,8 +140,8 @@ class LegalShapesTests(unittest.TestCase):
             {"session_dir": "unused"},
             modules={"a": INPUT_RASTER, "b": INPUT_RASTER},
             configs={
-                "a": {"strategy": "chm"},
-                "b": {"strategy": "chm"},
+                "a": {},
+                "b": {},
             },
         )
         self.assertEqual(

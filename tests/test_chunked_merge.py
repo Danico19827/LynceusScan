@@ -279,9 +279,7 @@ class ConsolidateParityTests(unittest.TestCase):
             self.segment_files.append(payload["file"])
 
     def _run(self, budget, tag):
-        from lynceus.nodes.flow.consolidate_grid_metrics import (
-            barrier_consolidate_grid_metrics,
-        )
+        from lynceus.nodes.flow.consolidate import barrier_consolidate
 
         final = self.tmp / tag / "final"
         final.mkdir(parents=True)
@@ -294,11 +292,11 @@ class ConsolidateParityTests(unittest.TestCase):
                 {"gm": {"file": str(self.segment_files[1])}},
             ],
             "segment_providers_by_port": {
-                "c1": {"grid_metrics": ["gm"]}
+                "c1": {"vector": ["gm"]}
             },
             "_raster_grid_memory_budget_bytes": budget,
         }
-        return barrier_consolidate_grid_metrics(ctx)
+        return barrier_consolidate(ctx)
 
     def test_stream_matches_direct(self) -> None:
         direct = gpd.read_file(self._run(10 ** 15, "d")["file"])
@@ -340,10 +338,19 @@ class VegetationParityTests(unittest.TestCase):
             rows = []
             for _ in range(30):
                 c, r = int(rng.integers(0, 8)), int(rng.integers(0, 8))
+                h = rng.integers(0, 20, HIST_BINS)
+                f = (h * rng.integers(0, 2, HIST_BINS)).astype(np.int64)
+                n = int(h.sum())
+                ground = int(rng.integers(0, 20))
+                nf_all = int(f.sum()) + ground
                 rows.append({
                     "cell_col": c, "cell_row": r, "gid": f"{c}_{r}",
-                    **{f"h{b}": int(rng.integers(0, 20))
-                       for b in range(HIST_BINS)},
+                    "n": n,
+                    "nf_all": nf_all,
+                    "na": n + ground,
+                    "ground": ground,
+                    **{f"h{b}": int(h[b]) for b in range(HIST_BINS)},
+                    **{f"f{b}": int(f[b]) for b in range(HIST_BINS)},
                 })
             frame = pd.DataFrame(rows)
             gdf = gpd.GeoDataFrame(
@@ -396,9 +403,7 @@ class VegetationParityTests(unittest.TestCase):
         self._check_equal(direct, stream)
 
     def test_consolidate_matches(self) -> None:
-        from lynceus.nodes.flow.consolidate_vegetation import (
-            barrier_consolidate_vegetation,
-        )
+        from lynceus.nodes.flow.consolidate import barrier_consolidate
         from lynceus.nodes.lidar.analysis.grid_vegetation import (
             barrier_grid_vegetation,
         )
@@ -425,12 +430,12 @@ class VegetationParityTests(unittest.TestCase):
                 {"gm": {"file": str(seg_files[1])}},
             ],
             "segment_providers_by_port": {
-                "c1": {"grid_vegetation": ["gm"]}
+                "c1": {"vector": ["gm"]}
             },
         }
-        direct = self._frame(barrier_consolidate_vegetation(dict(
+        direct = self._frame(barrier_consolidate(dict(
             base, _raster_grid_memory_budget_bytes=10 ** 15)))
-        stream = self._frame(barrier_consolidate_vegetation(dict(
+        stream = self._frame(barrier_consolidate(dict(
             base, _raster_grid_memory_budget_bytes=1)))
         self._check_equal(direct, stream)
 

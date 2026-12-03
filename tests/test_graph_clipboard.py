@@ -1,18 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
-"""Pure tests for the subgraph clipboard / file-assignment helpers."""
+"""Pure tests for the subgraph clipboard and file-collection helpers."""
 
 import os
 import tempfile
 import unittest
 
 from lynceus.graph_clipboard import (
-    assign_ordered,
     collect_files,
     decode_subgraph,
     encode_subgraph,
     extract_subgraph,
-    pair_files,
     parse_filters_extensions,
 )
 
@@ -118,20 +116,6 @@ class CollectFilesTests(unittest.TestCase):
 
     def test_missing_directory(self) -> None:
         self.assertEqual(collect_files(os.path.join(self.root, "nope")), [])
-
-
-class PairingTests(unittest.TestCase):
-    def test_pair_files_min_length(self) -> None:
-        self.assertEqual(
-            pair_files(["n1", "n2", "n3"], ["f1", "f2"]),
-            [("n1", "f1"), ("n2", "f2")],
-        )
-
-    def test_assign_ordered_maps_first_k(self) -> None:
-        self.assertEqual(
-            assign_ordered(["n1", "n2"], ["f1", "f2"]),
-            {"n1": "f1", "n2": "f2"},
-        )
 
 
 if __name__ == "__main__":

@@ -22,12 +22,14 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSpinBox,
     QStackedWidget,
@@ -69,6 +71,8 @@ from lynceus.ui.settings_keys import (
     OPERATOR_NAME_KEY,
     OPERATOR_ORG_KEY,
     OUTPUT_ROOT_KEY,
+    PREFLIGHT_QUIET_KEY,
+    QGIS_EXECUTABLE_KEY,
     RECENT_LIMIT_DEFAULT,
     RECENT_LIMIT_KEY,
     SETTINGS_APP,
@@ -130,6 +134,15 @@ class _GeneralPage(QWidget):
             "Interface language. Applies immediately when you press Ok.",
             self,
         ))
+        self._lang_pack_hint = QLabel(self)
+        self._lang_pack_hint.setObjectName("panelHint")
+        self._lang_pack_hint.setWordWrap(True)
+        self._lang_pack_hint.setOpenExternalLinks(True)
+        self._lang_pack_hint.setTextInteractionFlags(
+            Qt.TextInteractionFlag.LinksAccessibleByMouse
+        )
+        self._refresh_lang_pack_hint()
+        form.addRow(self._lang_pack_hint)
         self.theme = QComboBox(self)
         self._reload_theme()
         form.addRow(_T("Theme"), self.theme)
@@ -160,6 +173,18 @@ class _GeneralPage(QWidget):
         form.addRow(_desc(
             "Open the launcher with recent projects and templates "
             "on startup. Disable to start directly on a blank canvas.",
+            self,
+        ))
+        self.show_preflight = QCheckBox(
+            t("Show pre-flight advisor before heavy runs"), self
+        )
+        self.show_preflight.setProperty(
+            "origText_en", "Show pre-flight advisor before heavy runs"
+        )
+        form.addRow("", self.show_preflight)
+        form.addRow(_desc(
+            "Inspect large LiDAR headers before running to suggest caching, "
+            "CRS reprojection, or batching.",
             self,
         ))
         self.recent_limit = QSpinBox(self)
@@ -197,6 +222,25 @@ class _GeneralPage(QWidget):
             "are. The CLI --output flag, when given, overrides this value.",
             self,
         ))
+        self.qgis_executable = QLineEdit(self)
+        self.qgis_executable.setPlaceholderText(t("System default"))
+        self.qgis_executable.setProperty("origPh_en", "System default")
+        browse_qgis = QPushButton(t("Browse\u2026"), self)
+        browse_qgis.setProperty("origText_en", "Browse\u2026")
+        browse_qgis.clicked.connect(self._pick_qgis_executable)
+        qgis_row = QHBoxLayout()
+        qgis_row.setContentsMargins(0, 0, 0, 0)
+        qgis_row.addWidget(self.qgis_executable, 1)
+        qgis_row.addWidget(browse_qgis)
+        qgis_box = QWidget(self)
+        qgis_box.setLayout(qgis_row)
+        form.addRow(_T("QGIS executable"), qgis_box)
+        form.addRow(_desc(
+            "Optional path to the QGIS executable (e.g. qgis-bin.exe) used "
+            "when opening .qgz projects. Leave empty to use the system file "
+            "association.",
+            self,
+        ))
         self.load()
 
     def _reload_theme(self) -> None:
@@ -209,12 +253,28 @@ class _GeneralPage(QWidget):
         from PySide6.QtWidgets import QFileDialog
 
         current = self.output_root.text().strip()
-        initial = current if os.path.isdir(current) else ""
+        initial = current if os.path.isdir(current) else ""  # noqa: PTH112  # empty current must stay empty
         folder = QFileDialog.getExistingDirectory(
             self, t("Choose output folder"), initial
         )
         if folder:
             self.output_root.setText(folder)
+
+    def _pick_qgis_executable(self) -> None:
+        from pathlib import Path
+
+        from PySide6.QtWidgets import QFileDialog
+
+        current = self.qgis_executable.text().strip()
+        initial = str(Path(current).parent) if current and Path(current).parent.is_dir() else ""
+        exe_path, _ = QFileDialog.getOpenFileName(
+            self,
+            t("Choose QGIS executable"),
+            initial,
+            "Executables (*.exe *.bat *.cmd);;All files (*)",
+        )
+        if exe_path:
+            self.qgis_executable.setText(exe_path)
 
     def _reload_fonts(self) -> None:
         set_combo_items(
@@ -234,8 +294,17 @@ class _GeneralPage(QWidget):
                 i, item_font, Qt.ItemDataRole.FontRole
             )
 
+    def _refresh_lang_pack_hint(self) -> None:
+        from lynceus import links
+
+        label = t("Download additional language packs here")
+        self._lang_pack_hint.setText(
+            f'<a href="{links.EXTENSIONS_REPO_URL}">{label}</a>'
+        )
+
     def _retranslate_combos(self) -> None:
         """Rebuild combos from English sources (language switch)."""
+        self._refresh_lang_pack_hint()
         self._reload_theme()
         self._reload_fonts()
 
@@ -262,6 +331,10 @@ class _GeneralPage(QWidget):
         self.font_size.setValue(min(150, max(70, size)))
         show = settings.value(SHOW_START_KEY, True)
         self.show_start.setChecked(str(show).lower() not in ("false", "0", ""))
+        quiet = settings.value(PREFLIGHT_QUIET_KEY, False)
+        self.show_preflight.setChecked(
+            str(quiet).lower() in ("false", "0", "")
+        )
         recent = _int(settings.value(RECENT_LIMIT_KEY, RECENT_LIMIT_DEFAULT),
                       RECENT_LIMIT_DEFAULT)
         self.recent_limit.setValue(min(30, max(5, recent)))
@@ -269,6 +342,9 @@ class _GeneralPage(QWidget):
         self.snap.setChecked(str(snap).lower() not in ("false", "0", ""))
         self.output_root.setText(
             str(settings.value(OUTPUT_ROOT_KEY, "") or "").strip()
+        )
+        self.qgis_executable.setText(
+            str(settings.value(QGIS_EXECUTABLE_KEY, "") or "").strip()
         )
 
     def save(self) -> None:
@@ -280,10 +356,16 @@ class _GeneralPage(QWidget):
         )
         settings.setValue(FONT_SIZE_KEY, self.font_size.value())
         settings.setValue(SHOW_START_KEY, self.show_start.isChecked())
+        settings.setValue(
+            PREFLIGHT_QUIET_KEY, not self.show_preflight.isChecked()
+        )
         settings.setValue(RECENT_LIMIT_KEY, self.recent_limit.value())
         settings.setValue(SNAP_KEY, self.snap.isChecked())
         settings.setValue(
             OUTPUT_ROOT_KEY, self.output_root.text().strip()
+        )
+        settings.setValue(
+            QGIS_EXECUTABLE_KEY, self.qgis_executable.text().strip()
         )
 
     def restore_defaults(self) -> None:
@@ -296,9 +378,11 @@ class _GeneralPage(QWidget):
         )
         self.font_size.setValue(FONT_SIZE_DEFAULT)
         self.show_start.setChecked(True)
+        self.show_preflight.setChecked(True)
         self.recent_limit.setValue(RECENT_LIMIT_DEFAULT)
         self.snap.setChecked(True)
         self.output_root.setText("")
+        self.qgis_executable.setText("")
 
 
 class _PerformancePage(QWidget):
@@ -657,22 +741,21 @@ class _AboutPage(QWidget):
             (_T("License"), "GPL-3.0-or-later"),
             (_T("Built with"), "Qt for Python (PySide6) \u00b7 LGPL-3.0"),
             (_T("Contact"), "lynceusscan@gmail.com"),
-            (_T("Repository"), links.CORE_REPO_URL),
         ):
             field = QLabel(value, self)
             field.setTextInteractionFlags(
                 Qt.TextInteractionFlag.TextSelectableByMouse
             )
             form.addRow(label, field)
-        site = QLabel(
-            f'<a href="{links.WEBSITE_URL}">{links.WEBSITE_URL}</a>', self
+        repo = QLabel(
+            f'<a href="{links.CORE_REPO_URL}">{links.CORE_REPO_URL}</a>', self
         )
-        site.setOpenExternalLinks(True)
-        site.setTextInteractionFlags(
+        repo.setOpenExternalLinks(True)
+        repo.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
             | Qt.TextInteractionFlag.LinksAccessibleByMouse
         )
-        form.addRow(_T("Website"), site)
+        form.addRow(_T("Repository"), repo)
 
     def load(self) -> None:
         return None
@@ -693,18 +776,20 @@ class PreferencesDialog(QDialog):
         self.setWindowTitle(t("Preferences"))
         self.setProperty("origWinTitle_en", "Preferences")
         self.setModal(True)
-        self.resize(560, 420)
-        # Guard against oversized-font geometry explosions: cap to the
-        # primary screen (the font filter keeps pathological faces out,
-        # this keeps any large-but-valid family reachable + closable).
         from PySide6.QtGui import QGuiApplication
 
         screen = QGuiApplication.primaryScreen()
         if screen is not None:
             avail = screen.availableGeometry().size()
             self.setMaximumSize(
-                int(avail.width() * 0.95), int(avail.height() * 0.9)
+                int(avail.width() * 0.92), int(avail.height() * 0.88)
             )
+            self.resize(
+                min(740, int(avail.width() * 0.88)),
+                min(620, int(avail.height() * 0.82)),
+            )
+        else:
+            self.resize(720, 560)
 
         root = QVBoxLayout(self)
         content = QHBoxLayout()
@@ -728,7 +813,12 @@ class PreferencesDialog(QDialog):
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, self.pages.count())
             self.nav.addItem(item)
-            self.pages.addWidget(page)
+            scroll = QScrollArea(self)
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            scroll.setWidget(page)
+            self.pages.addWidget(scroll)
         self.nav.setCurrentRow(0)
         self.nav.currentRowChanged.connect(self.pages.setCurrentIndex)
         content.addWidget(self.nav)
@@ -780,11 +870,11 @@ class PreferencesDialog(QDialog):
             item = self.nav.item(row)
             if item is not None:
                 item.setText(t(name_en))
+        translate_widget(self)
         for _label, page in self._pages:
             retranslate = getattr(page, "_retranslate_combos", None)
             if retranslate is not None:
                 retranslate()
-        translate_widget(self)
         self._settle_geometry()
 
     def _settle_geometry(self) -> None:
@@ -807,6 +897,33 @@ class PreferencesDialog(QDialog):
         )
         if target != self.size():
             self.resize(target)
+        self._center_on_screen()
+
+    def _center_on_screen(self) -> None:
+        """Center dialog within parent/screen bounds so title bar is never clipped."""
+        from PySide6.QtGui import QGuiApplication
+
+        parent = self.parentWidget()
+        screen = (
+            parent.screen()
+            if parent is not None and parent.screen() is not None
+            else QGuiApplication.primaryScreen()
+        )
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        w = min(self.width(), max(320, avail.width() - 16))
+        h = min(self.height(), max(240, avail.height() - 16))
+        if w != self.width() or h != self.height():
+            self.resize(w, h)
+        anchor = parent.frameGeometry().center() if parent is not None else avail.center()
+        x = max(avail.left() + 8, min(anchor.x() - w // 2, avail.right() - w - 8))
+        y = max(avail.top() + 8, min(anchor.y() - h // 2, avail.bottom() - h - 8))
+        self.move(x, y)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._center_on_screen()
 
     def _on_accept(self) -> None:
         for _label, page in self._pages:

@@ -444,7 +444,24 @@ class SegmentsSuggestTests(unittest.TestCase):
         assert pf is not None
         # 25M pts/batch fits per segment: suggestion keeps the user's cap.
         self.assertEqual(pf.segments_cap_suggest, 25_000_000)
-        self.assertGreaterEqual(pf.segments_count_est, 2)
+
+    def test_adaptive_mode_defers_worker_scaling_to_executor(self) -> None:
+        from lynceus.processing.preflight import build_preflight
+
+        path = _las12(200_000_000, 0.0, 0.0, 1000.0, 1000.0)
+        self.addCleanup(_tmp, path)
+        # 2M pts/tile -> 1 tile ~ 128 MB, 8 workers ~ 1 GB; on a 1.2 GB budget,
+        # static mode asks to lower workers, while adaptive mode trusts AIMD.
+        pf_static = build_preflight(
+            [str(path)], [1.0], workers=8, budget_bytes=1_200_000_000, adaptive=False
+        )
+        pf_adapt = build_preflight(
+            [str(path)], [1.0], workers=8, budget_bytes=1_200_000_000, adaptive=True
+        )
+        self.assertTrue(pf_static.ask_ram)
+        self.assertGreater(pf_static.workers_suggest, 0)
+        self.assertFalse(pf_adapt.ask_ram)
+        self.assertEqual(pf_adapt.workers_suggest, 0)
 
 
 class ResolveOutputRootTests(unittest.TestCase):
@@ -520,6 +537,62 @@ class TemplatePartitionTests(unittest.TestCase):
         removed = templates_io.strip_missing_files(doc, set())
         self.assertEqual(removed, 0)
         self.assertEqual(doc["nodes"][0]["config"]["file_path"], str(self._good))
+
+
+class ReprojectPreflightTests(unittest.TestCase):
+    """Metric preflight sizing for EPSG:3857 Web Mercator and EPSG:4326 geographic inputs."""
+
+    def test_epsg3857_uses_true_utm_area_and_suggests_auto_utm(self) -> None:
+        import pyproj
+
+        tr = pyproj.Transformer.from_crs(4326, 3857, always_xy=True)
+        wx0, wy0 = tr.transform(-147.65, 64.80)
+        wx1, wy1 = tr.transform(-147.45, 64.90)
+        wkt = pyproj.CRS.from_epsg(3857).to_wkt().encode("utf-8")
+        path = _las12(100_000_000, wx0, wy0, wx1, wy1, wkt=wkt)
+        self.addCleanup(_tmp, path)
+
+        pf_utm = build_preflight(
+            [str(path)], [1.0], workers=6, budget_bytes=8 * 1024 ** 3,
+            cache_enabled=True, reproject_mode="auto_utm",
+        )
+        assert pf_utm is not None
+        self.assertTrue(pf_utm.ask_reproject)
+        self.assertTrue(pf_utm.has_advice)
+        self.assertEqual(pf_utm.reproject_from_crs, "EPSG:3857")
+        self.assertEqual(pf_utm.reproject_to_crs, "EPSG:32606")
+        self.assertEqual(pf_utm.reproject_reason, "web_mercator")
+        self.assertAlmostEqual(pf_utm.reproject_area_scale, 5.53, delta=0.25)
+        self.assertIsNotNone(pf_utm.raw_area_m2)
+        assert pf_utm.area_m2 is not None and pf_utm.raw_area_m2 is not None
+        self.assertLess(pf_utm.area_m2, pf_utm.raw_area_m2 * 0.25)
+
+        pf_src = build_preflight(
+            [str(path)], [1.0], workers=6, budget_bytes=8 * 1024 ** 3,
+            cache_enabled=True, reproject_mode="source",
+        )
+        assert pf_src is not None
+        self.assertFalse(pf_src.ask_reproject)
+        self.assertAlmostEqual(pf_src.area_m2, pf_utm.raw_area_m2)
+
+    def test_epsg4326_geographic_computes_metric_area(self) -> None:
+        import pyproj
+
+        wkt = pyproj.CRS.from_epsg(4326).to_wkt().encode("utf-8")
+        path = _las12(5_000_000, -58.42, -34.64, -58.38, -34.60, wkt=wkt)
+        self.addCleanup(_tmp, path)
+
+        pf = build_preflight(
+            [str(path)], [1.0], workers=4, cache_enabled=True,
+            reproject_mode="auto_utm",
+        )
+        assert pf is not None
+        self.assertTrue(pf.ask_reproject)
+        self.assertEqual(pf.reproject_reason, "geographic")
+        self.assertEqual(pf.reproject_to_crs, "EPSG:32721")
+        self.assertIsNotNone(pf.area_m2)
+        assert pf.area_m2 is not None
+        self.assertGreater(pf.area_m2, 10_000_000.0)
 
 
 if __name__ == "__main__":

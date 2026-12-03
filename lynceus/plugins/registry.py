@@ -29,7 +29,7 @@ import re
 import sys
 import zipfile
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import lynceus.nodes as nodes_package
@@ -145,31 +145,31 @@ def _ast_literal(node) -> Any:
     if isinstance(node, ast.Constant):
         return node.value
     if isinstance(node, ast.List):
+        # items preserves node.elts length by construction.
         items = [_ast_literal(elt) for elt in node.elts]
         if any(
             item is None and not isinstance(elt, ast.Constant)
-            for item, elt in zip(items, node.elts)
+            for item, elt in zip(items, node.elts, strict=True)
         ):
             return None
         return [item for item in items if item is not None]
     if isinstance(node, ast.Tuple):
         items = [_ast_literal(elt) for elt in node.elts]
         if all(item is not None or isinstance(elt, ast.Constant)
-               for item, elt in zip(items, node.elts)):
+               for item, elt in zip(items, node.elts, strict=True)):
             return tuple(items)
         return None
     if isinstance(node, ast.Dict):
         result: dict[str, Any] = {}
-        for key_node, value_node in zip(node.keys, node.values):
+        # AST dict keys/values always have equal length.
+        for key_node, value_node in zip(node.keys, node.values, strict=True):
             key = _ast_literal(key_node)
             if not isinstance(key, str):
                 return None
             value = _ast_literal(value_node)
-            if isinstance(value, dict):
-                result[key] = value
-            elif isinstance(value, str):
-                result[key] = value
-            elif isinstance(value, (list, tuple)):
+            if isinstance(value, (dict, str, list, tuple)) or (
+                value is None and isinstance(value_node, ast.Constant)
+            ):
                 result[key] = value
             else:
                 return None
@@ -215,7 +215,7 @@ def _port_from_ast(node) -> PortType | str | PortDef | None:
                     return member
             return node.value
     if isinstance(node, ast.Call):
-        # PortDef(PortType.X | "custom.id", name=..., required=..., group=...)
+        # PortDef(PortType.X | "custom.id", name=..., required=..., group=..., accepts=..., type_var=..., dynamic=...)
         func = node.func
         if not (isinstance(func, ast.Name) and func.id == "PortDef"):
             return None
@@ -223,6 +223,9 @@ def _port_from_ast(node) -> PortType | str | PortDef | None:
         name = None
         required = True
         group = None
+        accepts = None
+        type_var = None
+        dynamic = False
         args = list(node.args)
         if args:
             port_type = _port_from_ast(args[0])
@@ -239,6 +242,16 @@ def _port_from_ast(node) -> PortType | str | PortDef | None:
             elif kw.arg == "group":
                 literal = _ast_literal(kw.value)
                 group = literal if isinstance(literal, str) else None
+            elif kw.arg == "accepts" and isinstance(kw.value, (ast.Tuple, ast.List)):
+                parsed_acc = [_port_from_ast(elt) for elt in kw.value.elts]
+                if parsed_acc and all(p is not None for p in parsed_acc):
+                    accepts = tuple(parsed_acc)
+            elif kw.arg == "type_var":
+                literal = _ast_literal(kw.value)
+                type_var = literal if isinstance(literal, str) else None
+            elif kw.arg == "dynamic":
+                literal = _ast_literal(kw.value)
+                dynamic = literal if isinstance(literal, bool) else False
         for extra in args:
             literal = _ast_literal(extra)
             if isinstance(literal, str) and name is None:
@@ -247,7 +260,15 @@ def _port_from_ast(node) -> PortType | str | PortDef | None:
                 required = literal
         if port_type is None:
             return None
-        return PortDef(port_type=port_type, name=name, required=required, group=group)
+        return PortDef(
+            port_type=port_type,
+            name=name,
+            required=required,
+            group=group,
+            accepts=accepts,
+            type_var=type_var,
+            dynamic=dynamic,
+        )
     return None
 
 
@@ -312,7 +333,11 @@ def ast_meta(path: Path) -> dict:
                 and isinstance(d.get("id"), str)
                 and isinstance(d.get("display_name"), str)
                 and isinstance(d.get("color"), str)
-                and isinstance(d.get("compatible"), (list, tuple))
+                and (
+                    isinstance(d.get("compatible"), (list, tuple))
+                    or isinstance(d.get("parent"), str)
+                    or isinstance(d.get("traits"), (list, tuple))
+                )
                 for d in value
             ):
                 meta[name] = tuple(value)
@@ -359,7 +384,8 @@ def _ast_specs(path: Path) -> dict:
         if not isinstance(node.value, ast.Dict):
             return {}
         specs: dict = {}
-        for key_node, value_node in zip(node.value.keys, node.value.values):
+        # AST dict keys/values always have equal length.
+        for key_node, value_node in zip(node.value.keys, node.value.values, strict=True):
             if not (
                 isinstance(key_node, ast.Constant)
                 and isinstance(key_node.value, str)
@@ -380,6 +406,26 @@ def _ast_specs(path: Path) -> dict:
                     for k, v in table.items()
                 ):
                     specs[key] = dict(table)
+            elif key == "config_schema" and isinstance(value_node, ast.Dict):
+                for sk_node, sv_node in zip(
+                    value_node.keys, value_node.values, strict=True
+                ):
+                    is_strategy_key = (
+                        (isinstance(sk_node, ast.Name) and sk_node.id == "STRATEGY_FIELD")
+                        or (isinstance(sk_node, ast.Constant) and sk_node.value == "strategy")
+                    )
+                    if is_strategy_key and isinstance(sv_node, ast.Dict):
+                        for fk_node, fv_node in zip(
+                            sv_node.keys, sv_node.values, strict=True
+                        ):
+                            if (
+                                isinstance(fk_node, ast.Constant)
+                                and fk_node.value == "default"
+                                and isinstance(fv_node, ast.Constant)
+                                and isinstance(fv_node.value, str)
+                                and fv_node.value.strip()
+                            ):
+                                specs["default_strategy"] = fv_node.value.strip()
         return specs
     return {}
 
@@ -448,6 +494,9 @@ class PluginManager:
     def discover(self) -> None:
         self._extensions.clear()
         self._nodes.clear()
+        self._modules.clear()
+        self._variants.clear()
+        self._variant_modules.clear()
         self._specs_cache.clear()
         provider = self.disabled_provider
         self._disabled = set(provider()) if callable(provider) else set()
@@ -686,6 +735,7 @@ class PluginManager:
     @staticmethod
     def _materialize_zip(zip_path: Path) -> ExtensionManifest:
         """Extract a .lxpkg/.lxext artifact under the extensions cache, then load."""
+        safe_seg = re.compile(r"^[A-Za-z0-9._-]+$")
         with zipfile.ZipFile(zip_path) as archive:
             names = archive.namelist()
             if "manifest.json" not in names:
@@ -699,19 +749,55 @@ class PluginManager:
             import json
 
             manifest_dict = json.loads(manifest_data.decode("utf-8"))
-            pack_id = manifest_dict.get("id")
-            version = manifest_dict.get("version", "0.0.0")
-            target_dir = (
-                zip_path.parent / "cache" / str(pack_id) / str(version)
-            )
+            pack_id = str(manifest_dict.get("id") or "").strip()
+            version = str(manifest_dict.get("version") or "0.0.0").strip()
+            if (
+                not pack_id
+                or not safe_seg.match(pack_id)
+                or pack_id in {".", ".."}
+                or not safe_seg.match(version)
+                or version in {".", ".."}
+            ):
+                raise ManifestError(
+                    f"{zip_path.name}: unsafe manifest id/version"
+                )
+            cache_root = (zip_path.parent / "cache").resolve()
+            target_dir = (cache_root / pack_id / version).resolve()
+            if cache_root not in target_dir.parents:
+                raise ManifestError(
+                    f"{zip_path.name}: cache path escapes extensions dir"
+                )
             if not (target_dir / "manifest.json").exists():
-                tmp = target_dir.parent / f".{target_dir.name}.tmp"
+                tmp = (target_dir.parent / f".{target_dir.name}.tmp").resolve()
                 if tmp.exists():
                     import shutil
 
                     shutil.rmtree(tmp, ignore_errors=True)
                 tmp.mkdir(parents=True, exist_ok=True)
+                for info in archive.infolist():
+                    raw_name = info.filename.replace("\\", "/")
+                    pure = PurePosixPath(raw_name)
+                    if (
+                        not raw_name
+                        or pure.is_absolute()
+                        or ":" in pure.parts[0]
+                        or ".." in pure.parts
+                    ):
+                        raise ManifestError(
+                            f"{zip_path.name}: unsafe zip entry {info.filename!r}"
+                        )
+                    # Reject symlinks stored in ZIP external attributes.
+                    if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                        raise ManifestError(
+                            f"{zip_path.name}: symlink entry rejected: {info.filename!r}"
+                        )
+                    dest = (tmp / pure).resolve()
+                    if dest != tmp and tmp not in dest.parents:
+                        raise ManifestError(
+                            f"{zip_path.name}: zip entry escapes target: {info.filename!r}"
+                        )
                 archive.extractall(tmp)
+                target_dir.parent.mkdir(parents=True, exist_ok=True)
                 tmp.rename(target_dir)
         return ExtensionManifest.load(target_dir / "manifest.json")
 
@@ -721,17 +807,46 @@ class PluginManager:
         if not self._discovered:
             self.discover()
 
+    def _ambiguous_matches(self, node_id: str) -> list[str]:
+        """Return candidate full IDs matching a short module suffix."""
+        key = str(node_id or "").strip()
+        if not key or key in self._nodes:
+            return []
+        exact_suffix = sorted(
+            nid for nid in self._nodes if nid.rsplit(".", 1)[-1] == key
+        )
+        if exact_suffix:
+            return exact_suffix
+        low = key.lower()
+        return sorted(
+            nid for nid in self._nodes if nid.rsplit(".", 1)[-1].lower() == low
+        )
+
+    def resolve_node_id(self, node_id: str) -> str | None:
+        """Resolve an exact node id or unique short suffix (e.g. 'file_info')."""
+        self.ensure_discovered()
+        key = str(node_id or "").strip()
+        if not key:
+            return None
+        if key in self._nodes:
+            return key
+        matches = self._ambiguous_matches(key)
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
     def list_nodes(self) -> list[NodeInfo]:
         self.ensure_discovered()
         return list(self._nodes.values())
 
     def contains(self, node_id: str) -> bool:
         self.ensure_discovered()
-        return node_id in self._nodes
+        return self.resolve_node_id(node_id) is not None
 
     def node_info(self, node_id: str) -> NodeInfo | None:
         self.ensure_discovered()
-        return self._nodes.get(node_id)
+        resolved = self.resolve_node_id(node_id)
+        return self._nodes.get(resolved) if resolved is not None else None
 
     def node_specs(self, node_id: str) -> dict:
         """String-valued PROCESSING_SPECS without executing the module.
@@ -742,18 +857,19 @@ class PluginManager:
         as data in frozen builds). Never imports anything.
         """
         self.ensure_discovered()
-        if node_id in self._specs_cache:
-            return self._specs_cache[node_id]
+        resolved = self.resolve_node_id(node_id) or str(node_id or "").strip()
+        if resolved in self._specs_cache:
+            return self._specs_cache[resolved]
         specs: dict[str, str] = {}
-        info = self._nodes.get(node_id)
+        info = self._nodes.get(resolved)
         path: Path | None = None
         if info is not None and info.file_path:
             path = Path(info.file_path)
         else:
-            path = _module_spec_origin(node_id)
+            path = _module_spec_origin(resolved)
         if path is not None:
             specs = _ast_specs(path)
-        self._specs_cache[node_id] = specs
+        self._specs_cache[resolved] = specs
         return specs
 
     def extension_manifests(self) -> dict[str, ExtensionManifest]:
@@ -823,43 +939,55 @@ class PluginManager:
 
     def load_ports(self, node_id: str) -> tuple[tuple, tuple]:
         """INPUTS/OUTPUTS as PortType tuples (imports if AST can't tell)."""
-        info = self.node_info(node_id)
+        resolved = self.resolve_node_id(node_id) or str(node_id or "").strip()
+        info = self._nodes.get(resolved)
         if info is None:
             return (), ()
         if info.inputs is not None and info.outputs is not None:
             return info.inputs, info.outputs
-        module = self.import_node(node_id)
+        module = self.import_node(resolved)
         inputs = tuple(getattr(module, "INPUTS", ()))
         outputs = tuple(getattr(module, "OUTPUTS", ()))
         if inputs or outputs:
             # replace() keeps every AST-read field (subcategory, attribution,
             # links); a manual rebuild would silently drop them.
-            self._nodes[node_id] = replace(info, inputs=inputs, outputs=outputs)
+            self._nodes[resolved] = replace(info, inputs=inputs, outputs=outputs)
         return inputs, outputs
 
     def import_node(self, node_id: str):
         """Import (and cache) the module that implements `node_id`."""
         self.ensure_discovered()
-        cached = self._modules.get(node_id)
+        key = str(node_id or "").strip()
+        resolved = self.resolve_node_id(key)
+        if resolved is None:
+            matches = self._ambiguous_matches(key)
+            if len(matches) > 1:
+                raise NodeLoadError(
+                    f"Ambiguous node id '{node_id}'; matches: {', '.join(matches)}"
+                )
+            raise NodeLoadError(f"Unknown node id: {node_id}")
+        if resolved != key:
+            logger.debug("Resolved short node alias '%s' -> '%s'", key, resolved)
+        cached = self._modules.get(resolved)
         if cached is not None:
             return cached
-        info = self._nodes.get(node_id)
+        info = self._nodes.get(resolved)
         if info is None:
             raise NodeLoadError(f"Unknown node id: {node_id}")
         try:
             if info.source == "builtin":
-                module = importlib.import_module(node_id)
+                module = importlib.import_module(resolved)
             else:
                 module = self._import_from_file(info)
         except NodeLoadError:
             raise
         except Exception as exc:  # keep app alive
             raise NodeLoadError(
-                f"Failed to load node '{node_id}' ({info.name}): {exc}"
+                f"Failed to load node '{resolved}' ({info.name}): {exc}"
             ) from exc
         # Register PORT_TYPE_DEFS from the loaded module (builtins + extensions)
         _register_module_ports(module)
-        self._modules[node_id] = module
+        self._modules[resolved] = module
         return module
 
     @staticmethod
@@ -921,10 +1049,37 @@ def _seed_ports_from_meta(meta: dict) -> None:
         port_id = spec_dict.get("id")
         display_name = spec_dict.get("display_name")
         color = spec_dict.get("color")
-        compatible = spec_dict.get("compatible")
+        raw_compatible = spec_dict.get("compatible")
+        raw_parent = spec_dict.get("parent")
+        raw_traits = spec_dict.get("traits")
         if not (isinstance(port_id, str) and isinstance(display_name, str)
-                and isinstance(color, str) and isinstance(compatible, (list, tuple))):
+                and isinstance(color, str)):
             continue
+        if not (
+            isinstance(raw_compatible, (list, tuple))
+            or (isinstance(raw_parent, str) and bool(raw_parent.strip()))
+            or isinstance(raw_traits, (list, tuple))
+        ):
+            continue
+        compatible = (
+            tuple(_port_key(p) for p in raw_compatible)
+            if isinstance(raw_compatible, (list, tuple))
+            else ()
+        )
+        parent = (
+            _port_key(raw_parent.strip())
+            if isinstance(raw_parent, str) and raw_parent.strip()
+            else (_port_key(raw_parent) if isinstance(raw_parent, PortType) else None)
+        )
+        traits = (
+            tuple(
+                _port_key(tr)
+                for tr in raw_traits
+                if isinstance(tr, (str, PortType)) and str(tr).strip()
+            )
+            if isinstance(raw_traits, (list, tuple))
+            else ()
+        )
         viewer_kind = spec_dict.get("viewer_kind")
         if not isinstance(viewer_kind, str):
             viewer_kind = None
@@ -932,7 +1087,9 @@ def _seed_ports_from_meta(meta: dict) -> None:
             port_id=port_id,
             display_name=display_name,
             color=color,
-            compatible=tuple(_port_key(p) for p in compatible),
+            parent=parent,
+            traits=traits,
+            compatible=compatible,
             viewer_kind=viewer_kind,
         ))
 
@@ -948,16 +1105,25 @@ manager = PluginManager()
 """Module-level singleton used by steps/canvas/project/UI."""
 
 
-def run_file_node_task(module_id: str, fn_name: str, args):
-    """Spawn-safe wrapper that runs a node function by its module id.
+def run_file_node_task(
+    module_id: str,
+    fn_name: str,
+    args,
+    variant_key: str | None = None,
+):
+    """Spawn-safe wrapper that runs a node or variant function by its module id.
 
-    Extension modules are loaded from file under a synthetic name that only
-    exists in this process; pickling them directly fails in the `spawn`
-    workers (the child cannot re-import the synthetic name). This top-level
-    function is importable by path, so workers call back into the registry,
-    re-discover the extension by AST and load it from its real file.
+    Extension modules and extension variants are loaded from file under a
+    synthetic name that only exists in this process; pickling them directly
+    fails in the `spawn` workers (the child cannot re-import the synthetic
+    name). This top-level function is importable by path, so workers call
+    back into the registry, re-discover the extension by AST and load it
+    from its real file.
     """
-    module = manager.import_node(module_id)
+    if variant_key:
+        module = manager.import_variant(module_id, variant_key)
+    else:
+        module = manager.import_node(module_id)
     fn = getattr(module, fn_name)
     result = fn(*args)
     notes: list = []

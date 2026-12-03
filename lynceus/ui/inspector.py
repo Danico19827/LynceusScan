@@ -7,13 +7,15 @@ per instance (iid) and the engine applies them as overrides over the
 defaults when compiling the DAG (build_dag).
 """
 
-from PySide6.QtCore import QPointF, Qt, QEvent, Signal
-from PySide6.QtGui import QPainter, QPainterPath
+import math
+import weakref
+
+from PySide6.QtCore import QEvent, QPointF, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QFontMetrics, QPainter, QPainterPath, QTextDocument
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
-    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -34,6 +36,11 @@ from lynceus.processing.steps import (
     discover_node_capabilities,
     effective_node_caps,
 )
+from lynceus.ui.fonts import font_changed
+from lynceus.ui.icons import ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, bind_themed_icon
+from lynceus.ui.node_library import extract_summary_text
+from lynceus.ui.theming import theme_changed
+from lynceus.ui.translate import ORIG_ITEM_ROLE
 
 _INT32_MAX = 2**31 - 1
 _FLOAT_MAX = 1e9
@@ -155,10 +162,17 @@ class _CursorSpinBox(QSpinBox):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def event(self, event) -> bool:
         _update_spin_cursor(self, event)
         return super().event(event)
+
+    def wheelEvent(self, event) -> None:
+        if not self.hasFocus():
+            event.ignore()
+            return
+        super().wheelEvent(event)
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
@@ -171,14 +185,61 @@ class _CursorDoubleSpinBox(QDoubleSpinBox):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def event(self, event) -> bool:
         _update_spin_cursor(self, event)
         return super().event(event)
 
+    def wheelEvent(self, event) -> None:
+        if not self.hasFocus():
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
         _paint_spin_arrows(self, event)
+
+
+class _NoWheelComboBox(QComboBox):
+    """QComboBox that ignores accidental wheel scrolling when unfocused."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event) -> None:
+        if not self.hasFocus():
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+
+class _ClickableFieldLabel(QLabel):
+    """Word-wrapped QLabel paired with a QCheckBox so clicking toggles it."""
+
+    def __init__(
+        self,
+        text: str,
+        buddy_checkbox: QCheckBox | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(text, parent)
+        self._buddy_checkbox = buddy_checkbox
+        if buddy_checkbox is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if (
+            self._buddy_checkbox is not None
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.rect().contains(event.position().toPoint())
+        ):
+            self._buddy_checkbox.toggle()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class InspectorPanel(QWidget):
@@ -187,7 +248,7 @@ class InspectorPanel(QWidget):
     config_changed = Signal(str)  # iid of edited instance
     label_changed = Signal(str)  # iid of renamed instance
     strategy_change_requested = Signal(str, str)  # iid, variant key
-    bulk_action_requested = Signal(str)  # "assign_files" | "delete"
+    bulk_action_requested = Signal(str)  # "delete"
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -195,35 +256,47 @@ class InspectorPanel(QWidget):
         self._item = None
         self._multi = None
         self._building = False
+        self._param_rows: dict[str, list[QWidget]] = {}
+        self._param_blocks: dict[str, QWidget] = {}
+        self._visible_rules: dict[str, dict] = {}
+        self._group_headers: list[tuple[QLabel, list[str]]] = []
+        self._wrapped_labels: list[tuple[QLabel, int]] = []
+        self._adv_form: QVBoxLayout | None = None
+        self._last_vp_w: int = 0
+        self._current_schema: dict = {}
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 8, 10, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(10, 8, 8, 6)
+        root.setSpacing(4)
 
+        header_box = QVBoxLayout()
+        header_box.setContentsMargins(0, 0, 0, 2)
+        header_box.setSpacing(2)
         self._title = QLabel(t("Inspector"))
         self._title.setProperty("origText_en", "Inspector")
         self._title.setObjectName("inspectorTitle")
-        root.addWidget(self._title)
+        header_box.addWidget(self._title)
 
         self._subtitle = QLabel("")
         self._subtitle.setObjectName("inspectorSubtitle")
         self._subtitle.setWordWrap(True)
-        root.addWidget(self._subtitle)
+        header_box.addWidget(self._subtitle)
+        root.addLayout(header_box)
 
         self._scroll = QScrollArea()
         self._scroll.setObjectName("inspectorScrollArea")
         self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._form_host = QWidget()
         self._form_host.setObjectName("inspectorFormHost")
-        self._form = QFormLayout(self._form_host)
-        self._form.setContentsMargins(0, 2, 6, 2)
-        self._form.setHorizontalSpacing(12)
-        self._form.setVerticalSpacing(7)
-        self._form.setLabelAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
+        self._form = QVBoxLayout(self._form_host)
+        self._form.setContentsMargins(0, 2, 6, 10)
+        self._form.setSpacing(0)
         self._scroll.setWidget(self._form_host)
+        self._scroll.viewport().installEventFilter(self)
         root.addWidget(self._scroll, 1)
 
         self._footer = QLabel(t("Changes apply on the next run"))
@@ -231,7 +304,27 @@ class InspectorPanel(QWidget):
             "origText_en", "Changes apply on the next run"
         )
         self._footer.setObjectName("panelHint")
+        self._footer.setWordWrap(True)
+        self._footer.setMinimumSize(0, 0)
         root.addWidget(self._footer)
+
+        panel_ref = weakref.ref(self)
+
+        def _on_theme(_arg: str = "") -> None:
+            panel = panel_ref()
+            if panel is not None:
+                panel._on_theme_changed()
+
+        def _cleanup_theme(_obj=None, cb=_on_theme) -> None:
+            for sig in (theme_changed, font_changed):
+                try:
+                    sig.disconnect(cb)
+                except (RuntimeError, TypeError):
+                    pass
+
+        theme_changed.connect(_on_theme)
+        font_changed.connect(_on_theme)
+        self.destroyed.connect(_cleanup_theme)
 
         self._rebuild()
 
@@ -278,19 +371,11 @@ class InspectorPanel(QWidget):
         )
         hint.setObjectName("panelHint")
         hint.setWordWrap(True)
-        self._form.addRow(hint)
+        self._form.addWidget(hint)
         buttons = QHBoxLayout()
+        buttons.setContentsMargins(0, 6, 0, 0)
         from PySide6.QtWidgets import QPushButton
 
-        queueable = all(
-            getattr(item, "supports_file_queue", False) for item in self._multi
-        )
-        if queueable:
-            assign = QPushButton(t("Assign files..."), self)
-            assign.clicked.connect(
-                lambda: self.bulk_action_requested.emit("assign_files")
-            )
-            buttons.addWidget(assign)
         delete = QPushButton(t("Delete"), self)
         delete.clicked.connect(
             lambda: self.bulk_action_requested.emit("delete")
@@ -299,43 +384,123 @@ class InspectorPanel(QWidget):
         buttons.addStretch(1)
         host = QWidget(self)
         host.setLayout(buttons)
-        self._form.addRow(host)
+        self._form.addWidget(host)
+        self._form.addStretch(1)
 
     def refresh(self) -> None:
         """Re-read current node state (e.g. after inline rename)."""
         self._rebuild()
 
+    def eventFilter(self, obj, event) -> bool:
+        """Reflow form width and wrapped labels whenever the dock resizes."""
+        if (
+            obj is self._scroll.viewport()
+            and event.type() == QEvent.Type.Resize
+            and not self._building
+        ):
+            self._sync_viewport_width()
+        return super().eventFilter(obj, event)
+
+    def _on_theme_changed(self) -> None:
+        """Re-measure wrapped labels when theme font scales or stylesheets swap."""
+        self._sync_viewport_width(force=True)
+        self._schedule_viewport_sync()
+
+    def _schedule_viewport_sync(self) -> None:
+        """Re-sync wrapped labels after Qt updates scrollbars asynchronously."""
+        panel_ref = weakref.ref(self)
+
+        def _deferred() -> None:
+            panel = panel_ref()
+            if panel is None or panel._building:
+                return
+            try:
+                panel._sync_viewport_width(force=True)
+            except RuntimeError:
+                pass
+
+        QTimer.singleShot(0, _deferred)
+
+    def _relayout_form(self) -> None:
+        """Recompute nested wrapper and form layouts bottom-up synchronously."""
+        seen: set[int] = set()
+        for lbl, _inset in self._wrapped_labels:
+            pw = lbl.parentWidget()
+            if pw is None or pw is self._form_host:
+                continue
+            lay = pw.layout()
+            if lay is not None and id(lay) not in seen:
+                seen.add(id(lay))
+                lay.invalidate()
+                lay.activate()
+                pw.updateGeometry()
+        if self._adv_form is not None:
+            self._adv_form.invalidate()
+            self._adv_form.activate()
+            adv_w = self._adv_form.parentWidget()
+            if adv_w is not None:
+                adv_w.updateGeometry()
+        self._form.invalidate()
+        self._form.activate()
+        self._form_host.updateGeometry()
+
+    def _sync_viewport_width(self, *, force: bool = False) -> None:
+        """Match form width and wrapped-label heights to the current viewport."""
+        vp_w = max(100, self._scroll.viewport().width())
+        if not force and vp_w == self._last_vp_w:
+            return
+        self._last_vp_w = vp_w
+        fm = self._form.contentsMargins()
+        content_w = max(100, vp_w - fm.left() - fm.right())
+        self._available_w = content_w
+        self._form_host.setMaximumWidth(vp_w)
+        for lbl, inset in self._wrapped_labels:
+            if lbl.parent() is None:
+                continue
+            if not lbl.text():
+                lbl.setFixedHeight(0)
+                lbl.setMaximumWidth(16777215)
+            else:
+                self._measure_wrapped_label(lbl, max(80, content_w - inset))
+        self._relayout_form()
+
     # ---------- form construction ----------
 
     def _rebuild(self) -> None:
         self._building = True
-        # Capture the available width from the scroll viewport BEFORE clearing
-        # the form. The viewport width reflects the current panel size and
-        # avoids stale cached widths from the previous node (which would
-        # cause wrapped labels to be sized for the wrong width, producing
-        # visual clipping). Use geometry() to get the visible width
-        # excluding the scrollbar area.
-        vp_geo = self._scroll.viewport().geometry()
-        scrollbar_w = (
-            self._scroll.verticalScrollBar().geometry().width()
-            if self._scroll.verticalScrollBar().isVisible() else 0
-        )
-        self._available_w = max(100, vp_geo.width() - scrollbar_w - 6 - 12)
+        # Capture the available content width from the scroll viewport BEFORE
+        # clearing the form. Note QScrollArea.viewport().width() excludes the
+        # vertical scrollbar area when shown.
+        vp_w = max(100, self._scroll.viewport().width())
+        self._last_vp_w = vp_w
+        fm = self._form.contentsMargins()
+        content_w = max(100, vp_w - fm.left() - fm.right())
+        available_w = content_w
+        self._available_w = content_w
         # Cap the form host to the visible width: widgetResizable cannot
         # shrink the host below its minimumSizeHint, and if some label
         # forces a large minimum the form overflows horizontally, sliding
         # the field column (and the numeric spin buttons) under the
         # vertical scrollbar.
-        self._form_host.setMaximumWidth(max(100, vp_geo.width()))
+        self._form_host.setMaximumWidth(vp_w)
         # Invalidate layout cache so QFormLayout recomputes from scratch
         # when the new widgets are added.
         self._form.invalidate()
         self._form_host.updateGeometry()
+        self._param_rows = {}
+        self._param_blocks = {}
+        self._visible_rules = {}
+        self._group_headers = []
+        self._wrapped_labels = []
+        self._adv_form = None
+        self._current_schema = {}
         try:
             while self._form.count():
                 row = self._form.takeAt(0)
                 widget = row.widget()
                 if widget is not None:
+                    widget.hide()
+                    widget.setParent(None)
                     widget.deleteLater()
 
             if self._item is None and self._multi:
@@ -351,7 +516,29 @@ class InspectorPanel(QWidget):
                 )
                 placeholder.setObjectName("inspectorPlaceholder")
                 placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                self._form.addRow(placeholder)
+                self._form.addWidget(placeholder)
+                self._form.addStretch(1)
+                return
+
+            from lynceus.nodes._subgraph import is_boundary_node_id
+
+            if is_boundary_node_id(self._item.node_id()):
+                title_en = self._item.node_name_en()
+                self._title.setText(t(title_en))
+                self._title.setProperty("origText_en", title_en)
+                self._subtitle.setText(t("Group boundary"))
+                hint = QLabel(
+                    t(
+                        "Connect wires to the '+' port (or right-click ports) "
+                        "to expose, rename, or remove group ports."
+                    )
+                )
+                hint.setObjectName("inspectorPlaceholder")
+                hint.setWordWrap(True)
+                self._measure_wrapped_label(hint, available_w)
+                self._wrapped_labels.append((hint, 0))
+                self._form.addWidget(hint)
+                self._form.addStretch(1)
                 return
 
             # Effective capabilities (strategy-aware): variant params
@@ -376,6 +563,7 @@ class InspectorPanel(QWidget):
                         ]
                 schema = dict(schema)
                 schema[STRATEGY_FIELD] = strategy_spec
+            self._current_schema = dict(schema) if isinstance(schema, dict) else {}
             description = caps.get("description", "")
             module_id = self._item.node_id()
             title_orig = (
@@ -389,134 +577,503 @@ class InspectorPanel(QWidget):
                 f"{module_id.rsplit('.', 1)[-1]}  ·  #{self._item.iid}"
             )
 
-            # Instance label
+            # Instance label (compact single row)
             label_edit = QLineEdit(self._item.label())
             label_edit.setPlaceholderText(self._item.node_name())
             label_edit.setClearButtonEnabled(True)
             label_edit.setToolTip(t("Custom display name (empty = node type)"))
             label_edit.editingFinished.connect(self._on_label_edited)
+            label_row = QWidget(self._form_host)
+            label_row_l = QHBoxLayout(label_row)
+            label_row_l.setContentsMargins(0, 2, 0, 6)
+            label_row_l.setSpacing(8)
             label_orig = "Label"
-            form_label = QLabel("Label")
+            form_label = QLabel(t(label_orig), label_row)
+            form_label.setObjectName("inspectorInlineLabel")
             form_label.setProperty("origText_en", label_orig)
-            self._form.addRow(form_label, label_edit)
+            form_label.ensurePolished()
+            form_label.setMinimumHeight(
+                QFontMetrics(form_label.font()).height() + 4
+            )
+            form_label.setSizePolicy(
+                QSizePolicy.Policy.Maximum,
+                QSizePolicy.Policy.Preferred,
+            )
+            label_row_l.addWidget(form_label)
+            label_row_l.addWidget(label_edit, 1)
+            self._form.addWidget(label_row)
 
-            # Node description (always visible, not collapsible)
             if description:
-                self._add_description_visible(description)
+                summary_text = extract_summary_text(
+                    t(description), max_chars=260
+                )
+                if summary_text:
+                    summary_wrap = QWidget(self._form_host)
+                    summary_wrap_l = QVBoxLayout(summary_wrap)
+                    summary_wrap_l.setContentsMargins(0, 0, 0, 6)
+                    summary_wrap_l.setSpacing(0)
+                    summary_lbl = QLabel(summary_text, summary_wrap)
+                    summary_lbl.setObjectName("inspectorSummary")
+                    summary_lbl.setWordWrap(True)
+                    summary_lbl.setAlignment(
+                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+                    )
+                    self._measure_wrapped_label(summary_lbl, available_w)
+                    self._wrapped_labels.append((summary_lbl, 0))
+                    summary_wrap_l.addWidget(summary_lbl)
+                    self._form.addWidget(summary_wrap)
 
-            if not schema:
+            if not self._current_schema:
                 note_orig = "This node has no configurable options"
-                note = QLabel("This node has no configurable options")
+                note = QLabel(t(note_orig))
                 note.setProperty("origText_en", note_orig)
                 note.setObjectName("inspectorPlaceholder")
                 note.setWordWrap(True)
-                self._form.addRow(note)
+                self._measure_wrapped_label(note, available_w)
+                self._wrapped_labels.append((note, 0))
+                self._form.addWidget(note)
+                if description:
+                    self._add_description_visible(description, expanded=True)
+                self._form.addStretch(1)
                 return
 
             current = self._item.pipeline_config()
 
-            # Group schema items
-            groups: dict[str, list[tuple[str, dict]]] = {}
-            for key, spec in schema.items():
+            core_groups: dict[str, list[tuple[str, dict]]] = {}
+            adv_groups: dict[str, list[tuple[str, dict]]] = {}
+            for key, spec in self._current_schema.items():
+                if not isinstance(spec, dict):
+                    continue
                 group = spec.get("group", "")
-                groups.setdefault(group, []).append((key, spec))
+                if spec.get("advanced", False):
+                    adv_groups.setdefault(group, []).append((key, spec))
+                else:
+                    core_groups.setdefault(group, []).append((key, spec))
 
-            for group_name, items in groups.items():
-                # Group header
+            for group_name, items in core_groups.items():
+                header = None
                 if group_name:
-                    header = QLabel(t(group_name).upper())
+                    header = QLabel(t(group_name).upper(), self._form_host)
                     header.setProperty("origText_en", group_name)
                     header.setObjectName("inspectorGroupHeader")
-                    header.setContentsMargins(0, 8, 0, 2)
+                    header.setContentsMargins(0, 0, 0, 0)
                     header.setWordWrap(True)
                     header.setMinimumSize(0, 0)
-                    self._form.addRow(header)
-
+                    self._measure_wrapped_label(header, available_w)
+                    self._wrapped_labels.append((header, 0))
+                    self._form.addWidget(header)
                 for key, spec in items:
-                    value = current.get(key, spec.get("default"))
-                    is_advanced = spec.get("advanced", False)
+                    self._add_schema_row(
+                        self._form,
+                        self._form_host,
+                        key,
+                        spec,
+                        current,
+                        available_w,
+                    )
+                if header is not None:
+                    self._group_headers.append((header, [k for k, _ in items]))
 
-                    # Field label
-                    field_orig = str(key).replace("_", " ")
-                    field_label = QLabel("")
-                    field_label.setProperty("origText_en", field_orig)
-                    field_label.setText(t(field_orig))
-                    field_label.setWordWrap(True)
-                    field_label.setMinimumSize(0, 0)
-                    description_text = spec.get("description", "")
-                    impact_text = spec.get("impact", "")
-                    tooltip_parts = []
-                    if description_text:
-                        tooltip_parts.append(t(description_text))
-                    if impact_text:
-                        tooltip_parts.append(t(impact_text))
-                    if tooltip_parts:
-                        tooltip = "\n\n".join(tooltip_parts)
-                        field_label.setToolTip(tooltip)
+            if adv_groups:
+                self._add_advanced_section(adv_groups, current, available_w)
 
-                    # Widget
-                    widget = self._make_field(key, spec, value)
-                    if tooltip_parts:
-                        widget.setToolTip("\n\n".join(tooltip_parts))
-                    self._form.addRow(field_label, widget)
+            self._refresh_visibility()
 
-                    # Impact sub-label (only for non-advanced fields)
-                    if impact_text and not is_advanced:
-                        impact_label = QLabel(t(impact_text))
-                        impact_label.setProperty("origText_en", impact_text)
-                        impact_label.setObjectName("inspectorImpact")
-                        impact_label.setWordWrap(True)
-                        impact_label.setMinimumHeight(0)
-                        # A zero horizontal minimum stops the word-wrapped
-                        # text from inflating the form's minimum width and
-                        # pushing fields under the vertical scrollbar.
-                        impact_label.setMinimumSize(0, 0)
-                        impact_label.setSizePolicy(
-                            QSizePolicy.Policy.Preferred,
-                            QSizePolicy.Policy.Preferred,
-                        )
-                        # Compute the wrapped height for the visible width.
-                        # heightForWidth() is explicit, so the label keeps
-                        # the correct height even when the form gives it a
-                        # narrower column than available_w.
-                        available_w = getattr(self, "_available_w", 320)
-                        h = impact_label.heightForWidth(available_w)
-                        if h <= 0:
-                            impact_label.resize(available_w, 0)
-                            impact_label.adjustSize()
-                            h = impact_label.height()
-                        impact_label.setMinimumHeight(h)
-                        # Span both columns
-                        self._form.addRow(impact_label)
+            # Placed below parameters so actionable fields are immediately reachable.
+            if description:
+                self._add_description_visible(description, expanded=False)
 
-            # adjustSize() was called on each wrapped label before addRow(),
-            # so the QFormLayout row heights now reflect the correct text heights.
+            self._form.addStretch(1)
+            self._relayout_form()
+
+            # _measure_wrapped_label accounts for QSS contentsMargins() and
+            # RichText/FontMetrics bounds so wrapped rows never clip or bloat.
         finally:
             self._building = False
+        self._sync_viewport_width(force=True)
+        self._schedule_viewport_sync()
 
-    def _add_description_visible(self, description: str) -> None:
-        """Add a visible (non-collapsible) node description section."""
-        desc_label = QLabel(t(description))
+    def _measure_wrapped_label(
+        self, label: QLabel, available_w: int | None = None
+    ) -> None:
+        """Size a word-wrapped QLabel cleanly with zero excess vertical space."""
+        label.ensurePolished()
+        cm = label.contentsMargins()
+        pad_x = cm.left() + cm.right()
+        pad_y = cm.top() + cm.bottom()
+        outer_w = max(
+            80,
+            available_w
+            if available_w is not None
+            else getattr(self, "_available_w", 320),
+        )
+        label.setMaximumWidth(outer_w)
+        inner_w = max(50, outer_w - pad_x - 2)
+        label.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
+        text = label.text() or ""
+        if not text:
+            label.setFixedHeight(0)
+            return
+        doc = QTextDocument()
+        doc.setDefaultFont(label.font())
+        if label.textFormat() == Qt.TextFormat.RichText:
+            doc.setDocumentMargin(4)
+            doc.setHtml(text)
+            doc.setTextWidth(inner_w)
+            h = math.ceil(doc.size().height()) + pad_y + 4
+        else:
+            doc.setDocumentMargin(0)
+            doc.setPlainText(text)
+            doc.setTextWidth(inner_w)
+            doc_h = math.ceil(doc.size().height())
+            fm_h = QFontMetrics(label.font()).boundingRect(
+                QRect(0, 0, inner_w, 100_000),
+                Qt.TextFlag.TextWordWrap,
+                text,
+            ).height()
+            h = max(doc_h, fm_h) + pad_y + 2
+        label.setFixedHeight(h)
+
+    def _add_schema_row(
+        self,
+        form: QVBoxLayout,
+        host: QWidget,
+        key: str,
+        spec: dict,
+        current: dict,
+        available_w: int,
+        *,
+        base_inset: int = 0,
+    ) -> None:
+        """Append one compact stacked parameter block with optional hint and impact."""
+        value = current.get(key, spec.get("default"))
+        row_widgets: list[QWidget] = []
+
+        block = QWidget(host)
+        block.setObjectName("inspectorParamBlock")
+        blk_layout = QVBoxLayout(block)
+        blk_layout.setContentsMargins(0, 2, 0, 8)
+        blk_layout.setSpacing(3)
+
+        field_orig = str(spec.get("label") or str(key).replace("_", " "))
+        description_text = spec.get("description", "")
+        impact_text = spec.get("impact", "")
+        tooltip_parts = []
+        if description_text:
+            tooltip_parts.append(t(description_text))
+        if impact_text:
+            tooltip_parts.append(t(impact_text))
+        tooltip = "\n\n".join(tooltip_parts) if tooltip_parts else ""
+
+        widget = self._make_field(key, spec, value)
+        if tooltip:
+            widget.setToolTip(tooltip)
+
+        is_bool = isinstance(widget, QCheckBox)
+        if is_bool:
+            field_label = _ClickableFieldLabel(t(field_orig), widget, block)
+        else:
+            field_label = QLabel(t(field_orig), block)
+        field_label.setObjectName("inspectorFieldLabel")
+        field_label.setProperty("origText_en", field_orig)
+        field_label.setWordWrap(True)
+        field_label.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        field_label.setMinimumSize(0, 0)
+        if tooltip:
+            field_label.setToolTip(tooltip)
+
+        if is_bool:
+            lbl_inset = base_inset + 24
+            self._measure_wrapped_label(
+                field_label, max(80, available_w - lbl_inset)
+            )
+            self._wrapped_labels.append((field_label, lbl_inset))
+            row_l = QHBoxLayout()
+            row_l.setContentsMargins(0, 0, 0, 0)
+            row_l.setSpacing(8)
+            row_l.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
+            row_l.addWidget(field_label, 1)
+            blk_layout.addLayout(row_l)
+        else:
+            self._measure_wrapped_label(
+                field_label, max(80, available_w - base_inset)
+            )
+            self._wrapped_labels.append((field_label, base_inset))
+            blk_layout.addWidget(field_label)
+            blk_layout.addWidget(widget)
+
+        row_widgets.extend((field_label, widget))
+
+        option_hints = spec.get("option_hints")
+        if isinstance(widget, QComboBox) and isinstance(option_hints, dict) and option_hints:
+            hints_map = {str(k): str(v) for k, v in option_hints.items()}
+            hint_label = QLabel("", block)
+            hint_label.setObjectName("inspectorOptionHint")
+            hint_label.setWordWrap(True)
+            hint_label.setAlignment(
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+            )
+            hint_label.setMinimumSize(0, 0)
+
+            def _sync_hint(
+                _idx: int = -1,
+                cb=widget,
+                lbl=hint_label,
+                hmap=hints_map,
+                k=key,
+                inset=base_inset,
+            ) -> None:
+                if lbl.parent() is None:
+                    return
+                w = max(80, getattr(self, "_available_w", available_w) - inset)
+                data_val = cb.currentData()
+                lookup = "" if data_val is None else str(data_val)
+                hint_en = hmap.get(lookup, "")
+                lbl.setProperty("_hasHint", bool(hint_en))
+                lbl.setProperty("origText_en", hint_en)
+                if hint_en:
+                    lbl.setText(t(hint_en))
+                    self._measure_wrapped_label(lbl, w)
+                else:
+                    lbl.setText("")
+                    lbl.setFixedHeight(0)
+                    lbl.setMaximumWidth(16777215)
+                lbl.setVisible(bool(hint_en) and self._is_param_visible(k))
+                if not self._building:
+                    self._relayout_form()
+
+            _sync_hint()
+            widget.currentIndexChanged.connect(_sync_hint)
+            self._wrapped_labels.append((hint_label, base_inset))
+            blk_layout.addWidget(hint_label)
+            row_widgets.append(hint_label)
+
+        sub_help = impact_text or description_text
+        if sub_help:
+            impact_label = QLabel(t(sub_help), block)
+            impact_label.setProperty("origText_en", sub_help)
+            impact_label.setObjectName("inspectorImpact")
+            impact_label.setWordWrap(True)
+            impact_label.setAlignment(
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+            )
+            if is_bool:
+                impact_label.setContentsMargins(23, 0, 0, 0)
+            self._measure_wrapped_label(
+                impact_label, max(80, available_w - base_inset)
+            )
+            self._wrapped_labels.append((impact_label, base_inset))
+            blk_layout.addWidget(impact_label)
+            row_widgets.append(impact_label)
+
+        form.addWidget(block)
+        self._param_rows[key] = row_widgets
+        self._param_blocks[key] = block
+        visible_when = spec.get("visible_when")
+        if isinstance(visible_when, dict) and visible_when:
+            self._visible_rules[key] = dict(visible_when)
+
+    def _add_advanced_section(
+        self,
+        adv_groups: dict[str, list[tuple[str, dict]]],
+        current: dict,
+        available_w: int,
+    ) -> None:
+        """Add a collapsible Advanced options block preserving full control."""
+        any_modified = any(
+            _value_differs(
+                current.get(key, spec.get("default")), spec.get("default")
+            )
+            for items in adv_groups.values()
+            for key, spec in items
+        )
+        toggle_wrap = QWidget(self._form_host)
+        toggle_wrap_l = QVBoxLayout(toggle_wrap)
+        toggle_wrap_l.setContentsMargins(0, 6, 0, 4)
+        toggle_wrap_l.setSpacing(0)
+
+        toggle = QToolButton(toggle_wrap)
+        toggle.setObjectName("inspectorAdvancedToggle")
+        toggle.setCheckable(True)
+        toggle.setChecked(any_modified)
+        toggle.setAutoRaise(True)
+        toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        toggle.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
+        toggle.setText(t("Advanced options"))
+        toggle.setProperty("origText_en", "Advanced options")
+        toggle.setIconSize(QSize(12, 12))
+        toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        toggle_wrap_l.addWidget(toggle)
+
+        content = QWidget(self._form_host)
+        content.setObjectName("inspectorAdvancedContent")
+        adv_form = QVBoxLayout(content)
+        self._adv_form = adv_form
+        adv_inset = 10
+        adv_form.setContentsMargins(adv_inset, 4, 0, 4)
+        adv_form.setSpacing(0)
+
+        for group_name, items in adv_groups.items():
+            header = None
+            if group_name and group_name.strip().lower() != "advanced":
+                header = QLabel(t(group_name).upper(), content)
+                header.setProperty("origText_en", group_name)
+                header.setObjectName("inspectorGroupHeader")
+                header.setContentsMargins(0, 0, 0, 0)
+                header.setWordWrap(True)
+                header.setMinimumSize(0, 0)
+                self._measure_wrapped_label(header, max(80, available_w - adv_inset))
+                self._wrapped_labels.append((header, adv_inset))
+                adv_form.addWidget(header)
+            for key, spec in items:
+                self._add_schema_row(
+                    adv_form,
+                    content,
+                    key,
+                    spec,
+                    current,
+                    available_w,
+                    base_inset=adv_inset,
+                )
+            if header is not None:
+                self._group_headers.append((header, [k for k, _ in items]))
+
+        refresh_icon = bind_themed_icon(
+            toggle,
+            lambda: (
+                ICON_CHEVRON_DOWN if toggle.isChecked() else ICON_CHEVRON_RIGHT
+            ),
+            "muted",
+            12,
+        )
+
+        def _sync(is_open: bool) -> None:
+            refresh_icon()
+            content.setVisible(is_open)
+            if is_open:
+                self._sync_viewport_width(force=True)
+                self._schedule_viewport_sync()
+            else:
+                self._relayout_form()
+
+        self._form.addWidget(toggle_wrap)
+        self._form.addWidget(content)
+        toggle.toggled.connect(_sync)
+        _sync(any_modified)
+
+    def _effective_config(self) -> dict:
+        """Current instance config overlaid onto schema defaults."""
+        merged = {
+            k: spec.get("default")
+            for k, spec in self._current_schema.items()
+            if isinstance(spec, dict)
+        }
+        if self._item is not None:
+            merged.update(self._item.pipeline_config())
+        return merged
+
+    def _is_param_visible(self, key: str) -> bool:
+        """Evaluate ``visible_when`` predicate for parameter ``key``."""
+        rule = self._visible_rules.get(key)
+        if not rule:
+            return True
+        cfg = self._effective_config()
+        for dep_key, expected in rule.items():
+            actual = cfg.get(dep_key)
+            if isinstance(expected, (list, tuple, set)):
+                if actual not in expected:
+                    return False
+            elif isinstance(expected, bool):
+                if bool(actual) is not expected:
+                    return False
+            else:
+                if actual != expected:
+                    return False
+        return True
+
+    def _refresh_visibility(self) -> None:
+        """Show/hide conditional parameter blocks and empty group headers live."""
+        if not self._param_rows:
+            return
+        vis_map: dict[str, bool] = {}
+        for key, widgets in self._param_rows.items():
+            vis = self._is_param_visible(key)
+            vis_map[key] = vis
+            block = self._param_blocks.get(key)
+            if block is not None:
+                block.setVisible(vis)
+            for w in widgets:
+                if w.objectName() == "inspectorOptionHint":
+                    w.setVisible(vis and bool(w.property("_hasHint")))
+                else:
+                    w.setVisible(vis)
+        for header, member_keys in self._group_headers:
+            header.setVisible(any(vis_map.get(k, True) for k in member_keys))
+        if not self._building:
+            self._relayout_form()
+
+    def _add_description_visible(self, description: str, expanded: bool = False) -> None:
+        """Add a collapsible node guide section below parameters."""
+        toggle_wrap = QWidget(self._form_host)
+        toggle_wrap_l = QVBoxLayout(toggle_wrap)
+        toggle_wrap_l.setContentsMargins(0, 6, 0, 4)
+        toggle_wrap_l.setSpacing(0)
+
+        toggle = QToolButton(toggle_wrap)
+        toggle.setObjectName("inspectorGuideToggle")
+        toggle.setCheckable(True)
+        toggle.setChecked(expanded)
+        toggle.setAutoRaise(True)
+        toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        toggle.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Fixed,
+        )
+        toggle.setText(t("Node guide"))
+        toggle.setProperty("origText_en", "Node guide")
+        toggle.setIconSize(QSize(12, 12))
+        toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        toggle_wrap_l.addWidget(toggle)
+
+        desc_label = QLabel(t(description), self._form_host)
         desc_label.setProperty("origText_en", description)
         desc_label.setObjectName("inspectorDescription")
         desc_label.setWordWrap(True)
         desc_label.setTextFormat(Qt.TextFormat.RichText)
-        desc_label.setMinimumHeight(0)
-        # Zero horizontal minimum: the rich-text body must not inflate the
-        # form's minimum width (it would push fields under the scrollbar).
-        desc_label.setMinimumSize(0, 0)
-        desc_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-        # Compute the wrapped height for the visible width. heightForWidth()
-        # is explicit, so the label keeps the correct height even when the
-        # form gives it a narrower column than available_w.
-        available_w = getattr(self, "_available_w", 320)
-        h = desc_label.heightForWidth(available_w)
-        if h <= 0:
-            desc_label.resize(available_w, 0)
-            desc_label.adjustSize()
-            h = desc_label.height()
-        desc_label.setMinimumHeight(h)
-        self._form.addRow(desc_label)
+        desc_label.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+        )
+        self._measure_wrapped_label(desc_label)
+        self._wrapped_labels.append((desc_label, 0))
+
+        refresh_icon = bind_themed_icon(
+            toggle,
+            lambda: ICON_CHEVRON_DOWN if toggle.isChecked() else ICON_CHEVRON_RIGHT,
+            "muted",
+            12,
+        )
+
+        def _sync(is_open: bool) -> None:
+            refresh_icon()
+            desc_label.setVisible(is_open)
+            if is_open:
+                self._sync_viewport_width(force=True)
+                self._schedule_viewport_sync()
+            else:
+                self._relayout_form()
+
+        self._form.addWidget(toggle_wrap)
+        self._form.addWidget(desc_label)
+        toggle.toggled.connect(_sync)
+        _sync(expanded)
 
     def _make_field(self, key: str, spec: dict, value):
         """Create the appropriate widget based on type/options in the schema."""
@@ -524,7 +1081,15 @@ class InspectorPanel(QWidget):
         options = spec.get("options") or spec.get("enum")
 
         if options:
-            combo = QComboBox()
+            combo = _NoWheelComboBox()
+            combo.setSizeAdjustPolicy(
+                QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            combo.setMinimumContentsLength(10)
+            combo.setSizePolicy(
+                QSizePolicy.Policy.Expanding,
+                QSizePolicy.Policy.Fixed,
+            )
             for option in options:
                 if (
                     isinstance(option, (tuple, list))
@@ -535,6 +1100,9 @@ class InspectorPanel(QWidget):
                 else:
                     label, data = option, option
                 combo.addItem(t(str(label)), data)
+                combo.setItemData(
+                    combo.count() - 1, str(label), ORIG_ITEM_ROLE
+                )
             if value is not None:
                 index = combo.findData(value)
                 if index < 0:
@@ -555,10 +1123,12 @@ class InspectorPanel(QWidget):
             return box
 
         if ftype == "int":
-            minimum = spec.get("minimum", -_INT32_MAX)
-            maximum = spec.get("maximum", _INT32_MAX)
+            minimum = spec.get("minimum", spec.get("min", -_INT32_MAX))
+            maximum = spec.get("maximum", spec.get("max", _INT32_MAX))
             spin = _CursorSpinBox()
             spin.setRange(int(minimum), int(maximum))
+            if "step" in spec:
+                spin.setSingleStep(max(1, int(spec["step"])))
             # Thousands grouping follows the system locale (e.g. 100.000.000),
             # so big point caps are readable at a glance. Editing/parsing is
             # handled by Qt; the stored value stays a plain int.
@@ -575,11 +1145,17 @@ class InspectorPanel(QWidget):
         if ftype == "float":
             spin = _CursorDoubleSpinBox()
             spin.setDecimals(3)
-            spin.setRange(
-                float(spec.get("minimum", -_FLOAT_MAX)),
-                float(spec.get("maximum", _FLOAT_MAX)),
-            )
-            spin.setSingleStep(0.05)
+            minimum = float(spec.get("minimum", spec.get("min", -_FLOAT_MAX)))
+            maximum = float(spec.get("maximum", spec.get("max", _FLOAT_MAX)))
+            spin.setRange(minimum, maximum)
+            # Step follows the schema's floor: fields that accept hundredths
+            # (raster resolutions down to 0.01 m) step in hundredths instead
+            # of jumping five hundredths at a time.
+            step = spec.get("step")
+            if step is not None:
+                spin.setSingleStep(float(step))
+            else:
+                spin.setSingleStep(0.01 if minimum <= 0.01 else 0.05)
             try:
                 spin.setValue(float(value))
             except (TypeError, ValueError):
@@ -657,6 +1233,7 @@ class InspectorPanel(QWidget):
         config = self._item.pipeline_config()
         config[key] = value
         self._item.set_pipeline_config(config)
+        self._refresh_visibility()
         self.config_changed.emit(self._item.iid)
 
     def _on_label_edited(self) -> None:

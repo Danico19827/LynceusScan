@@ -17,16 +17,14 @@ from pathlib import Path
 
 import numpy as np
 
-from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QPolygonF
+from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QGraphicsPixmapItem,
-    QGraphicsScene,
-    QGraphicsView,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QWidget,
 )
 
@@ -62,7 +60,9 @@ def short_crs_label(crs) -> str:
     if crs is None or crs == "":
         return "—"
     if isinstance(crs, str):
-        text = crs
+        text = crs.strip()
+        if text.lower() in ("gdal:99999", "epsg:99999", "undefined", "none"):
+            return "—"
         return text if len(text) <= CRS_LABEL_LEN else text[:CRS_LABEL_LEN] + "…"
     try:
         epsg = crs.to_epsg()
@@ -78,46 +78,21 @@ def short_crs_label(crs) -> str:
     return text if len(text) <= CRS_LABEL_LEN else text[:CRS_LABEL_LEN] + "…"
 
 
-class _PanView(QGraphicsView):
+from lynceus.ui.viewers._pan_zoom_view import PanZoomGraphicsView
+
+
+class _PanView(PanZoomGraphicsView):
     """Zoomable and pannable graphics view for the rendered vector image."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._scene = QGraphicsScene(self)
-        self.setScene(self._scene)
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
-        self._item: QGraphicsPixmapItem | None = None
-        self._pending_fit = False
 
     def set_image(self, image: QImage) -> None:
         self._scene.clear()
         self._item = self._scene.addPixmap(QPixmap.fromImage(image))
         self.fit_to_view()
         self._pending_fit = True
-
-    def fit_to_view(self) -> None:
-        if self._item is not None:
-            self.fitInView(self._item, Qt.AspectRatioMode.KeepAspectRatio)
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self._maybe_fit()
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._maybe_fit()
-
-    def _maybe_fit(self) -> None:
-        """Reframes the payload once there is a real viewport size."""
-        if self._pending_fit and self.isVisible():
-            self._pending_fit = False
-            self.fit_to_view()
-
-    def wheelEvent(self, event) -> None:
-        factor = 1.25 if event.angleDelta().y() > 0 else 1 / 1.25
-        self.scale(factor, factor)
-        event.accept()
 
     def mouseDoubleClickEvent(self, event) -> None:
         self.fit_to_view()
@@ -179,12 +154,24 @@ class Vector2DViewer(BaseViewer):
     when they form an axis-aligned grid, else the painter path.
     """
 
+    layer_image_ready = Signal(object, object, str)
+
+    def set_embedded(self, enabled: bool) -> None:
+        """Hide internal viewport when hosted inside the unified 2D map."""
+        self._embedded = bool(enabled)
+        if self._embedded:
+            self._view.hide()
+            self._fit_button.hide()
+            if hasattr(self, "_snapshot_button"):
+                self._snapshot_button.hide()
+            if hasattr(self, "_help_button"):
+                self._help_button.hide()
+
     def __init__(self, kind: str, parent=None):
         super().__init__(kind, parent)
+        self._embedded = False
         self._features = None
         self._fields: list[str] = []
-        self._default_metric: str | None = None
-        self._meta_bk: set = set()
         # Rendered images by (field, borders): metric switches and the
         # borders toggle reuse them instead of repainting thousands of cells.
         self._img_cache: dict = {}
@@ -227,12 +214,27 @@ class Vector2DViewer(BaseViewer):
         self._info = QLabel(self)
         self._info.setObjectName("viewerInfo")
         self._info.setWordWrap(True)
-        self._info.hide()
+        self._info_bar = QWidget(self)
+        info_layout = QHBoxLayout(self._info_bar)
+        info_layout.setContentsMargins(4, 0, 4, 0)
+        info_layout.setSpacing(4)
+        info_layout.addWidget(self._info, 1)
+        self._fit_button = QPushButton(t("Fit"), self)
+        self._fit_button.setObjectName("viewerSnapshotButton")
+        self._fit_button.setProperty("origText_en", "Fit")
+        self._fit_button.setFixedHeight(24)
+        self._fit_button.setToolTip(t("Reset zoom to fit all features"))
+        self._fit_button.setProperty("origTip_en", "Reset zoom to fit all features")
+        self._fit_button.clicked.connect(self._view.fit_to_view)
+        info_layout.addWidget(self._fit_button)
+        self.install_snapshot_button(info_layout)
+        self.install_help_button(info_layout)
+        self._info_bar.hide()
 
         self._layout.addWidget(self._metric_row)
         self._layout.addWidget(self._view)
         self._layout.addWidget(self._legend_row)
-        self._layout.addWidget(self._info)
+        self._layout.addWidget(self._info_bar)
 
         self._metric_combo.currentIndexChanged.connect(self._on_metric_changed)
 
@@ -246,9 +248,10 @@ class Vector2DViewer(BaseViewer):
         self._metric_row.hide()
         self._view.hide()
         self._legend_row.hide()
-        self._info.hide()
+        self._info_bar.hide()
 
         borders = self._borders_check.isChecked()
+        transparent_bg = self._embedded
 
         def load(cancelled):
             if cancelled.is_set():
@@ -277,11 +280,15 @@ class Vector2DViewer(BaseViewer):
                 if default_metric in fields
                 else fields[0] if fields else None
             )
-            image = self._render_field(features, field, borders=borders)
+            image = self._render_field(
+                features, field, borders=borders, transparent_bg=transparent_bg
+            )
             if image is None and field is not None:
                 field = None
-                image = self._render_field(features, None, borders=borders)
-            return features, meta, metric_order, bookkeeping, fields, field, image
+                image = self._render_field(
+                    features, None, borders=borders, transparent_bg=transparent_bg
+                )
+            return features, fields, field, image
 
         def loaded(result) -> None:
             if result is None:
@@ -289,12 +296,9 @@ class Vector2DViewer(BaseViewer):
             if isinstance(result, dict) and result.get("empty"):
                 self._show_placeholder(t("Layer has no features"))
                 return
-            features, meta, metric_order, bookkeeping, fields, field, image = result
+            features, fields, field, image = result
             self._features = features
             self._img_cache = {}
-            self._metric_order = metric_order
-            self._meta_bk = bookkeeping
-            self._default_metric = meta.get("default_metric")
             self._fields = fields
             self._metric_combo.blockSignals(True)
             self._metric_combo.clear()
@@ -307,7 +311,7 @@ class Vector2DViewer(BaseViewer):
                 self._metric_row.hide()
             self._metric_combo.blockSignals(False)
             if image is None:
-                self._show_placeholder(t("No polygonal features to render"))
+                self._show_placeholder(t("No vector features to render"))
             elif field is None:
                 self._img_cache[(None, borders)] = image
                 self._apply_uniform_image(image)
@@ -327,13 +331,12 @@ class Vector2DViewer(BaseViewer):
     def _show_placeholder(self, text: str) -> None:
         self._features = None
         self._fields = []
-        self._metric_order = None
         self._img_cache = {}
         self._metric_row.hide()
         self._view.hide()
         self._legend_row.hide()
         self._info.clear()
-        self._info.hide()
+        self._info_bar.hide()
         self.show_placeholder(text)
 
     @staticmethod
@@ -365,11 +368,6 @@ class Vector2DViewer(BaseViewer):
             if c not in excluded and c in features.numeric
         ]
 
-    def _default_field(self) -> str:
-        if self._default_metric in self._fields:
-            return self._default_metric
-        return self._fields[0]
-
     def _on_metric_changed(self, _index: int) -> None:
         self._refresh()
 
@@ -389,19 +387,22 @@ class Vector2DViewer(BaseViewer):
 
         features = self._features
         borders = self._borders_check.isChecked()
+        transparent_bg = self._embedded
 
         def load(cancelled):
             if cancelled.is_set():
                 return None
             image = self._render_field(
-                features, field, borders=borders, cancelled=cancelled
+                features, field, borders=borders, cancelled=cancelled,
+                transparent_bg=transparent_bg,
             )
             if cancelled.is_set():
                 return None
             uniform = image is None
             if uniform:
                 image = self._render_field(
-                    features, None, borders=borders, cancelled=cancelled
+                    features, None, borders=borders, cancelled=cancelled,
+                    transparent_bg=transparent_bg,
                 )
             return image, uniform
 
@@ -410,7 +411,7 @@ class Vector2DViewer(BaseViewer):
                 return
             image, uniform = result
             if image is None:
-                self._show_placeholder(t("No polygonal features to render"))
+                self._show_placeholder(t("No vector features to render"))
                 return
             cache_key = (None if uniform else field, borders)
             self._cache_image(cache_key, image)
@@ -430,10 +431,17 @@ class Vector2DViewer(BaseViewer):
 
     def _apply_field_image(self, image, field: str) -> None:
         img, (vmin, vmax, n_valid) = image
-        self._view.set_image(img)
-        self._view.show()
+        if self._embedded:
+            self._view.hide()
+            if self._features is not None:
+                self.layer_image_ready.emit(
+                    img, self._features.bounds, self._features.crs_label or ""
+                )
+        else:
+            self._view.set_image(img)
+            self._view.show()
         self._placeholder.hide()
-        self._info.show()
+        self._info_bar.show()
         self.setWindowTitle(self._compose_title())
         if n_valid == 0:
             self._legend_row.hide()
@@ -447,6 +455,42 @@ class Vector2DViewer(BaseViewer):
         self._legend_min.setText(t("min {v}").format(v=f"{vmin:.2f}"))
         self._legend_max.setText(t("max {v}").format(v=f"{vmax:.2f}"))
         self._legend_row.show()
+        valid_vals = np.array([], dtype=np.float64)
+        try:
+            vals = np.asarray(self._features.column(field), dtype=np.float64)
+            valid_vals = vals[np.isfinite(vals) & (vals != VECTOR_NODATA)]
+        except Exception:
+            pass
+
+        if len(self._features) == 1 and n_valid == 1:
+            val_num = float(valid_vals[0]) if valid_vals.size else float(vmin)
+            val_str = f"{val_num:,.2f}"
+            extras: list[str] = []
+            for extra_col, label in (("area_ha", "ha"), ("perimeter_m", "m")):
+                if extra_col != field and extra_col in self._features.columns:
+                    try:
+                        ev = float(self._features.column(extra_col)[0])
+                        if np.isfinite(ev) and ev != VECTOR_NODATA:
+                            extras.append(f"{extra_col}: {ev:,.2f} {label}")
+                    except Exception:
+                        pass
+            extra_txt = (" · " + " · ".join(extras)) if extras else ""
+            self._info.setText(
+                t("1 feature | CRS {crs} | {field}: {val}").format(
+                    crs=short_crs_label(self._features.crs_label),
+                    field=field,
+                    val=val_str,
+                )
+                + extra_txt
+            )
+            return
+
+        summary = ""
+        if valid_vals.size:
+            summary = t(" · mean {m} · med {med}").format(
+                m=f"{float(valid_vals.mean()):.2f}",
+                med=f"{float(np.median(valid_vals)):.2f}",
+            )
         self._info.setText(
             t("{n} features | CRS {crs} | {field}: {m} valid cells").format(
                 n=len(self._features),
@@ -454,51 +498,23 @@ class Vector2DViewer(BaseViewer):
                 field=field,
                 m=f"{n_valid:,}",
             )
-        )
-
-    def _render_uniform(self) -> None:
-        if self._features is None:
-            return
-        key = (None, self._borders_check.isChecked())
-        image = self._img_cache.get(key)
-        if image is not None:
-            self.cancel_async_loads()
-            self._apply_uniform_image(image)
-            return
-
-        features = self._features
-        borders = self._borders_check.isChecked()
-
-        def load(cancelled):
-            if cancelled.is_set():
-                return None
-            return self._render_field(
-                features, None, borders=borders, cancelled=cancelled
-            )
-
-        def loaded(image) -> None:
-            if image is None:
-                self._show_placeholder(t("No polygonal features to render"))
-                return
-            self._cache_image(key, image)
-            self._apply_uniform_image(image)
-
-        self.start_async_load(
-            load,
-            loaded,
-            lambda exc: self._show_placeholder(
-                t("Cannot read GeoPackage: {exc}").format(exc=exc)
-            ),
-            show_loading=False,
+            + summary
         )
 
     def _apply_uniform_image(self, image) -> None:
         img, _ = image
-        self._view.set_image(img)
-        self._view.show()
+        if self._embedded:
+            self._view.hide()
+            if self._features is not None:
+                self.layer_image_ready.emit(
+                    img, self._features.bounds, self._features.crs_label or ""
+                )
+        else:
+            self._view.set_image(img)
+            self._view.show()
         self._placeholder.hide()
         self._legend_row.hide()
-        self._info.show()
+        self._info_bar.show()
         self.setWindowTitle(self._compose_title())
         cols = list(self._features.fields)
         self._info.setText(
@@ -516,7 +532,8 @@ class Vector2DViewer(BaseViewer):
 
     @staticmethod
     def _render_field(
-        features, field: str | None, borders: bool = False, cancelled=None
+        features, field: str | None, borders: bool = False, cancelled=None,
+        transparent_bg: bool = False,
     ):
         """VectorFeatures of polygons/points -> QImage over a dark background.
 
@@ -529,7 +546,14 @@ class Vector2DViewer(BaseViewer):
         (n_valid=0 if the field is all NODATA or there is no field) or None
         if there is nothing drawable.
         """
-        from shapely.geometry import MultiPoint, MultiPolygon, Point, Polygon
+        from shapely.geometry import (
+            LineString,
+            MultiLineString,
+            MultiPoint,
+            MultiPolygon,
+            Point,
+            Polygon,
+        )
 
         if features.bounds is None or features.geometries is None:
             return None
@@ -553,7 +577,11 @@ class Vector2DViewer(BaseViewer):
             vals = _as_float(features.columns[field])
             nodata_mask = ~np.isfinite(vals) | (vals == VECTOR_NODATA)
             valid = vals[~nodata_mask]
-            if valid.size >= 2:
+            if valid.size == 1:
+                vmin = vmax = float(valid[0])
+                t = np.full_like(vals, 0.5)
+                field_data = (t, vmin, vmax, 1)
+            elif valid.size >= 2:
                 vmin, vmax = np.percentile(valid, (2, 98))
                 if vmax <= vmin:
                     vmin, vmax = float(valid.min()), float(valid.max())
@@ -563,12 +591,14 @@ class Vector2DViewer(BaseViewer):
                     t = np.clip((vals - vmin) / (vmax - vmin), 0.0, 1.0)
                 field_data = (t, vmin, vmax, int(valid.size))
 
+        sparse_layer = len(features.geometries) <= 10
+        sparse_overlay = transparent_bg and sparse_layer
         fast = (
             Vector2DViewer._try_raster_cells(
                 features, field_data, nodata_mask, minx, maxy, scale,
-                w_px, h_px, cancelled,
+                w_px, h_px, cancelled, transparent_bg=transparent_bg,
             )
-            if not borders
+            if not borders and not sparse_layer
             else None
         )
         if fast is not None:
@@ -578,8 +608,12 @@ class Vector2DViewer(BaseViewer):
         if cancelled is not None and cancelled.is_set():
             return None
 
-        img = QImage(QSize(w_px, h_px), QImage.Format.Format_RGB32)
-        img.fill(QColor(THEME_COLORS["canvas_bg"]))
+        if transparent_bg:
+            img = QImage(QSize(w_px, h_px), QImage.Format.Format_ARGB32_Premultiplied)
+            img.fill(Qt.GlobalColor.transparent)
+        else:
+            img = QImage(QSize(w_px, h_px), QImage.Format.Format_RGB32)
+            img.fill(QColor(THEME_COLORS["canvas_bg"]))
         painter = QPainter(img)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
@@ -606,71 +640,128 @@ class Vector2DViewer(BaseViewer):
             y0 = (maxy - max(ys)) * scale
             y1 = (maxy - min(ys)) * scale
             rect = QRectF(x0, y0, x1 - x0, y1 - y0)
-            if borders:
+            if borders or painter.pen().style() != Qt.PenStyle.NoPen:
                 painter.drawRect(rect)
             else:
                 painter.fillRect(rect, painter.brush())
             return True
 
+        is_major_col = features.columns.get("is_major")
         point_radius = 3.0
         n_drawn = 0
-        for i, geom in enumerate(features.geometries):
-            if (
-                cancelled is not None
-                and i % RENDER_CANCEL_CHECK_INTERVAL == 0
-                and cancelled.is_set()
-            ):
-                painter.end()
-                return None
-            dots: list
-            if isinstance(geom, Point):
-                dots = [geom]
-            elif isinstance(geom, MultiPoint):
-                dots = list(geom.geoms)
-            else:
-                dots = []
-            polys: list
-            if isinstance(geom, Polygon):
-                polys = [geom]
-            elif isinstance(geom, MultiPolygon):
-                polys = list(geom.geoms)
-            elif dots:
-                polys = []
-            else:
-                continue
-            if field_data is not None and not nodata_mask[i]:
-                rgb = rgb_all[i]
-                painter.setBrush(
-                    QColor(int(rgb[0] * 255), int(rgb[1] * 255), int(rgb[2] * 255))
-                )
-                painter.setPen(BORDER if borders else Qt.PenStyle.NoPen)
-            elif field_data is not None:
-                painter.setBrush(NODATA_FILL)
-                painter.setPen(NODATA_BORDER if borders else Qt.PenStyle.NoPen)
-            else:
-                painter.setBrush(FILL)
-                painter.setPen(BORDER if borders else Qt.PenStyle.NoPen)
-            for dot in dots:
-                center = to_px(dot.x, dot.y)
-                painter.drawEllipse(
-                    QRectF(center.x() - point_radius,
-                           center.y() - point_radius,
-                           point_radius * 2.0, point_radius * 2.0)
-                )
-                n_drawn += 1
-            for poly in polys:
-                if _paint_box(poly):
-                    n_drawn += 1
+        try:
+            for i, geom in enumerate(features.geometries):
+                if (
+                    cancelled is not None
+                    and i % RENDER_CANCEL_CHECK_INTERVAL == 0
+                    and cancelled.is_set()
+                ):
+                    return None
+                dots: list
+                lines: list
+                polys: list
+                if isinstance(geom, Point):
+                    dots, lines, polys = [geom], [], []
+                elif isinstance(geom, MultiPoint):
+                    dots, lines, polys = list(geom.geoms), [], []
+                elif isinstance(geom, LineString):
+                    dots, lines, polys = [], [geom], []
+                elif isinstance(geom, MultiLineString):
+                    dots, lines, polys = [], list(geom.geoms), []
+                elif isinstance(geom, Polygon):
+                    dots, lines, polys = [], [], [geom]
+                elif isinstance(geom, MultiPolygon):
+                    dots, lines, polys = [], [], list(geom.geoms)
+                else:
                     continue
-                painter.drawPolygon(
-                    QPolygonF([to_px(x, y) for x, y in poly.exterior.coords])
-                )
-                for interior in poly.interiors:
-                    painter.drawPolygon(
-                        QPolygonF([to_px(x, y) for x, y in interior.coords])
+                if field_data is not None and not nodata_mask[i]:
+                    rgb = rgb_all[i]
+                    feat_color = QColor(
+                        int(rgb[0] * 255), int(rgb[1] * 255), int(rgb[2] * 255)
                     )
-                n_drawn += 1
-        painter.end()
+                    if sparse_overlay and polys:
+                        fill_c = QColor(feat_color)
+                        fill_c.setAlpha(45)
+                        painter.setBrush(fill_c)
+                        painter.setPen(QPen(QColor("#e05a47"), 4.0))
+                    else:
+                        painter.setBrush(feat_color)
+                        painter.setPen(
+                            QPen(BORDER, 3.0)
+                            if (sparse_layer and polys)
+                            else (BORDER if borders else Qt.PenStyle.NoPen)
+                        )
+                elif field_data is not None:
+                    feat_color = NODATA_BORDER
+                    painter.setBrush(NODATA_FILL)
+                    painter.setPen(
+                        QPen(NODATA_BORDER, 3.0)
+                        if (sparse_layer and polys)
+                        else (NODATA_BORDER if borders else Qt.PenStyle.NoPen)
+                    )
+                else:
+                    feat_color = FILL
+                    painter.setBrush(FILL)
+                    if sparse_overlay and polys:
+                        painter.setPen(QPen(QColor("#e05a47"), 4.0))
+                    elif sparse_layer and polys:
+                        painter.setPen(QPen(BORDER, 3.0))
+                    else:
+                        painter.setPen(BORDER if borders else Qt.PenStyle.NoPen)
+                for dot in dots:
+                    center = to_px(dot.x, dot.y)
+                    painter.drawEllipse(
+                        QRectF(center.x() - point_radius,
+                               center.y() - point_radius,
+                               point_radius * 2.0, point_radius * 2.0)
+                    )
+                    n_drawn += 1
+                if lines:
+                    if is_major_col is not None:
+                        major = bool(is_major_col[i])
+                        line_w = 0.9 if major else 0.45
+                        line_color = feat_color
+                    elif sparse_layer:
+                        line_w = 5.0
+                        line_color = (
+                            QColor("#e05a47") if transparent_bg else feat_color
+                        )
+                    else:
+                        line_w = 1.5
+                        line_color = (
+                            QColor("#e05a47") if transparent_bg else feat_color
+                        )
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(
+                        QPen(
+                            line_color,
+                            line_w,
+                            Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap,
+                            Qt.PenJoinStyle.RoundJoin,
+                        )
+                    )
+                    for line in lines:
+                        coords = list(line.coords)
+                        if len(coords) >= 2:
+                            painter.drawPolyline(
+                                QPolygonF([to_px(pt[0], pt[1]) for pt in coords])
+                            )
+                            n_drawn += 1
+                for poly in polys:
+                    if _paint_box(poly):
+                        n_drawn += 1
+                        continue
+                    painter.drawPolygon(
+                        QPolygonF([to_px(pt[0], pt[1]) for pt in poly.exterior.coords])
+                    )
+                    for interior in poly.interiors:
+                        painter.drawPolygon(
+                            QPolygonF([to_px(pt[0], pt[1]) for pt in interior.coords])
+                        )
+                    n_drawn += 1
+        finally:
+            painter.end()
         if not n_drawn:
             return None
         if field_data is not None:
@@ -680,7 +771,7 @@ class Vector2DViewer(BaseViewer):
     @staticmethod
     def _try_raster_cells(
         features, field_data, nodata_mask, minx, maxy, scale, w_px, h_px,
-        cancelled=None,
+        cancelled=None, transparent_bg: bool = False,
     ):
         """Numpy rasterization for dense axis-aligned box grids."""
         import shapely
@@ -730,6 +821,25 @@ class Vector2DViewer(BaseViewer):
         np.clip(x1, 0, w_px, out=x1)
         np.clip(y0, 0, h_px, out=y0)
         np.clip(y1, 0, h_px, out=y1)
+        if transparent_bg:
+            pixels = np.zeros((h_px, w_px, 4), dtype=np.uint8)
+            rgba = np.empty((features.feature_count, 4), dtype=np.uint8)
+            rgba[:, :3] = colors
+            rgba[:, 3] = 255
+            for i in range(features.feature_count):
+                if (
+                    cancelled is not None
+                    and i % RENDER_CANCEL_CHECK_INTERVAL == 0
+                    and cancelled.is_set()
+                ):
+                    return None
+                if y1[i] > y0[i] and x1[i] > x0[i]:
+                    pixels[y0[i]:y1[i], x0[i]:x1[i]] = rgba[i]
+            image = QImage(
+                pixels.data, w_px, h_px, pixels.strides[0], QImage.Format.Format_RGBA8888
+            ).copy()
+            return image, stats
+
         background = np.array(
             QColor(THEME_COLORS["canvas_bg"]).getRgb()[:3], dtype=np.uint8
         )
@@ -750,5 +860,4 @@ class Vector2DViewer(BaseViewer):
         return image, stats
 
 
-for _kind in ("vector", "grid_metrics"):
-    register(_kind, Vector2DViewer)
+register("vector", Vector2DViewer)

@@ -46,7 +46,9 @@ class LegendTests(unittest.TestCase):
         by_code = {code: (name, rgb) for code, name, rgb in rows}
         self.assertEqual(by_code[2][0], "Ground")
         self.assertEqual(by_code[255][0], "Class 255")
-        self.assertEqual(by_code[255][1], (0.65, 0.65, 0.65))
+        from lynceus.ui.viewers.point_cloud_3d import _CLASS_COLOR_LUT
+
+        self.assertEqual(by_code[255][1], tuple(float(v) for v in _CLASS_COLOR_LUT[255]))
 
     @unittest.skipUnless(
         _PACKS.is_dir(), "locale packs not present in this checkout")
@@ -122,10 +124,10 @@ class HelpContractTests(unittest.TestCase):
         from lynceus.ui.viewers.point_cloud_3d import _legend_position
 
         self.assertEqual(
-            _legend_position(800, 600, 120, 200), QPoint(672, 8))
+            _legend_position(800, 120), QPoint(672, 8))
         # Never negative on tiny viewports.
         self.assertEqual(
-            _legend_position(50, 50, 120, 200), QPoint(0, 8))
+            _legend_position(50, 120), QPoint(0, 8))
 
     def test_progress_signals_survive_huge_counts(self) -> None:
         """Byte/point counts past INT_MAX must not overflow the binding."""

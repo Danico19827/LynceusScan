@@ -16,7 +16,7 @@ only the three file-picking items opt in (strategy subclasses without a
 Browse button explicitly opt out).
 """
 
-import os
+from pathlib import Path
 
 from lynceus.nodes import _file_queue as fq
 
@@ -51,8 +51,11 @@ class FileQueueMixin:
         queue = self.file_queue()
         path = queue[0] if queue else None
         self._file_path = path
-        self._file_name = os.path.basename(path) if path else None
-        self._file_missing = bool(path) and not os.path.isfile(path)
+        self._file_name = Path(path).name if path else None
+        self._file_missing = bool(path) and not (
+            Path(path).is_file()
+            or (Path(path).is_dir() and Path(path).suffix.lower() in {".gdb", ".safe"})
+        )
         self._persist_queue(queue)
 
     def _persist_queue(self, queue: list[str]) -> None:
@@ -69,8 +72,11 @@ class FileQueueMixin:
         self._file_queue = queue
         path = queue[0] if queue else None
         self._file_path = path
-        self._file_name = os.path.basename(path) if path else None
-        self._file_missing = bool(path) and not os.path.isfile(path)
+        self._file_name = Path(path).name if path else None
+        self._file_missing = bool(path) and not (
+            Path(path).is_file()
+            or (Path(path).is_dir() and Path(path).suffix.lower() in {".gdb", ".safe"})
+        )
 
     # ---------- browsing ----------
 

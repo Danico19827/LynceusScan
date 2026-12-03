@@ -125,11 +125,64 @@ class StylesheetTests(unittest.TestCase):
         for palette in (dict(THEME_ROLES),
                         theme_manager.palette("light")):
             css = build_stylesheet(qss_template(), palette)
-            for selector in ("QPushButton", "QListWidget"):
+            for selector in (
+                "QPushButton",
+                "QListWidget",
+                "QToolButton",
+                "QTabBar::tab",
+                "QTabBar::tab:selected",
+                "QTabWidget#rightInspectorTabs > QTabBar::tab",
+                "QTabWidget#rightInspectorTabs > QTabBar::tab:selected",
+                "QPushButton#aiSendButton",
+            ):
                 back, fore = self._rule_colors(css, selector)
                 ratio = self._contrast_ratio(back, fore)
                 self.assertGreaterEqual(
                     ratio, 4.5, f"{selector} {back} vs {fore}")
+
+    def test_tabs_and_toolbuttons_contrast_across_all_themes(self) -> None:
+        template = qss_template()
+        for theme_id in ("default", "mono", "light"):
+            css = build_stylesheet(template, theme_manager.palette(theme_id))
+            for selector in (
+                "QToolButton",
+                "QTabBar::tab",
+                "QTabBar::tab:selected",
+                "QTabWidget#rightInspectorTabs > QTabBar::tab",
+                "QTabWidget#rightInspectorTabs > QTabBar::tab:selected",
+                "QPushButton#aiSendButton",
+            ):
+                back, fore = self._rule_colors(css, selector)
+                ratio = self._contrast_ratio(back, fore)
+                self.assertGreaterEqual(
+                    ratio,
+                    4.5,
+                    f"{theme_id} {selector}: {back} vs {fore} ({ratio:.2f})",
+                )
+        for theme_id, _label in available_themes():
+            css = build_stylesheet(template, theme_manager.palette(theme_id))
+            for selector in (
+                "QToolButton",
+                "QTabBar::tab:selected",
+                "QTabWidget#rightInspectorTabs > QTabBar::tab:selected",
+            ):
+                back, fore = self._rule_colors(css, selector)
+                self.assertGreaterEqual(
+                    self._contrast_ratio(back, fore),
+                    4.5,
+                    f"{theme_id} {selector}: {back} vs {fore}",
+                )
+            for selector in (
+                "QTabBar::tab",
+                "QTabWidget#rightInspectorTabs > QTabBar::tab",
+                "QPushButton#aiSendButton",
+            ):
+                back, fore = self._rule_colors(css, selector)
+                self.assertGreaterEqual(
+                    self._contrast_ratio(back, fore),
+                    3.0,
+                    f"{theme_id} {selector}: {back} vs {fore}",
+                )
 
     def test_menu_logo_tint_matches_theme_text(self) -> None:
         import io
@@ -307,6 +360,219 @@ class LiveApplyTests(unittest.TestCase):
         self.assertEqual(
             dialog.result(), QDialog.DialogCode.Rejected.value
         )
+
+    def test_active_port_colors_follow_theme_and_contrast_all_themes(self) -> None:
+        from lynceus.ui.nodes import node_item
+        from lynceus.ui.theming import apply_theme, available_themes
+
+        themes = available_themes()
+        self.assertGreater(len(themes), 0)
+        for theme_id, _label in themes:
+            tokens = apply_theme(theme_id)
+            ratio = StylesheetTests._contrast_ratio(
+                tokens["surface"], tokens["text"]
+            )
+            self.assertGreaterEqual(
+                ratio,
+                4.5,
+                msg=(
+                    f"{theme_id}: surface={tokens['surface']} vs "
+                    f"text={tokens['text']} ratio={ratio:.2f}"
+                ),
+            )
+            self.assertEqual(
+                node_item._port_label_color(True).name().lower(),
+                tokens["text"].lower(),
+            )
+            self.assertEqual(
+                node_item._port_label_color(False).name().lower(),
+                tokens["text_body"].lower(),
+            )
+            self.assertEqual(
+                node_item._port_active_border_color().name().lower(),
+                tokens["text"].lower(),
+            )
+            self.assertNotEqual(
+                node_item._port_active_border_color().name().lower(),
+                node_item.FILL.name().lower(),
+            )
+
+    @staticmethod
+    def _mean_icon_rgb(icon, size: int = 13) -> tuple[float, float, float]:
+        import io
+
+        import numpy as np
+        from PIL import Image
+        from PySide6.QtCore import QBuffer, QIODevice
+
+        pm = icon.pixmap(size, size)
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        pm.toImage().save(buf, "PNG")
+        data = np.asarray(
+            Image.open(io.BytesIO(bytes(buf.data()))).convert("RGBA"),
+            dtype=np.float32,
+        )
+        opaque = data[..., 3] > 64
+        assert int(opaque.sum()) > 0
+        rgb = data[opaque][:, :3].mean(axis=0)
+        return float(rgb[0]), float(rgb[1]), float(rgb[2])
+
+    def test_buttons_and_tabs_retint_icons_live_on_theme_switch(self) -> None:
+        from types import SimpleNamespace
+
+        from PySide6.QtGui import QColor
+
+        from lynceus.ui.ai_assistant import AIAssistantPanel
+        from lynceus.ui.inspector import InspectorPanel
+        from lynceus.ui.nodes.canvas import NodeCanvasView
+        from lynceus.ui.outputs import OutputDock
+
+        canvas = NodeCanvasView()
+        dock = OutputDock()
+        inspector = InspectorPanel()
+        ai_panel = AIAssistantPanel(SimpleNamespace(canvasView=canvas))
+        try:
+            tokens_sepia = apply_theme("sepia")
+            self._app.processEvents()
+            sepia_rgb = self._mean_icon_rgb(dock.qgis_project_button.icon())
+            layers_sepia = self._mean_icon_rgb(dock.products._open_2d_btn.icon())
+
+            tokens_light = apply_theme("light")
+            self._app.processEvents()
+            light_rgb = self._mean_icon_rgb(dock.qgis_project_button.icon())
+            layers_light = self._mean_icon_rgb(dock.products._open_2d_btn.icon())
+
+            self.assertNotEqual(
+                round(sepia_rgb[0]),
+                round(light_rgb[0]),
+                "QGIS button icon stayed stuck on sepia after live switch to light",
+            )
+            self.assertNotEqual(
+                round(layers_sepia[0]),
+                round(layers_light[0]),
+                "2D viewer button icon stayed stuck on sepia after live switch to light",
+            )
+            expected_light = QColor(tokens_light["text"])
+            self.assertLess(abs(light_rgb[0] - expected_light.red()), 25.0)
+            self.assertLess(abs(light_rgb[1] - expected_light.green()), 25.0)
+            self.assertLess(abs(light_rgb[2] - expected_light.blue()), 25.0)
+            expected_sepia = QColor(tokens_sepia["text"])
+            self.assertLess(abs(sepia_rgb[0] - expected_sepia.red()), 25.0)
+
+            # Destroy widgets cleanly and ensure a subsequent apply_theme never crashes
+            dock.deleteLater()
+            inspector.deleteLater()
+            ai_panel.deleteLater()
+            self._app.processEvents()
+            apply_theme("default")
+            self._app.processEvents()
+        finally:
+            canvas.close()
+            canvas.deleteLater()
+            self._app.processEvents()
+
+    def test_compact_icon_buttons_keep_full_icon_content_area(self) -> None:
+        from PySide6.QtWidgets import QLineEdit, QToolButton, QVBoxLayout, QWidget
+
+        from lynceus.ui.nodes.canvas import NodeCanvasView
+        from lynceus.ui.nodes.canvas_toolbar import CanvasToolbar
+        from lynceus.ui.nodes.notice_tray import _NoticeTray
+        from lynceus.ui.runs_panel import RunsPanel
+        from lynceus.ui.viewers.map_2d import _LayerCard
+
+        for theme_id in ("default", "light"):
+            apply_theme(theme_id)
+            host = QWidget()
+            host.setObjectName("centralHost")
+            lay = QVBoxLayout(host)
+            lay.setContentsMargins(8, 8, 8, 8)
+            card_active = _LayerCard(
+                "v", "scan_boundary.gpkg", "vector", "Vector", host
+            )
+            card_active.set_active(True)
+            card_idle = _LayerCard(
+                "r", "dtm_mosaic.tif", "raster", "Raster", host
+            )
+            lay.addWidget(card_active)
+            lay.addWidget(card_idle)
+            runs = RunsPanel(host)
+            lay.addWidget(runs)
+            canvas = NodeCanvasView(host)
+            canvas.resize(600, 400)
+            toolbar = CanvasToolbar(canvas)
+            toolbar.adjustSize()
+            tray = _NoticeTray(canvas)
+            tray.add_notice("Bounded (windowed) merge — 3 occurrence(s)", "warning")
+            tray.show()
+            tray._refit()
+            lay.addWidget(canvas)
+            search = QLineEdit("abc", host)
+            search.setClearButtonEnabled(True)
+            lay.addWidget(search)
+            host.resize(640, 760)
+            host.show()
+            self._app.processEvents()
+            try:
+                line_clear_btns = [
+                    b for b in search.findChildren(QToolButton)
+                    if b.isVisible() and not b.icon().isNull()
+                ]
+                dismiss_btns = tray.findChildren(QToolButton, "noticeDismiss")
+                self.assertEqual(len(dismiss_btns), 1)
+                custom_buttons = (
+                    *card_active.findChildren(QToolButton),
+                    *card_idle.findChildren(QToolButton),
+                    *runs._buttons,
+                    tray._toggle,
+                    tray._clear,
+                    *dismiss_btns,
+                    toolbar.btn_zoom_out,
+                    toolbar.btn_zoom_in,
+                )
+                for btn in custom_buttons:
+                    sz = btn.size()
+                    sh = btn.sizeHint()
+                    label = f"{theme_id}: {btn.objectName() or btn.__class__.__name__}"
+                    self.assertGreaterEqual(
+                        sz.width(),
+                        sh.width(),
+                        f"{label} size.w {sz.width()} < sizeHint.w {sh.width()}",
+                    )
+                    self.assertGreaterEqual(
+                        sz.height(),
+                        sh.height(),
+                        f"{label} size.h {sz.height()} < sizeHint.h {sh.height()}",
+                    )
+                for btn in (*custom_buttons, *line_clear_btns):
+                    icon_sz = btn.iconSize()
+                    cr = btn.contentsRect()
+                    label = f"{theme_id}: {btn.objectName() or btn.__class__.__name__}"
+                    self.assertFalse(btn.icon().isNull(), label)
+                    self.assertGreaterEqual(
+                        cr.width(),
+                        icon_sz.width(),
+                        f"{label} cr.w {cr.width()} < {icon_sz.width()}",
+                    )
+                    self.assertGreaterEqual(
+                        cr.height(),
+                        icon_sz.height(),
+                        f"{label} cr.h {cr.height()} < {icon_sz.height()}",
+                    )
+                    img = btn.icon().pixmap(icon_sz).toImage()
+                    has_ink = any(
+                        img.pixelColor(x, y).alpha() > 0
+                        for x in range(img.width())
+                        for y in range(img.height())
+                    )
+                    self.assertTrue(has_ink, f"{label} blank icon")
+            finally:
+                canvas.close()
+                host.close()
+                host.deleteLater()
+                self._app.processEvents()
+        apply_theme("default")
+        self._app.processEvents()
 
 
 if __name__ == "__main__":

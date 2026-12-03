@@ -118,6 +118,9 @@ class FileInfoTests(unittest.TestCase):
             )
             crs = doc["spatial_crs"]
             self.assertEqual(crs["epsg_code"], 25831)
+            self.assertEqual(crs["coordinate_units"], "m")
+            self.assertEqual(crs["bounding_box_source"], "las_header")
+            self.assertEqual(crs["scanned_bounding_box"], crs["bounding_box"])
             self.assertIsInstance(crs["crs_wkt"], str)
             self.assertIn("25831", crs["crs_wkt"])
             self.assertEqual(crs["bounding_box"]["x_min"], 100.0)
@@ -167,7 +170,14 @@ class FileInfoTests(unittest.TestCase):
             self.assertGreaterEqual(meta["vlr_count"], 2)
             self.assertTrue(meta["copc_ready"])
             der = doc["derived_metrics"]
-            self.assertAlmostEqual(der["coverage_area_m2"], 99.0 * 99.0)
+            self.assertAlmostEqual(der["bbox_area_m2"], 99.0 * 99.0)
+            self.assertAlmostEqual(der["coverage_area_m2"], 48.0)
+            self.assertEqual(der["footprint_cell_size_m"], 2.0)
+            self.assertAlmostEqual(
+                der["footprint_fill_ratio"], 48.0 / 9801.0, places=5
+            )
+            self.assertEqual(der["metric_sources"]["bbox_area_m2"], "las_header")
+            self.assertEqual(der["metric_sources"]["coverage_area_m2"], "point_scan")
             self.assertAlmostEqual(der["elevation_range_m"], 11.0)
             self.assertEqual(der["area_aspect"], "BLOCK_POLYGON")
             self.assertAlmostEqual(der["flight_duration_s"], 11.0)
@@ -175,19 +185,20 @@ class FileInfoTests(unittest.TestCase):
                 der["acquisition_rate_pts_s"], 12 / 11.0, places=4
             )
             self.assertAlmostEqual(
-                der["mean_density_pts_m2"], 12 / (99.0 * 99.0), places=6
+                der["mean_density_pts_m2"], 12 / 48.0, places=6
             )
             # Clean first returns: 10 firsts minus the overlapped idx 10
             # and the withheld idx 11.
-            self.assertAlmostEqual(der["usgs_npd_pts_m2"], 8 / 9801.0, places=6)
+            self.assertAlmostEqual(der["usgs_npd_pts_m2"], 8 / 48.0, places=6)
             self.assertAlmostEqual(
-                der["usgs_nps_m"], (9801.0 / 8) ** 0.5, places=3
+                der["usgs_nps_m"], (48.0 / 8) ** 0.5, places=3
             )
             self.assertAlmostEqual(
-                der["ground_class2_density_pts_m2"], 3 / 9801.0, places=6
+                der["ground_class2_density_pts_m2"], 3 / 48.0, places=6
             )
             checks = doc["qa_qc_checks"]
             self.assertTrue(checks["crs_wkt_valid"])
+            self.assertTrue(checks["header_bounds_match_points"])
             self.assertFalse(checks["gps_time_adjusted"])
             self.assertTrue(checks["reserved_classes_alert"])
             self.assertTrue(checks["high_noise_withheld_alert"])

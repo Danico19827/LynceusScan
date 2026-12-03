@@ -15,20 +15,21 @@ from lynceus.nodes.ports import PortType
 
 NODE_ID = "lynceus.nodes.lidar.clean.scan_angle"
 NODE_NAME = "Scan Angle"
-NODE_CATEGORY = "LiDAR"
+NODE_CATEGORY = "Geospatial/LiDAR"
 
 NODE_SUBCATEGORY = "Cleaning"
 
 NODE_DESCRIPTION = (
-    "<b>Scan Angle</b> -- Off-Nadir Return Filter<br><br>"
-    "Keeps points acquired within the configured scan angle range (degrees "
-    "from nadir). Wide-angle returns have stretched footprints, weaker "
-    "intensity and worse vertical precision, so trimming the extremes "
-    "improves ground classification and surface quality.<br><br>"
-    "<b>Tips:</b> Typical airborne LiDAR keeps angles within +/-25 to +/-40 "
-    "degrees. The dimension is auto-detected as <i>scan_angle</i> (LAS 1.4) "
-    "or <i>scan_angle_rank</i> (older formats). If the source has no scan "
-    "angle dimension the node passes points through and warns."
+    "<b>Scan Angle</b> -- Wide-Angle Swath Trimming<br><br>"
+    "Filters points acquired far off to the side of the flight line (wide scan "
+    "angles), where laser beams hit at oblique angles with lower accuracy and "
+    "weaker ground penetration.<br><br>"
+    "<b>How it works:</b> Reads the off-nadir angle in degrees for each point "
+    "(supporting both LAS 1.4 and legacy formats) and tags or deletes points "
+    "outside your angular window.<br><br>"
+    "<b>Tips:</b> Narrowing to between -25 and +25 deg (when multiple flight "
+    "lines overlap well) gives cleaner terrain accuracy, though trimming too "
+    "tightly can open gaps along outer swath edges."
 )
 
 INPUTS = (PortType.POINT_CLOUD,)
@@ -47,49 +48,62 @@ PROCESSING_SPECS = {
             "default": -90.0,
             "minimum": -180.0,
             "maximum": 180.0,
-            "description": "Lowest accepted scan angle (degrees from nadir).",
-            "impact": "Raising towards 0 keeps only near-nadir returns, best vertical accuracy but sparser edges. Leave very negative for wide-angle acquisitions.",
-            "group": "Range",
+            "label": "Minimum scan angle (deg)",
+            "description": "Lowest accepted angle in degrees from straight down (nadir = 0 deg).",
+            "impact": "Move closer to 0 (e.g. -30 deg) to discard noisy outer left swath edges when nearby flight lines still cover the ground.",
+            "group": "Angle Range",
         },
         "max_angle": {
             "type": "float",
             "default": 90.0,
             "minimum": -180.0,
             "maximum": 180.0,
-            "description": "Highest accepted scan angle (degrees from nadir).",
-            "impact": "Tightening towards 0 removes stretched wide-angle returns at the swath edges, improving classification quality but reducing edge coverage.",
-            "group": "Range",
+            "label": "Maximum scan angle (deg)",
+            "description": "Highest accepted angle in degrees from straight down (nadir = 0 deg).",
+            "impact": "Move closer to 0 (e.g. +30 deg) to drop stretched right-edge returns and improve bare-earth precision.",
+            "group": "Angle Range",
         },
         "action": {
             "type": "str",
             "default": "classify",
-            "options": ["classify", "remove"],
-            "description": "How to handle out-of-range points.",
-            "impact": "classify (default) tags them with the target class keeping the cloud complete and reversible. Ground (class 2) is never overwritten while protect ground is on. remove physically deletes the points.",
+            "label": "Action on out-of-range points",
+            "options": [
+                ("Tag as noise class (keep points)", "classify"),
+                ("Delete out-of-range points permanently", "remove"),
+            ],
+            "option_hints": {
+                "classify": "Tags wide-angle points without deleting them so you can verify swath coverage first.",
+                "remove": "Removes wide-angle returns immediately from downstream processing.",
+            },
+            "description": "Whether extreme-angle returns are tagged or deleted permanently.",
+            "impact": "Tagging lets you inspect swath coverage in the 2D/3D viewers before discarding outer edges.",
             "group": "Behavior",
         },
         "protect_ground": {
             "type": "bool",
             "default": True,
-            "description": "Keep ground points (class 2) untouched when tagging.",
-            "impact": "On (default) preserves current behavior: ground is never retagged, even outside the range. Off lets the node retag ground as noise so a later remove can delete it — bare-earth products lose those points and degrade with a warning.",
+            "label": "Protect existing ground (class 2)",
+            "description": "Keeps previously classified ground points (class 2) untouched regardless of scan angle.",
+            "impact": "Leave enabled unless you intentionally want wide-angle ground returns reclassified.",
             "group": "Behavior",
+            "visible_when": {"action": "classify"},
         },
         "target_class": {
             "type": "int",
             "default": 7,
             "minimum": 0,
             "maximum": 31,
-            "description": "LAS class assigned to out-of-range points when action=classify.",
-            "impact": "Class 7 (low point/noise) tags returns outside the angle window.",
+            "label": "Assigned class ID",
+            "description": "ASPRS classification number written onto trimmed wide-angle points.",
+            "impact": "Class 7 is the common ASPRS noise/excluded class tag.",
             "group": "Output",
+            "advanced": True,
+            "visible_when": {"action": "classify"},
         },
     },
 }
 
 
-def get_config_defaults() -> dict:
-    return {k: v["default"] for k, v in PROCESSING_SPECS["config_schema"].items()}
 
 
 def tile_scan_angle(tile: dict, ctx: dict) -> dict:

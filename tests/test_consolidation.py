@@ -14,11 +14,12 @@ from pathlib import Path
 from lynceus.nodes._variants import resolved_ports
 from lynceus.nodes.ports import PortType, port_metadata
 from lynceus.plugins.registry import manager
-from lynceus.processing.controller import PipelineController
+from lynceus.processing.controller import (
+    PipelineCallbacks, PipelineController,
+)
 from lynceus.processing.steps import (
     build_dag,
     discover_node_capabilities,
-    effective_node_caps,
     prune_nodes,
 )
 
@@ -27,10 +28,10 @@ ELEV = "lynceus.nodes.lidar.clean.elevation_range"
 DTM = "lynceus.nodes.lidar.terrain.generate_dtm"
 CONS = "lynceus.nodes.flow.consolidate"
 PC = PortType.POINT_CLOUD
-DTM_MOSAIC = PortType.DTM_MOSAIC
+RASTER = PortType.RASTER
 
-DTM_CFG = {"strategy": "dtm"}
-CHM_CFG = {"strategy": "chm"}
+DTM_CFG = {}
+CHM_CFG = {}
 
 NODES = {
     "loader": LOAD,
@@ -42,69 +43,34 @@ NODES = {
 EDGES = [
     ("loader", "elev", PC, PC),
     ("elev", "dtm", PC, PC),
-    ("dtm", "c1", DTM_MOSAIC, DTM_MOSAIC),
-    ("c1", "c2", DTM_MOSAIC, DTM_MOSAIC),
+    ("dtm", "c1", RASTER, RASTER),
+    ("c1", "c2", RASTER, RASTER),
 ]
 CONFIGS = {"c1": dict(DTM_CFG), "c2": dict(DTM_CFG)}
 TILES = [{"tile_id": "tag_c0000_r0000", "file": "x.laz", "src_iid": "loader",
           "point_count": 10}]
 
 
-class ConsolidateVariantTests(unittest.TestCase):
-    def test_base_is_inert_without_strategy(self) -> None:
+class ConsolidateGenericTests(unittest.TestCase):
+    def test_consolidate_is_single_generic_node(self) -> None:
         manager.discover()
         info = manager.node_info(CONS)
         self.assertIsNotNone(info)
         self.assertEqual(info.category, "Flow")
         caps = discover_node_capabilities(CONS)
-        self.assertFalse(caps.get("consolidator"))
-        self.assertIsNone(caps.get("consolidate_task"))
+        self.assertTrue(caps.get("consolidator"))
+        self.assertEqual(caps["consolidate_task"].__name__, "barrier_consolidate")
+        self.assertEqual(manager.list_variants(CONS), [])
         inputs, outputs = resolved_ports(CONS, {})
-        self.assertEqual((inputs, outputs), ((), ()))
-
-    def test_seven_variants_discovered(self) -> None:
-        manager.discover()
-        keys = sorted(v["key"] for v in manager.list_variants(CONS))
-        self.assertEqual(
-            keys, ["chm", "dsm", "dtm", "grid_metrics", "table", "vector",
-                   "vegetation"]
-        )
-
-    def test_variant_caps_carry_consolidator(self) -> None:
-        for key, task in (
-            ("chm", "barrier_consolidate_chm"),
-            ("dsm", "barrier_consolidate_dsm"),
-            ("dtm", "barrier_consolidate_dtm"),
-            ("grid_metrics", "barrier_consolidate_grid_metrics"),
-            ("vegetation", "barrier_consolidate_vegetation"),
-            ("vector", "barrier_consolidate_vector"),
-            ("table", "barrier_consolidate_table"),
-        ):
-            with self.subTest(variant=key):
-                caps = effective_node_caps(CONS, {"strategy": key})
-                self.assertTrue(caps["consolidator"])
-                self.assertEqual(caps["consolidate_task"].__name__, task)
-
-    def test_variant_ports_are_single_required(self) -> None:
-        inputs, outputs = resolved_ports(CONS, dict(DTM_CFG))
         self.assertEqual(len(inputs), 1)
         self.assertEqual(len(outputs), 1)
-        self.assertTrue(port_metadata(inputs[0]).required)
-        self.assertEqual(port_metadata(inputs[0]).port_type.value, "dtm_mosaic")
-        self.assertEqual(outputs[0].value, "dtm_mosaic")
-
-    def test_strategies_hash_differently(self) -> None:
-        ctrl = PipelineController()
-        ctrl._modules = {"c1": CONS}
-        fps = ctrl._node_fingerprints(
-            ["c1"], [], {"c1": {"strategy": "dtm"}},
-            {}, scope="seg0000:abc",
-        )
-        other = ctrl._node_fingerprints(
-            ["c1"], [], {"c1": {"strategy": "chm"}},
-            {}, scope="seg0000:abc",
-        )
-        self.assertNotEqual(fps["c1"], other["c1"])
+        in_m = port_metadata(inputs[0])
+        out_m = port_metadata(outputs[0])
+        self.assertTrue(in_m.required)
+        self.assertEqual(in_m.port_type.value, "data")
+        self.assertEqual(in_m.type_var, "T")
+        self.assertEqual(out_m.port_type.value, "data")
+        self.assertEqual(out_m.type_var, "T")
 
 
 class DeferredTests(unittest.TestCase):
@@ -122,10 +88,34 @@ class DeferredTests(unittest.TestCase):
         self.assertNotIn("dtm", deferred)
         self.assertNotIn("loader", deferred)
 
-    def test_inert_base_without_strategy_is_not_deferred(self) -> None:
+    def test_consolidate_always_deferred_without_strategy(self) -> None:
         deferred = self.ctrl._deferred_nodes(list(NODES), EDGES, {})
-        self.assertNotIn("c1", deferred)
-        self.assertNotIn("c2", deferred)
+        self.assertIn("c1", deferred)
+        self.assertIn("c2", deferred)
+
+    def test_downstream_non_consolidator_is_reached_transitively(self) -> None:
+        ctrl = PipelineController()
+        ctrl._modules = {"c1": CONS, "x": CONS}
+        deferred = ctrl._deferred_nodes(
+            ["c1", "x"],
+            [("c1", "x", "raster", "data")],
+            {"c1": {}},
+        )
+        self.assertEqual(deferred, {"c1", "x"})
+
+    def test_plan_deferred_exposes_provider_maps(self) -> None:
+        ctrl = PipelineController()
+        ctrl._modules = dict(NODES)
+        ctrl._run_source_fps = {}
+        plan = ctrl._plan_deferred(
+            list(NODES), list(EDGES), dict(CONFIGS), ["loader"],
+            [(Path("segment"), list(TILES))], PipelineCallbacks(),
+        )
+        self.assertIn("c1", plan.deferred)
+        self.assertEqual(
+            plan.providers_by_port["c1"]["raster"], ["dtm"]
+        )
+        self.assertTrue(plan.seg_sig)
 
     def test_segment_session_edges_exclude_deferred(self) -> None:
         deferred = self.ctrl._deferred_nodes(list(NODES), EDGES, dict(CONFIGS))
@@ -145,7 +135,7 @@ class DagTests(unittest.TestCase):
     def test_deferred_subgraph_builds_consolidate_barriers(self) -> None:
         tasks = build_dag(
             ["c1", "c2"],
-            [("c1", "c2", DTM_MOSAIC, DTM_MOSAIC)],
+            [("c1", "c2", RASTER, RASTER)],
             [],
             {"session_dir": "unused"},
             modules={"c1": CONS, "c2": CONS},
@@ -160,8 +150,8 @@ class DagTests(unittest.TestCase):
         tasks = build_dag(
             ["dtm", "c1", "c2"],
             [
-                ("dtm", "c1", DTM_MOSAIC, DTM_MOSAIC),
-                ("c1", "c2", DTM_MOSAIC, DTM_MOSAIC),
+                ("dtm", "c1", RASTER, RASTER),
+                ("c1", "c2", RASTER, RASTER),
             ],
             [],
             {"session_dir": "unused"},
@@ -221,10 +211,10 @@ class ConsolidateHelpersTests(unittest.TestCase):
                     "session_dir": str(session),
                     "segment_outputs": [],
                     "segment_providers_by_port": {},
-                    "dtm_mosaic_path": str(merged),
+                    "raster_path": str(merged),
                     "in0_path": str(merged),
                 },
-                "dtm_mosaic",
+                "raster",
             )
             self.assertEqual(files, [str(merged)])
 
@@ -249,11 +239,11 @@ class ConsolidateHelpersTests(unittest.TestCase):
                     "session_dir": str(Path(tmp) / "final"),
                     "segment_outputs": [seg_out],
                     "segment_providers_by_port": {"c1": {
-                        "dtm_mosaic": ["dtm"],
+                        "raster": ["dtm"],
                         "vector": ["grid"],
                     }},
                 },
-                "dtm_mosaic",
+                "raster",
             )
             self.assertEqual(files, [str(seg_file)])
 
@@ -285,17 +275,17 @@ class ConsolidateHelpersTests(unittest.TestCase):
                     "session_dir": "/tmp/final/artifacts",
                     "segment_outputs": [{}],
                     "segment_providers_by_port": {
-                        "c1": {"dtm_mosaic": ["dtm"]}
+                        "c1": {"raster": ["dtm"]}
                     },
                 },
-                "dtm_mosaic",
+                "raster",
             )
 
-    def test_dtm_variant_merges_only_its_type(self) -> None:
+    def test_dtm_generic_merges_only_its_type(self) -> None:
         import tempfile
         from pathlib import Path
 
-        from lynceus.nodes.flow.consolidate_dtm import barrier_consolidate_dtm
+        from lynceus.nodes.flow.consolidate import barrier_consolidate
 
         with tempfile.TemporaryDirectory() as tmp:
             session = Path(tmp) / "artifacts"
@@ -311,18 +301,18 @@ class ConsolidateHelpersTests(unittest.TestCase):
                 "crs": "EPSG:4326",
                 "segment_outputs": [seg_out],
                 "segment_providers_by_port": {
-                    "c1": {"dtm_mosaic": ["dtm"]}
+                    "c1": {"raster": ["dtm"]}
                 },
             }
-            payload = barrier_consolidate_dtm(ctx)
+            payload = barrier_consolidate(ctx)
             self.assertTrue(Path(payload["file"]).is_file())
-            self.assertEqual(payload["display_name"], "DTM")
+            self.assertEqual(payload["display_name"], "Raster")
 
-    def test_variant_without_providers_raises(self) -> None:
-        from lynceus.nodes.flow.consolidate_dtm import barrier_consolidate_dtm
+    def test_consolidate_without_providers_raises(self) -> None:
+        from lynceus.nodes.flow.consolidate import barrier_consolidate
 
         with self.assertRaises(RuntimeError):
-            barrier_consolidate_dtm(
+            barrier_consolidate(
                 {
                     "node_iid": "c1",
                     "module_id": CONS,
@@ -380,14 +370,12 @@ class ConsolidateHelpersTests(unittest.TestCase):
         )
         gdf.to_file(str(path), driver="GPKG")
 
-    def test_grid_variant_merges_shared_cells_exactly(self) -> None:
+    def test_grid_generic_merges_shared_cells_exactly(self) -> None:
         """No seams: a cell split across segments merges arithmetically."""
         import tempfile
         from pathlib import Path
 
-        from lynceus.nodes.flow.consolidate_grid_metrics import (
-            barrier_consolidate_grid_metrics,
-        )
+        from lynceus.nodes.flow.consolidate import barrier_consolidate
 
         with tempfile.TemporaryDirectory() as tmp:
             session = Path(tmp)
@@ -403,14 +391,14 @@ class ConsolidateHelpersTests(unittest.TestCase):
                 "module_id": CONS,
                 "session_dir": str(session / "final"),
                 "segment_outputs": [
-                    {"gm": {"file": str(s1)}},
-                    {"gm": {"file": str(s2)}},
+                    {"gm": {"file": str(s1), "node": "lynceus.nodes.lidar.analysis.grid_metrics"}},
+                    {"gm": {"file": str(s2), "node": "lynceus.nodes.lidar.analysis.grid_metrics"}},
                 ],
                 "segment_providers_by_port": {
-                    "c1": {"grid_metrics": ["gm"]}
+                    "c1": {"vector": ["gm"]}
                 },
             }
-            payload = barrier_consolidate_grid_metrics(ctx)
+            payload = barrier_consolidate(ctx)
             self.assertEqual(payload["display_name"], "Grid Metrics")
             import geopandas as gpd
 
@@ -522,14 +510,14 @@ class ConsolidateProvenanceTests(unittest.TestCase):
             self._write_tif(f1, 10.0)
             self._write_tif(f2, 20.0)
             ctx = self._ctx(session, {
-                "chm_mosaic_path": str(f1),
+                "raster_path": str(f1),
                 "in0_path": str(f2),
                 "provenance": {
                     "operator": {"name": "Nico", "org": ""},
                 },
             })
             out = consolidate_mosaic(
-                ctx, session_file="chm_mosaic.tif", input_type="chm_mosaic"
+                ctx, session_file="chm_mosaic.tif", input_type="raster"
             )
             with rasterio.open(out["file"]) as src:
                 tag = src.tags().get("lynceus_provenance", "")
@@ -570,7 +558,7 @@ class ConsolidateProvenanceTests(unittest.TestCase):
             )
             ctx = self._ctx(session, {
                 "segment_providers_by_port": {
-                    "c1": {"grid_metrics": ["p1", "p2"]},
+                    "c1": {"vector": ["p1", "p2"]},
                 },
                 "segment_outputs": [
                     {"p1": {"file": str(frames[0])},
@@ -579,7 +567,7 @@ class ConsolidateProvenanceTests(unittest.TestCase):
             })
             out = consolidate_vectors(
                 ctx, session_file="grid_metrics.gpkg",
-                input_type="grid_metrics",
+                input_type="vector",
             )
             self.assertTrue(Path(out["file"]).exists())
             import sqlite3
@@ -681,12 +669,12 @@ class ConsolidateProvenanceTests(unittest.TestCase):
             )
             ctx = self._ctx(session, {
                 "segment_providers_by_port": {
-                    "c1": {"grid_metrics": ["gm"]}
+                    "c1": {"vector": ["gm"]}
                 },
                 "segment_outputs": [{"gm": {"file": str(path)}}],
             })
             out = consolidate_grid_metrics(
-                ctx, session_file="grid_metrics.gpkg", input_type="grid_metrics"
+                ctx, session_file="grid_metrics.gpkg", input_type="vector"
             )
             sidecar = json.loads(
                 Path(out["file"]).with_suffix(".meta.json").read_text(
@@ -721,12 +709,12 @@ class PruneConsolidatorsTests(unittest.TestCase):
         iids = ["loader", "dtm", "c1", "c2"]
         edges = [
             ("loader", "dtm", PC, PC),
-            ("dtm", "c1", DTM_MOSAIC, DTM_MOSAIC),
-            ("c1", "c2", DTM_MOSAIC, DTM_MOSAIC),
+            ("dtm", "c1", RASTER, RASTER),
+            ("c1", "c2", RASTER, RASTER),
         ]
         keep, rewired = prune_nodes(iids, edges, {"c1"})
         self.assertEqual(keep, ["loader", "dtm", "c2"])
-        self.assertIn(("dtm", "c2", DTM_MOSAIC, DTM_MOSAIC), rewired)
+        self.assertIn(("dtm", "c2", RASTER, RASTER), rewired)
         self.assertTrue(all("c1" not in (s, d) for s, d, _, _ in rewired))
 
     def test_empty_skip_returns_same_graph(self) -> None:

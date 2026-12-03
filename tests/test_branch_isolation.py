@@ -140,17 +140,17 @@ class ScopedDtmTests(unittest.TestCase):
             def _caps_of(iid: str):
                 return DTM, effective_node_caps(DTM, None)
 
-            edges = [("d1", "c", PortType.DTM_MOSAIC, PortType.POINT_CLOUD)]
+            edges = [("d1", "c", PortType.RASTER, PortType.POINT_CLOUD)]
             scoped = {"session_dir": str(arts)}
             _inject_input_paths(scoped, DTM, edges, _caps_of, None, {"d1": "d1"})
             self.assertEqual(
-                scoped["dtm_mosaic_path"],
+                scoped["raster_path"],
                 str(arts / "d1" / "dtm_mosaic.tif"),
             )
             legacy = {"session_dir": str(arts)}
             _inject_input_paths(legacy, DTM, edges, _caps_of, None, {})
             self.assertEqual(
-                legacy["dtm_mosaic_path"], str(arts / "dtm_mosaic.tif")
+                legacy["raster_path"], str(arts / "dtm_mosaic.tif")
             )
 
     def test_inject_resolves_input_session_file(self) -> None:
@@ -332,6 +332,27 @@ class DisplayLabelTests(unittest.TestCase):
         self.assertEqual(
             labels,
             ["Point Cloud (4 tiles) — e1", "Point Cloud (4 tiles) — e2"],
+        )
+
+    def test_external_source_path_does_not_pollute_colliding_twins(self) -> None:
+        import os
+
+        labels = display_labels(
+            ["Datos01-001.las", "dtm_mosaic.tif", "dtm_mosaic.tif"],
+            [
+                "C:/Users/user/Downloads/Datos01-001.las",
+                "C:/Proyectos/LynceusScan/output/s1/artifacts/d1/dtm_mosaic.tif",
+                "C:/Proyectos/LynceusScan/output/s1/artifacts/d2/dtm_mosaic.tif",
+            ],
+            ["load", "d1", "d2"],
+        )
+        self.assertEqual(
+            labels,
+            [
+                "Datos01-001.las",
+                f"d1{os.sep}dtm_mosaic.tif",
+                f"d2{os.sep}dtm_mosaic.tif",
+            ],
         )
 
 

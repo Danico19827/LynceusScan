@@ -49,6 +49,13 @@ hiddenimports += collect_submodules("rasterio")
 pyogrio_datas, pyogrio_binaries, pyogrio_hidden = collect_all("pyogrio")
 hiddenimports += pyogrio_hidden
 
+# contourpy ships a compiled extension used by Contour Lines while
+# matplotlib itself is excluded; openpyxl and ezdxf are imported lazily.
+contourpy_datas, contourpy_binaries, contourpy_hidden = collect_all("contourpy")
+hiddenimports += contourpy_hidden
+hiddenimports += collect_submodules("openpyxl")
+hiddenimports += collect_submodules("ezdxf")
+
 datas = [
     ("lynceus/ui/styles/app.qss", "lynceus/ui/styles"),
     ("lynceus/ui/mainwindow.ui", "lynceus/ui"),
@@ -63,6 +70,7 @@ datas = [
 datas += collect_data_files("rasterio", subdir="gdal_data")
 datas += collect_data_files("rasterio", subdir="proj_data")
 datas += pyogrio_datas
+datas += contourpy_datas
 # NOTE: locale packs are NOT bundled: English is the base language and
 # locales arrive as downloaded extensions (.lxpkg). Only theme packs ship.
 if os.path.isdir(os.path.join(ROOT, "extensions", "themes")):
@@ -71,7 +79,7 @@ if os.path.isdir(os.path.join(ROOT, "extensions", "themes")):
 a = Analysis(
     [os.path.join(ROOT, "main.py")],
     pathex=[ROOT],
-    binaries=pyogrio_binaries,
+    binaries=pyogrio_binaries + contourpy_binaries,
     datas=[(os.path.join(ROOT, src), dst) for src, dst in datas],
     hiddenimports=hiddenimports,
     hookspath=[],

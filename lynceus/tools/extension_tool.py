@@ -266,7 +266,7 @@ PORT_TYPE_DEFS = [
 # NODE_DONATE = "https://example.com/donate"
 # NODE_COPYRIGHT = "2026 {author}"
 
-INPUTS = (PortType.POINT_CLOUD,)   # mix with custom strings: (PortType.CHM_MOSAIC, "my.type")
+INPUTS = (PortType.POINT_CLOUD,)   # mix with custom strings: (PortType.RASTER, "my.type")
 OUTPUTS = (PortType.POINT_CLOUD,)
 '''
 

@@ -1,4 +1,4 @@
-# Third-party software (INTERNAL build note, not shipped verbatim)
+# Third-party software
 
 LynceusScan core is GPL-3.0-or-later (`LICENSE`). It links the following
 third-party libraries (dynamic linking, unmodified). Their full license
@@ -17,6 +17,12 @@ permissive texts are referenced by SPDX with their canonical sources).
 | geopandas | 1.1.4 | BSD-3-Clause | GeoPackage/vector I/O |
 | psutil | 7.2.2 | BSD-3-Clause | RAM-adaptive budgets |
 | Pillow | 12.3.0 | HPND (MIT-like) | icon rasterization |
+| pandas | 3.0.5 | BSD-3-Clause | tabular data transforms |
+| pyogrio | 0.13.0 | MIT | chunked GeoPackage/vector I/O |
+| affine | 3.0.0 | BSD-3-Clause | raster geotransform math |
+| contourpy | 1.3.3 | BSD-3-Clause | contour line generation |
+| openpyxl | 3.1.5 | MIT | Excel (.xlsx) table I/O |
+| ezdxf | 1.4.5 | MIT | AutoCAD DXF vector import |
 
 Prominent notice per LGPL-3.0 §4a lives in the app itself:
 Tools → Preferences → About → "Built with: Qt for Python (PySide6) · LGPL-3.0".

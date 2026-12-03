@@ -11,22 +11,20 @@ the text matching the active language (``terms_text``), falling back to
 English.
 
 This is a legal consent record, not a copy-protection mechanism: the core is
-open source under GPL-3.0-or-later. Third-party extensions as derivative works
-must comply with GPL. Contributors retain authorship and control of their own
-work: the author does not relicense a third-party contribution to commercial
-terms without written consent, and the author retains the right to relicense
-their own extensions under commercial terms (dual licence). See CLA.md.
+open source under GPL-3.0-or-later. Third-party extensions integrated as
+derivative works must comply with GPL. Contributors retain authorship and
+control of their own work: the author does not relicense a third-party
+contribution to commercial terms without written consent. See CLA.md.
 
 Liability notes: the core nodes were developed with AI assistance and their
 outputs must be verified by a qualified professional before operational use;
-products carry embedded provenance metadata that must be preserved on
-redistribution (a GPL-3.0 section 7(b)-(c) style term); users keep the rights
-to their fully original creations and hold the author harmless for damage
-arising from their own use.
+products carry embedded provenance metadata for traceability and auditability
+(outputs created by the user belong to the user and are not subject to GPL
+copyleft restrictions on redistribution); users hold the author harmless for
+damage arising from their own use.
 """
 
-TERMS_ID = "app"
-TERMS_VERSION = "v5"
+TERMS_VERSION = "v6"
 
 TERMS_TEXT_ES = (
     "LynceusScan — Términos y Condiciones.\n\n"
@@ -41,18 +39,16 @@ TERMS_TEXT_ES = (
     "trabajo y su crédito en el material derivado. El autor no relicenciará "
     "una contribución de terceros a términos comerciales sin el "
     "consentimiento escrito de su autor; dicha relicencia se negocia por "
-    "cada contribución. El autor del proyecto conserva el derecho a "
-    "relicenciar sus propias extensiones bajo términos comerciales "
-    "separados (licencia dual). Consulte CLA.md y LICENSE-COMMERCIAL.md "
-    "para más información.\n\n"
-    "Metadatos de procedencia: los productos que genera LynceusScan llevan "
-    "metadatos de procedencia y autoría incrustados (etiqueta "
-    "lynceus_provenance en GeoTIFF, cabecera y VLR en LAS/LAZ, tablas "
-    "gpkg_metadata en GeoPackage, sidecar <archivo>.meta.json). Al "
-    "redistribuir esos productos, usted debe conservar dichos metadatos y no "
-    "tergiversar su origen o autoría. Esta exigencia corresponde a los "
-    "términos adicionales permitidos por la GPL-3.0, sección 7(b)-(c), y no "
-    "limita los derechos que la GPL otorga sobre el software.\n\n"
+    "cada contribución. Consulte LICENSE y CLA.md para más información.\n\n"
+    "Metadatos de procedencia y propiedad de los resultados: los archivos "
+    "generados por el usuario pertenecen íntegramente al usuario y no están "
+    "sujetos a las restricciones de la GPL-3.0 al distribuirse o utilizarse "
+    "(conforme a la sección 2 de la GPL-3.0). Para facilitar la trazabilidad "
+    "y auditoría técnica, el software incrusta metadatos de procedencia "
+    "informativos (etiqueta lynceus_provenance en GeoTIFF, cabecera y VLR en "
+    "LAS/LAZ, tablas gpkg_metadata en GeoPackage, sidecar <archivo>.meta.json), "
+    "que el usuario puede conservar o modificar libremente bajo su propia "
+    "responsabilidad.\n\n"
     "Asistencia de inteligencia artificial: los nodos del núcleo fueron "
     "desarrollados con asistencia de inteligencia artificial. Los productos "
     "y métricas que genera el software son estimaciones técnicas: deben ser "
@@ -60,13 +56,10 @@ TERMS_TEXT_ES = (
     "cualquier uso operativo, legal o comercial (por ejemplo, valoración "
     "forestal). El autor no responde por decisiones tomadas sobre "
     "resultados no verificados.\n\n"
-    "Sus creaciones: usted conserva los derechos sobre lo que cree con el "
-    "software siempre que sea obra totalmente original suya (sus proyectos, "
-    "sus nodos escritos desde cero, su configuración). Si su creación "
-    "modifica o deriva de una obra existente —del autor o de otro creador—, "
-    "se aplican las condiciones de esa obra (GPL-3.0-or-later, CLA o "
-    "licencia comercial, según corresponda) y debe conservarse la autoría y "
-    "atribución originales.\n\n"
+    "Sus creaciones: usted conserva los derechos sobre los proyectos, datos "
+    "y resultados generados con el software. Si distribuye extensiones o "
+    "modificaciones que derivan del núcleo GPL, se aplican las condiciones "
+    "de la licencia GPL-3.0-or-later (o las acordadas en CLA.md).\n\n"
     "Identidad del operador: si configura un nombre u organización en "
     "Preferencias → Operador, esa identidad se incrusta en los metadatos de "
     "procedencia de los productos que genere; usted es responsable de su "
@@ -81,10 +74,9 @@ TERMS_TEXT_ES = (
     "implícita, incluida —sin limitación— la garantía de idoneidad para un "
     "fin particular. El autor no será responsable por daños derivados del "
     "uso del software.\n\n"
-    "Estos términos son un registro legal del consentimiento y no restringen "
-    "los derechos que la GPL otorga sobre el software. Instalar o usar el "
-    "software implica la aceptación de estos términos; la aceptación queda "
-    "registrada localmente con la versión y la fecha."
+    "Estos términos son un aviso informativo y registro de consentimiento "
+    "sobre exención de responsabilidad y metadatos; no añaden restricciones "
+    "sobre los derechos que la GPL-3.0 le otorga sobre el software."
 )
 
 TERMS_TEXT_EN = (
@@ -96,33 +88,28 @@ TERMS_TEXT_EN = (
     "of the GPL core must be distributed under GPL-3.0-or-later or a "
     "compatible license.\n\n"
     "Third-party contributions: contributors retain authorship of their work "
-    "and credit in derived material. The author will not relicence a "
+    "and credit in derived material. The author will not relicense a "
     "third-party contribution under commercial terms without its author's "
-    "written consent; such relicensing is negotiated per contribution. The "
-    "project author retains the right to relicence their own extensions "
-    "under separate commercial terms (dual licence). See CLA.md and "
-    "LICENSE-COMMERCIAL.md for details.\n\n"
-    "Provenance metadata: products generated by LynceusScan carry embedded "
-    "provenance and authorship metadata (the lynceus_provenance tag in "
-    "GeoTIFF, header and VLR records in LAS/LAZ, gpkg_metadata tables in "
-    "GeoPackage, <file>.meta.json sidecars). When redistributing those "
-    "products, you must preserve that metadata and must not misrepresent "
-    "their origin or authorship. This requirement mirrors the additional "
-    "terms permitted by GPL-3.0, section 7(b)-(c), and does not limit the "
-    "rights the GPL grants over the software.\n\n"
+    "written consent; such relicensing is negotiated per contribution. See "
+    "LICENSE and CLA.md for details.\n\n"
+    "Provenance metadata and ownership of outputs: files generated by the "
+    "user belong entirely to the user and are NOT subject to GPL-3.0 "
+    "copyleft restrictions when redistributed or used (consistent with "
+    "GPL-3.0 section 2). To support technical traceability and auditability, "
+    "the software embeds informational provenance metadata (the "
+    "lynceus_provenance tag in GeoTIFF, header and VLR records in LAS/LAZ, "
+    "gpkg_metadata tables in GeoPackage, <file>.meta.json sidecars), which "
+    "the user may freely keep or modify at their own discretion.\n\n"
     "AI assistance: the core nodes were developed with AI assistance. The "
     "products and metrics produced by the software are technical estimates: "
     "they must be reviewed and verified by a qualified professional before "
     "any operational, legal or commercial use (for example, timber "
     "valuation). The author is not liable for decisions made on unverified "
     "outputs.\n\n"
-    "Your creations: you retain the rights to what you create with the "
-    "software as long as it is your fully original work (your projects, "
-    "nodes written from scratch, your configuration). If your creation "
-    "modifies or derives from an existing work — by the author or another "
-    "creator — that work's terms apply (GPL-3.0-or-later, CLA or commercial "
-    "licence, as applicable) and the original authorship and attribution "
-    "must be preserved.\n\n"
+    "Your creations: you retain full rights over your projects, data and "
+    "outputs generated with the software. If you distribute extensions or "
+    "modifications derived from the GPL core, GPL-3.0-or-later terms apply "
+    "(or those agreed under CLA.md).\n\n"
     "Operator identity: if you configure a name or organization in "
     "Preferences → Operator, that identity is embedded in the provenance "
     "metadata of the products you generate; you are responsible for its "
@@ -137,10 +124,9 @@ TERMS_TEXT_EN = (
     "express or implied, including — without limitation — the warranty of "
     "fitness for a particular purpose. The author shall not be liable for "
     "damages arising from the use of the software.\n\n"
-    "These terms are a legal record of consent and do not restrict the "
-    "rights the GPL grants over the software. Installing or using the "
-    "software implies acceptance of these terms; acceptance is recorded "
-    "locally with the version and the date."
+    "These terms serve as an informational notice and consent record "
+    "regarding warranty disclaimer and provenance metadata; they impose no "
+    "additional restrictions on the rights granted to you by GPL-3.0."
 )
 
 # Backwards-compatible alias: the Spanish text (v4 and earlier were ES-only).

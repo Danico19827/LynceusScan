@@ -11,8 +11,8 @@ crashes natively next to rasterio's PROJ. Registered for ``table_csv``.
 import csv
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QAbstractTableModel, QModelIndex
-from PySide6.QtWidgets import QTableView
+from PySide6.QtCore import Qt, QAbstractTableModel, QModelIndex, QSortFilterProxyModel
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QTableView, QWidget
 
 from lynceus.plugins.locale import t
 from lynceus.ui.viewers.base import BaseViewer
@@ -68,15 +68,49 @@ class _TableModel(QAbstractTableModel):
 
 
 class TableCsvViewer(BaseViewer):
-    """Read-only table with selection and frozen headers."""
+    """Read-only table with search filter, column sorting, and row/column summary."""
 
     def __init__(self, kind: str, parent=None):
         super().__init__(kind, parent)
+        self._total_rows = 0
+        self._total_cols = 0
+        self._row_limit = MAX_PREVIEW_ROWS
+
+        self._toolbar = QWidget(self)
+        tb_layout = QHBoxLayout(self._toolbar)
+        tb_layout.setContentsMargins(0, 0, 0, 2)
+        tb_layout.setSpacing(6)
+        self._filter_edit = QLineEdit(self._toolbar)
+        self._filter_edit.setObjectName("viewerFilterEdit")
+        self._filter_edit.setClearButtonEnabled(True)
+        self._filter_edit.setPlaceholderText(t("Filter rows..."))
+        self._filter_edit.textChanged.connect(self._on_filter_changed)
+        tb_layout.addWidget(self._filter_edit, 1)
+        self._toolbar.hide()
+
+        self._proxy = QSortFilterProxyModel(self)
+        self._proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self._proxy.setFilterKeyColumn(-1)
+
         self._table = QTableView(self)
         self._table.setAlternatingRowColors(True)
+        self._table.setSortingEnabled(True)
         self._table.verticalHeader().setVisible(False)
         self._table.horizontalHeader().setStretchLastSection(True)
+
+        self._info_bar = QWidget(self)
+        info_layout = QHBoxLayout(self._info_bar)
+        info_layout.setContentsMargins(0, 0, 0, 0)
+        info_layout.setSpacing(4)
+        self._info = QLabel("", self._info_bar)
+        self._info.setObjectName("viewerInfo")
+        info_layout.addWidget(self._info, 1)
+        self.install_help_button(info_layout)
+        self._info_bar.hide()
+
+        self._layout.addWidget(self._toolbar)
         self._layout.addWidget(self._table)
+        self._layout.addWidget(self._info_bar)
         self._table.hide()
 
     def set_payload(self, payload) -> None:
@@ -105,8 +139,16 @@ class TableCsvViewer(BaseViewer):
             if not rows:
                 self.show_placeholder(t("Table has no data rows"))
                 return
-            self._table.setModel(_TableModel(headers, rows))
+            self._total_rows = len(rows)
+            self._total_cols = len(headers)
+            self._row_limit = limit
+            self._proxy.setSourceModel(_TableModel(headers, rows))
+            self._table.setModel(self._proxy)
+            self._filter_edit.clear()
+            self._toolbar.show()
             self._table.show()
+            self._info_bar.show()
+            self._update_info()
             self._placeholder.hide()
             self.setWindowTitle(self._compose_title())
 
@@ -116,15 +158,37 @@ class TableCsvViewer(BaseViewer):
                 + (f"\n{path}" if path else "")
             )
 
+        self._toolbar.hide()
         self._table.hide()
+        self._info_bar.hide()
         self.start_async_load(load, loaded, failed)
+
+    def _on_filter_changed(self, text: str) -> None:
+        self._proxy.setFilterFixedString(text)
+        self._update_info()
+
+    def _update_info(self) -> None:
+        shown = self._proxy.rowCount()
+        if shown == self._total_rows:
+            text = t("{rows} rows · {cols} cols").format(
+                rows=f"{self._total_rows:,}", cols=self._total_cols
+            )
+        else:
+            text = t("{shown} / {rows} rows · {cols} cols").format(
+                shown=f"{shown:,}",
+                rows=f"{self._total_rows:,}",
+                cols=self._total_cols,
+            )
+        if self._total_rows >= self._row_limit:
+            text += "  " + t("(capped at {limit})").format(limit=f"{self._row_limit:,}")
+        self._info.setText(text)
 
     @staticmethod
     def _read_csv(path: str, limit: int, cancelled) -> tuple[list[str], list[list[str]]]:
-        with open(path, newline="", encoding="utf-8") as f:
+        with Path(path).open(newline="", encoding="utf-8") as f:
             reader = csv.reader(f)
             rows = []
-            for _, row in zip(range(limit + 1), reader):
+            for _, row in zip(range(limit + 1), reader, strict=False):
                 if cancelled.is_set():
                     return [], []
                 rows.append(row)
@@ -140,3 +204,4 @@ class TableCsvViewer(BaseViewer):
 
 
 register("table_csv", TableCsvViewer)
+register("table", TableCsvViewer)
