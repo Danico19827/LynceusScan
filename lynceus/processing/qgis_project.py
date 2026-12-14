@@ -118,6 +118,7 @@ def build_session_project(
     layers, skipped = _collect_layers(root, products)
     if not layers:
         return None
+    layers.sort(key=_carto_sort_key)
 
     project_crs = _session_crs(root)
     crs_source = "session" if project_crs is not None else ""
@@ -157,6 +158,33 @@ def build_session_project(
         project=project_path, manifest=manifest_path,
         layers=layers, skipped=skipped,
     )
+
+
+_BACKDROP_TOKENS = (
+    "basemap",
+    "ortho",
+    "satellite",
+    "rgb",
+    "dtm",
+    "dsm",
+    "hillshade",
+    "dem",
+)
+
+
+def _carto_sort_key(layer: _Layer) -> tuple[int, int, str]:
+    """Order layers top-to-bottom: vectors > point clouds > thematic rasters > backdrops > tables."""
+    if layer.provider == "ogr":
+        geom = (layer.geometry or "").lower()
+        sub = 0 if "point" in geom else (1 if "line" in geom else 2)
+        return (0, sub, layer.name.lower())
+    if layer.provider == "pdal":
+        return (1, 0, layer.name.lower())
+    if layer.provider == "gdal":
+        low = f"{layer.name} {layer.rel_path} {layer.kind}".lower()
+        is_backdrop = any(tok in low for tok in _BACKDROP_TOKENS)
+        return (3 if is_backdrop else 2, 0, layer.name.lower())
+    return (4, 0, layer.name.lower())
 
 
 def _collect_layers(
@@ -952,7 +980,7 @@ def _tree_xml(layers: list[_Layer]) -> str:
         f"      <item>{escape(layer.layer_id)}</item>" for layer in layers
     )
     order_block = (
-        '\n    <custom-order enabled="0">'
+        '\n    <custom-order enabled="1">'
         + ("\n" + custom_order if custom_order else "")
         + "\n    </custom-order>"
     )

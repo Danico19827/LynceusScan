@@ -6,8 +6,8 @@
     {
       "iid": "d4e5f6a7",
       "id": "lynceus.nodes.lidar.source.load_las_laz",
-      "x": -560.0,
-      "y": -120.0,
+      "x": 0.0,
+      "y": 0.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -18,8 +18,8 @@
     {
       "iid": "e5f6a7b8",
       "id": "lynceus.nodes.lidar.terrain.classify_ground",
-      "x": -240.0,
-      "y": -120.0,
+      "x": 380.0,
+      "y": 20.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -30,18 +30,22 @@
     {
       "iid": "f6a7b8c9",
       "id": "lynceus.nodes.lidar.analysis.grid_metrics",
-      "x": 80.0,
-      "y": -120.0,
+      "x": 840.0,
+      "y": 40.0,
       "label": "",
       "config": {}
     },
     {
       "iid": "a7b8c9da",
       "id": "lynceus.nodes.flow.consolidate",
-      "x": 400.0,
-      "y": -120.0,
+      "x": 1220.0,
+      "y": 40.0,
       "label": "",
-      "config": {}
+      "config": {
+        "pipeline": {
+          "strategy": "grid_metrics"
+        }
+      }
     }
   ],
   "edges": [
@@ -71,9 +75,9 @@
     }
   ],
   "view": {
-    "scale": 0.9,
-    "cx": -80.0,
-    "cy": -120.0
+    "scale": 0.405111821086262,
+    "cx": 733.1309148264985,
+    "cy": 71.58517350157729
   },
   "name": "Large Dataset Segmented & Consolidated",
   "template": {

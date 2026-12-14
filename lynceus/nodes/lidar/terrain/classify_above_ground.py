@@ -221,6 +221,13 @@ PROCESSING_SPECS = {
             "group": "Ground Reference",
             "advanced": True,
         },
+        "protect_classes": {
+            "type": "str",
+            "default": "",
+            "label": "Protect classes (comma-separated)",
+            "description": "Additional LAS class codes never overwritten (e.g. '6, 9' to keep existing Buildings/Water untouched). Ground (2) and noise (7, 18) are always protected.",
+            "group": "Ground Reference",
+        },
     },
 }
 
@@ -407,6 +414,7 @@ def tile_classify_above_ground(tile: dict, ctx: dict) -> dict:
     import numpy as np
 
     from lynceus.processing import provenance
+    from lynceus.processing.point_features import parse_int_list
 
     out_path = clean_out_path(tile, ctx, "classified_above_ground")
     if Path(out_path).exists():
@@ -450,6 +458,9 @@ def tile_classify_above_ground(tile: dict, ctx: dict) -> dict:
         | (cls == NOISE_HIGH_CLASS)
         | ~ok_qa
     )
+    extra_protected = list(parse_int_list(ctx.get("protect_classes", "")))
+    if extra_protected:
+        protected |= np.isin(cls, extra_protected)
     cand = ~protected
     if not cand.any():
         _copy_with_sidecar(src, out_path, prov_doc)

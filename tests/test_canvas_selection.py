@@ -322,7 +322,7 @@ class PreflightPipelinePropagationTests(unittest.TestCase):
         factors, _merge_on, has_mosaic, _seg_cap, _seg_indep = (
             _collect_preflight_graph_stats(self.view, nodes, configs)
         )
-        self.assertIn(0.75, factors)  # classify_ground PMF tile_weight_factor
+        self.assertIn(2.5, factors)  # classify_ground PMF tile_weight_factor
         self.assertTrue(has_mosaic)
         self.assertEqual(_loader_tile_size_m(configs, nodes), 250.0)
 

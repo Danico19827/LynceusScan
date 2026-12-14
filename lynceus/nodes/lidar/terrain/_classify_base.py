@@ -25,7 +25,7 @@ def _should_use_one_pass(src: str, header, ctx: dict) -> bool:
     if n_pts <= 0 or rec_bytes <= 0:
         return False
     est_raw = n_pts * rec_bytes
-    if est_raw > 512 * 1024 * 1024:
+    if est_raw > 200 * 1024 * 1024:
         return False
     worker_budget = ctx.get("_raster_grid_memory_budget_bytes")
     if worker_budget is not None:
@@ -33,16 +33,18 @@ def _should_use_one_pass(src: str, header, ctx: dict) -> bool:
             budget_i = int(worker_budget)
         except (TypeError, ValueError):
             budget_i = 0
-        if budget_i > 0 and est_raw > max(256 * 1024 * 1024, budget_i):
+        if budget_i > 0 and est_raw > max(128 * 1024 * 1024, budget_i // 4):
             return False
     est_xyz = n_pts * 24
     try:
+        import os
         import psutil
 
         avail = int(psutil.virtual_memory().available)
+        est_workers = max(1, min(os.cpu_count() or 4, 6))
     except Exception:
         return False
-    return avail >= est_raw + est_xyz + 1_500_000_000
+    return avail >= (est_raw + est_xyz) * est_workers + 1_500_000_000
 
 
 def run_ground_classification(

@@ -886,6 +886,18 @@ def handle_boundary_wire_drop(canvas, source_port: Port, scene_pos: QPointF) -> 
     local_pos = out_item.mapFromScene(scene_pos)
     if not out_item.boundingRect().contains(local_pos):
         return False
+    selected = [
+        n
+        for n in canvas.selected_nodes()
+        if not isinstance(n, _GroupBoundaryItem) and n.outputs()
+    ]
+    if source_port.node in selected and len(selected) >= 2:
+        count = expose_selected_as_group_outputs(canvas, preferred_port=source_port)
+        if count > 0:
+            canvas.message_requested.emit(
+                t("Exposed {n} port(s) as Group Output").format(n=count), "info"
+            )
+        return count > 0
     out_item._ports_meta.append({
         "port_type": source_port.port_type_id,
         "name": _exposed_output_name(source_port),
@@ -901,10 +913,28 @@ def show_boundary_port_menu(
 ) -> None:
     """Context menu to rename or remove an exposed port on a boundary node."""
     menu = QMenu(canvas)
+    batch_act = None
+    if boundary.node_id() == GROUP_OUTPUT_ID:
+        eligible = [
+            n
+            for n in canvas.selected_nodes()
+            if not isinstance(n, _GroupBoundaryItem) and n.outputs()
+        ]
+        if eligible:
+            batch_act = menu.addAction(
+                t("Expose {n} selected node(s) as Group Output").format(n=len(eligible))
+            )
+            menu.addSeparator()
     rename_act = menu.addAction(t("Rename port..."))
     remove_act = menu.addAction(t("Remove exposed port"))
     chosen = menu.exec(global_pos)
-    if chosen is rename_act:
+    if chosen is batch_act and batch_act is not None:
+        count = expose_selected_as_group_outputs(canvas)
+        if count > 0:
+            canvas.message_requested.emit(
+                t("Exposed {n} port(s) as Group Output").format(n=count), "info"
+            )
+    elif chosen is rename_act:
         new_name, ok = QInputDialog.getText(
             canvas, t("Rename port"), t("Port name:"), text=port.name
         )
@@ -919,6 +949,57 @@ def show_boundary_port_menu(
         boundary.remove_exposed_port(port)
         canvas._update_node_wires(boundary)
         canvas._graph_mutated("port_remove")
+
+
+def expose_selected_as_group_outputs(
+    canvas, preferred_port: Port | None = None
+) -> int:
+    """Expose one output port per selected inner node onto GroupOutputNodeItem."""
+    if not getattr(canvas, "_group_stack", None):
+        return 0
+    out_item = _find_boundary(canvas, GROUP_OUTPUT_ID)
+    if out_item is None:
+        return 0
+    selected = sorted(
+        (
+            n
+            for n in canvas.selected_nodes()
+            if not isinstance(n, _GroupBoundaryItem) and n.outputs()
+        ),
+        key=lambda n: (n.pos().y(), n.pos().x()),
+    )
+    if not selected:
+        return 0
+
+    already_exposed = {
+        conn.source
+        for conn in canvas._connections
+        if conn.target is not None and conn.target.node is out_item
+    }
+    ports_to_wire: list[Port] = []
+    start_idx = len(out_item._ports_meta)
+    for node in selected:
+        if preferred_port is not None and node is preferred_port.node:
+            out_port = preferred_port
+        else:
+            out_port = node.outputs()[0]
+        if out_port in already_exposed:
+            continue
+        out_item._ports_meta.append({
+            "port_type": out_port.port_type_id,
+            "name": _exposed_output_name(out_port),
+        })
+        ports_to_wire.append(out_port)
+    if not ports_to_wire:
+        return 0
+
+    _rebuild_boundary_preserving_wires(canvas, out_item)
+    new_inputs = out_item.inputs()[start_idx : start_idx + len(ports_to_wire)]
+    connected = 0
+    for src_port, dst_port in zip(ports_to_wire, new_inputs, strict=False):
+        canvas._create_connection(src_port, dst_port)
+        connected += 1
+    return connected
 
 
 def expose_inner_port(canvas, port: Port) -> None:

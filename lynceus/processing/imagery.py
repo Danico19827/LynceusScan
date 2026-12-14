@@ -24,8 +24,10 @@ import urllib.request
 import warnings
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -347,6 +349,7 @@ def detect_rgb_composites(
     b = bmap.get("blue")
     nir = bmap.get("nir")
     swir16 = bmap.get("swir16")
+    swir22 = bmap.get("swir22")
 
     def _valid_triplet(*vals: int | None) -> bool:
         return all(v is not None and 1 <= int(v) <= count for v in vals)
@@ -361,11 +364,31 @@ def detect_rgb_composites(
     ]
     if _valid_triplet(nir, r, g):
         options.append(
-            ("false_color", "False Color (NIR-R-G)", (int(nir), int(r), int(g)))
+            ("false_color", "False Color Vegetation (NIR-R-G)", (int(nir), int(r), int(g)))
+        )
+    if _valid_triplet(swir22, swir16, r):
+        options.append(
+            ("active_fire", "Active Fire & Urban (SWIR2-SWIR1-R)", (int(swir22), int(swir16), int(r)))
+        )
+    if _valid_triplet(swir22, swir16, nir):
+        options.append(
+            ("smoke_penetration", "Smoke Penetration (SWIR2-SWIR1-NIR)", (int(swir22), int(swir16), int(nir)))
+        )
+    if _valid_triplet(swir16, nir, b):
+        options.append(
+            ("agriculture", "Agriculture (SWIR1-NIR-B)", (int(swir16), int(nir), int(b)))
+        )
+    if _valid_triplet(swir22, swir16, b):
+        options.append(
+            ("geology", "Geology & Minerals (SWIR2-SWIR1-B)", (int(swir22), int(swir16), int(b)))
+        )
+    if _valid_triplet(nir, swir16, r):
+        options.append(
+            ("land_water", "Land / Water (NIR-SWIR1-R)", (int(nir), int(swir16), int(r)))
         )
     if _valid_triplet(swir16, nir, r):
         options.append(
-            ("swir", "SWIR Composite", (int(swir16), int(nir), int(r)))
+            ("swir", "SWIR Composite (SWIR1-NIR-R)", (int(swir16), int(nir), int(r)))
         )
     options.append(("single_band", "Single Band (Band 1)", None))
     return options
@@ -1197,6 +1220,7 @@ def _reproject_geoms(geoms: list, src_crs_in, dst_crs_str: str) -> list:
     """Reproject polygonal geometries to ``dst_crs_str`` cleanly (worker-only)."""
     if not geoms or src_crs_in is None:
         return list(geoms)
+    import numpy as np
     import pyproj
     import shapely
     from shapely.ops import transform as shapely_transform
@@ -1207,15 +1231,84 @@ def _reproject_geoms(geoms: list, src_crs_in, dst_crs_str: str) -> list:
         return list(geoms)
 
     tr = pyproj.Transformer.from_crs(src_crs, dst_crs, always_xy=True)
+    is_merc = dst_crs.to_epsg() == 3857
     reprojected: list = []
     for geom in geoms:
         tg = shapely_transform(tr.transform, geom)
         if tg is None or tg.is_empty:
             continue
+        if not np.isfinite(shapely.get_coordinates(tg)).all():
+            if is_merc and src_crs.to_epsg() == 4326:
+                clipped = geom.intersection(shapely.box(-180.0, -85.0, 180.0, 85.0))
+                if clipped is None or clipped.is_empty:
+                    continue
+                tg = shapely_transform(tr.transform, clipped)
+            if tg is None or tg.is_empty or not np.isfinite(shapely.get_coordinates(tg)).all():
+                continue
         if not tg.is_valid:
             tg = shapely.make_valid(tg)
         reprojected.extend(_extract_clip_polygons([tg]))
     return reprojected
+
+
+def _resolve_aoi_raster_path(ctx: dict) -> str:
+    """Return the wired AOI raster path if present, else empty string."""
+    in0_raw = str(ctx.get("in0_path") or "").strip()
+    in0_type = str(ctx.get("in0_type") or "").strip().lower()
+    vector_raw = str(ctx.get("vector_path") or "").strip()
+    raster_raw = str(
+        ctx.get("raster_path")
+        or ctx.get("imagery_path")
+        or ctx.get("in1_path")
+        or ""
+    ).strip()
+    if in0_raw and not vector_raw and not raster_raw:
+        if in0_type in ("raster", "imagery") or Path(in0_raw).suffix.lower() in {
+            ".tif",
+            ".tiff",
+            ".vrt",
+            ".jp2",
+        }:
+            return in0_raw
+    return raster_raw
+
+
+def _raster_aoi_coverage_mask(
+    raster_path: str,
+    dst_transform,
+    dst_shape: tuple[int, int],
+    dst_crs: str,
+    min_cov_pct: float,
+) -> np.ndarray | None:
+    """Return a uint8 mask (1 where valid-pixel fraction >= min_cov_pct/100)."""
+    from rasterio.enums import Resampling
+    from rasterio.warp import reproject
+
+    if min_cov_pct <= 0.0 or not raster_path or not Path(raster_path).is_file():
+        return None
+    open_kw: dict = {}
+    with rasterio.open(raster_path) as probe:
+        if probe.overviews(1):
+            open_kw["OVERVIEW_LEVEL"] = "NONE"
+    with rasterio.open(raster_path, **open_kw) as src:
+        if src.crs is None:
+            return None
+        b1 = src.read(1)
+        valid = np.isfinite(b1)
+        if src.nodata is not None and math.isfinite(float(src.nodata)):
+            valid &= b1 != float(src.nodata)
+        cov = np.zeros(dst_shape, dtype=np.float32)
+        reproject(
+            valid.astype(np.float32),
+            cov,
+            src_transform=src.transform,
+            src_crs=src.crs,
+            dst_transform=dst_transform,
+            dst_crs=dst_crs,
+            resampling=Resampling.average,
+        )
+    thresh = min(1.0, max(0.0, float(min_cov_pct) / 100.0))
+    return (cov >= thresh).astype(np.uint8)
 
 
 def _resolve_stac_aoi(
@@ -1270,11 +1363,21 @@ def _resolve_stac_aoi(
             bbox = [float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))]
         else:
             bbox = [float(v) for v in bounds_4]
-        chosen_crs = target_crs or (
-            src_crs.to_string()
-            if src_crs.is_projected
-            else _utm_crs_from_lonlat(0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3]))
-        )
+        if target_crs:
+            chosen_crs = target_crs
+        elif src_crs.is_projected:
+            chosen_crs = src_crs.to_string()
+        elif (bbox[2] - bbox[0]) > 12.0 or bbox[1] <= -80.0 or bbox[3] >= 84.0:
+            if bbox[3] <= -60.0:
+                chosen_crs = "EPSG:3031"
+            elif bbox[1] >= 60.0:
+                chosen_crs = "EPSG:3413"
+            else:
+                chosen_crs = "EPSG:3857"
+        else:
+            chosen_crs = _utm_crs_from_lonlat(
+                0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3])
+            )
         dst_crs = pyproj.CRS.from_user_input(chosen_crs)
         native_bounds = (
             [float(v) for v in bounds_4] if src_crs == dst_crs else None
@@ -1287,11 +1390,23 @@ def _resolve_stac_aoi(
         gdf = gdf.loc[valid]
         if gdf.empty:
             raise RuntimeError("Fetch Satellite Imagery: wired AOI Vector has no valid features")
+        if not np.isfinite(shapely.get_coordinates(gdf.geometry)).all():
+            raise RuntimeError(
+                "AOI Vector contains non-finite (NaN/Inf) coordinates. "
+                "Re-save the vector with Target CRS = EPSG:4326 or a CRS covering its extent."
+            )
         bbox, chosen_crs, native_bounds = _transform_bounds(gdf.total_bounds, gdf.crs)
         polys = _extract_clip_polygons(list(gdf.geometry.tolist()))
         clip_geoms: list = []
         if polys:
             clip_geoms = _reproject_geoms(polys, gdf.crs or "EPSG:4326", chosen_crs)
+            if clip_geoms and not all(
+                np.isfinite(shapely.get_coordinates(g)).all() for g in clip_geoms
+            ):
+                raise RuntimeError(
+                    f"AOI Vector reprojection to {chosen_crs} produced non-finite (NaN/Inf) coordinates. "
+                    "Set Target CRS to EPSG:4326 or EPSG:3857 for wide-extent vectors."
+                )
             if clip_geoms and native_bounds is None:
                 native_bounds = [
                     float(v) for v in shapely.unary_union(clip_geoms).bounds
@@ -1299,11 +1414,57 @@ def _resolve_stac_aoi(
         return bbox, chosen_crs, native_bounds, (clip_geoms or None)
 
     if raster_raw and Path(raster_raw).is_file():
-        with rasterio.open(raster_raw) as ds:
+        from rasterio.enums import Resampling
+        from rasterio.features import shapes as raster_shapes
+        from shapely.geometry import shape as shapely_shape
+
+        open_kw: dict = {}
+        with rasterio.open(raster_raw) as probe:
+            if probe.overviews(1):
+                open_kw["OVERVIEW_LEVEL"] = "NONE"
+
+        with rasterio.open(raster_raw, **open_kw) as ds:
             b = ds.bounds
-            bbox, chosen_crs, native_bounds = _transform_bounds(
-                (b.left, b.bottom, b.right, b.top), ds.crs
+            max_dim = 1024
+            scale = max(ds.width / max_dim, ds.height / max_dim, 1.0)
+            ov_w = max(1, int(round(ds.width / scale)))
+            ov_h = max(1, int(round(ds.height / scale)))
+            ov_tr = ds.transform * ds.transform.scale(ds.width / ov_w, ds.height / ov_h)
+            valid_mask = (
+                ds.read_masks(1, out_shape=(ov_h, ov_w), resampling=Resampling.nearest) > 0
             )
+            band1 = ds.read(1, out_shape=(ov_h, ov_w), resampling=Resampling.nearest)
+            valid_mask &= np.isfinite(band1)
+            if ds.nodata is not None and math.isfinite(float(ds.nodata)):
+                valid_mask &= band1 != float(ds.nodata)
+            if not valid_mask.any():
+                raise RuntimeError(
+                    "Fetch Satellite Imagery: wired AOI Raster has no valid (non-NoData) pixels"
+                )
+            clip_geoms: list = []
+            bounds_4 = (b.left, b.bottom, b.right, b.top)
+            if not valid_mask.all():
+                raw_polys = [
+                    shapely_shape(geom_dict)
+                    for geom_dict, val in raster_shapes(
+                        valid_mask.astype("uint8"), mask=valid_mask, transform=ov_tr
+                    )
+                    if int(val) == 1
+                ]
+                polys = _extract_clip_polygons(raw_polys)
+                if polys:
+                    union_src = shapely.unary_union(polys)
+                    if not union_src.is_empty:
+                        bounds_4 = tuple(float(v) for v in union_src.bounds)
+                bbox, chosen_crs, native_bounds = _transform_bounds(bounds_4, ds.crs)
+                if polys:
+                    clip_geoms = _reproject_geoms(polys, ds.crs or "EPSG:4326", chosen_crs)
+                    if clip_geoms and native_bounds is None:
+                        native_bounds = [
+                            float(v) for v in shapely.unary_union(clip_geoms).bounds
+                        ]
+                return bbox, chosen_crs, native_bounds, (clip_geoms or None)
+            bbox, chosen_crs, native_bounds = _transform_bounds(bounds_4, ds.crs)
             return bbox, chosen_crs, native_bounds, None
 
     if not aoi_text:
@@ -1661,7 +1822,7 @@ def _write_stac_outputs_atomic(
             out_dtype,
             metadata=metadata,
             blocksize=512,
-            zlevel=6,
+            zlevel=1,
         ) as dst:
             dst.scales = tuple(band_scales)
             dst.offsets = tuple(band_offsets)
@@ -1709,7 +1870,7 @@ def _write_stac_outputs_atomic(
                 # Overlap remote COG reads of upcoming blocks with quantization/disk writes.
                 from collections import deque
 
-                prefetch_n = min(6, len(block_coords))
+                prefetch_n = min(8, len(block_coords))
                 with ThreadPoolExecutor(max_workers=prefetch_n) as prefetch_exec:
                     pending = deque()
                     idx_next = 0
@@ -1958,6 +2119,49 @@ def _feature_footprint_wgs84(feat: dict):
     return None
 
 
+def _resolve_stac_date_range(
+    raw_start: str,
+    raw_end: str,
+    *,
+    today: date | None = None,
+    lookback_days: int = 90,
+) -> tuple[str, str, bool]:
+    """Resolve explicit or blank STAC date bounds into ``(start, end, auto_start)``."""
+    ref_today = today or datetime.now(UTC).date()
+    s = str(raw_start or "").strip()
+    e = str(raw_end or "").strip()
+    auto_start = not s
+    if not e:
+        end_str = ref_today.isoformat()
+        end_d = ref_today
+    else:
+        end_str = e
+        try:
+            end_d = date.fromisoformat(e[:10])
+        except ValueError:
+            end_d = ref_today
+    start_str = (
+        s if s else (end_d - timedelta(days=max(1, int(lookback_days)))).isoformat()
+    )
+    return start_str, end_str, auto_start
+
+
+def _feature_datetime_epoch(dt_str: str) -> float:
+    """Parse an ISO-8601 STAC datetime into a POSIX timestamp (0.0 on failure)."""
+    s = str(dt_str or "").strip()
+    if not s:
+        return 0.0
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
 def _stac_search_features(
     stac_url: str,
     *,
@@ -1969,6 +2173,7 @@ def _stac_search_features(
     aoi_geom_wgs84,
     max_pages: int | None = None,
     page_limit: int = 200,
+    sort_newest: bool = False,
 ) -> list[dict]:
     """Query a STAC `/search` endpoint with server-side cloud filter and pagination."""
     import shapely
@@ -1992,13 +2197,31 @@ def _stac_search_features(
         search_body["datetime"] = f"{date_start}T00:00:00Z/{date_end}T23:59:59Z"
         if collection != "sentinel-1-rtc":
             search_body["query"] = {"eo:cloud_cover": {"lte": max_cloud}}
+        if sort_newest:
+            search_body["sortby"] = [
+                {"field": "properties.datetime", "direction": "desc"}
+            ]
 
     try:
         resp = _stac_http_json(search_url, payload=search_body)
     except RuntimeError as exc:
-        if "query" in search_body and "HTTP 400" in str(exc):
-            search_body = {k: v for k, v in search_body.items() if k != "query"}
-            resp = _stac_http_json(search_url, payload=search_body)
+        if "HTTP 400" in str(exc) and ("sortby" in search_body or "query" in search_body):
+            if "sortby" in search_body:
+                retry_body = {k: v for k, v in search_body.items() if k != "sortby"}
+                try:
+                    resp = _stac_http_json(search_url, payload=retry_body)
+                    search_body = retry_body
+                except RuntimeError as exc2:
+                    if "query" in retry_body and "HTTP 400" in str(exc2):
+                        search_body = {
+                            k: v for k, v in retry_body.items() if k != "query"
+                        }
+                        resp = _stac_http_json(search_url, payload=search_body)
+                    else:
+                        raise
+            else:
+                search_body = {k: v for k, v in search_body.items() if k != "query"}
+                resp = _stac_http_json(search_url, payload=search_body)
         else:
             raise
 
@@ -2118,20 +2341,33 @@ def _select_mosaic_features(
             cc = props.get("eo:cloud_cover")
             cc_val = float(cc) if cc is not None else 0.0
             dt = str(props.get("datetime") or "")
-            fallback.append((cc_val, dt, idx, feat))
-        fallback.sort()
+            ts = _feature_datetime_epoch(dt)
+            key = (
+                (-ts, cc_val, idx)
+                if compositing == "most_recent"
+                else (cc_val, dt, idx)
+            )
+            fallback.append((key, feat))
+        fallback.sort(key=lambda item: item[0])
         cap = (
             1
-            if (compositing == "least_cloudy" or collection == "cop-dem-glo-30")
+            if (
+                compositing in ("most_recent", "least_cloudy")
+                or collection == "cop-dem-glo-30"
+            )
             else max(1, int(max_scenes))
         )
-        return [entry[3] for entry in fallback[:cap]]
+        return [entry[1] for entry in fallback[:cap]]
 
     total_area = max(float(aoi_geom_wgs84.area), 1e-12)
-    num_layers = (
-        1
-        if (compositing == "least_cloudy" or collection == "cop-dem-glo-30")
-        else max(1, int(max_scenes))
+    single_layer = (
+        compositing in ("most_recent", "least_cloudy")
+        or collection == "cop-dem-glo-30"
+    )
+    num_layers = 1 if single_layer else max(1, int(max_scenes))
+    newest_ts = max(
+        (_feature_datetime_epoch(cand[4]) for cand in candidates),
+        default=0.0,
     )
 
     used_idxs: set[int] = set()
@@ -2159,11 +2395,22 @@ def _select_mosaic_features(
                     continue
                 if layer_added > 0 and (gain / total_area) < 0.0002:
                     continue
-                cloud_q = (
-                    max(0.05, 1.0 - min(max(cc_val, 0.0), 100.0) / 100.0) ** 2
-                )
-                score = gain * cloud_q
-                cand_key = (-round(score, 12), cc_val, dt, idx)
+                if compositing == "most_recent":
+                    dt_ts = _feature_datetime_epoch(dt)
+                    age_days = (
+                        max(0.0, (newest_ts - dt_ts) / 86400.0)
+                        if (newest_ts > 0.0 and dt_ts > 0.0)
+                        else 3650.0
+                    )
+                    recency_q = 0.5 ** (age_days / 10.0)
+                    score = gain * recency_q
+                    cand_key = (-round(score, 12), -dt_ts, cc_val, idx)
+                else:
+                    cloud_q = (
+                        max(0.05, 1.0 - min(max(cc_val, 0.0), 100.0) / 100.0) ** 2
+                    )
+                    score = gain * cloud_q
+                    cand_key = (-round(score, 12), cc_val, dt, idx)
                 if best_key is None or cand_key < best_key:
                     best_key = cand_key
                     best_cand = cand
@@ -2178,7 +2425,11 @@ def _select_mosaic_features(
         if layer_added == 0:
             break
 
-    if compositing == "least_cloudy":
+    if compositing == "most_recent":
+        chosen.sort(
+            key=lambda item: (-_feature_datetime_epoch(item[4]), item[3], item[0])
+        )
+    elif compositing == "least_cloudy":
         chosen.sort(key=lambda item: (item[3], item[4], item[0]))
     return [item[1] for item in chosen]
 
@@ -2200,7 +2451,8 @@ class _ThreadLocalCogPool:
         out_transform: Affine,
         width: int,
         height: int,
-        max_handles_per_thread: int = 48,
+        max_handles_per_thread: int = 16,
+        sas_refresher: Callable[[], str] | None = None,
     ) -> None:
         self._gdal_env = dict(gdal_env)
         self._res_m = float(res_m)
@@ -2208,11 +2460,59 @@ class _ThreadLocalCogPool:
         self._out_transform = out_transform
         self._width = int(width)
         self._height = int(height)
-        self._max_total = max(64, int(max_handles_per_thread) * 6)
+        self._max_per_thread = max(4, int(max_handles_per_thread))
         self._lock = threading.Lock()
-        self._free: dict[tuple[str, bool], list[tuple[object, object, object]]] = {}
+        self._local = threading.local()
         self._ovr_cache: dict[str, int | None] = {}
-        self._all_handles: list[tuple[object, object]] = []
+        self._all_handles: set[tuple[object, object]] = set()
+        self._sas_refresher = sas_refresher
+        self._sas_token: str = ""
+        self._sas_refreshed_at: float = 0.0
+
+    def _thread_cache(self) -> OrderedDict[tuple[str, bool], tuple[object, object, object]]:
+        cache = getattr(self._local, "cache", None)
+        if cache is None:
+            cache = OrderedDict()
+            self._local.cache = cache
+        return cache
+
+    def _close_entry(self, entry: tuple[object, object, object]) -> None:
+        src, vrt, _nd = entry
+        with self._lock:
+            self._all_handles.discard((vrt, src))
+        try:
+            vrt.close()
+        except Exception:
+            pass
+        try:
+            src.close()
+        except Exception:
+            pass
+
+    def _active_uri(self, uri: str) -> str:
+        with self._lock:
+            token = self._sas_token
+        if not token or "?" not in uri:
+            return uri
+        base = uri.split("?", 1)[0]
+        return f"{base}?{token.lstrip('?')}"
+
+    def _maybe_refresh_sas(self) -> None:
+        if self._sas_refresher is None:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if now - self._sas_refreshed_at < 60.0:
+                return
+            self._sas_refreshed_at = now
+        try:
+            fresh = self._sas_refresher()
+            if fresh:
+                with self._lock:
+                    self._sas_token = fresh
+                logger.info("[Fetch Satellite] Refreshed Planetary Computer SAS token mid-download")
+        except Exception as exc:
+            logger.warning("[Fetch Satellite] SAS token refresh failed: %s", exc)
 
     def _open_for_res(self, uri: str):
         with self._lock:
@@ -2253,14 +2553,22 @@ class _ThreadLocalCogPool:
             return rasterio.open(uri, overview_level=best_lvl)
         return src
 
-    def _checkout(self, uri: str, is_qa: bool) -> tuple[object, object, object]:
-        key = (uri, bool(is_qa))
-        with self._lock:
-            bucket = self._free.get(key)
-            if bucket:
-                return bucket.pop()
+    def _checkout(
+        self, uri: str, is_qa: bool, *, force_fresh: bool = False
+    ) -> tuple[object, object, object]:
+        eff_uri = self._active_uri(uri)
+        key = (eff_uri, bool(is_qa))
+        cache = self._thread_cache()
+        if force_fresh:
+            stale = cache.pop(key, None)
+            if stale is not None:
+                self._close_entry(stale)
+        else:
+            existing = cache.pop(key, None)
+            if existing is not None:
+                return existing
 
-        src = self._open_for_res(uri)
+        src = self._open_for_res(eff_uri)
         try:
             vrt = WarpedVRT(
                 src,
@@ -2282,30 +2590,22 @@ class _ThreadLocalCogPool:
 
         entry = (src, vrt, src.nodata)
         with self._lock:
-            self._all_handles.append((vrt, src))
+            self._all_handles.add((vrt, src))
         return entry
 
     def _checkin(
         self, uri: str, is_qa: bool, entry: tuple[object, object, object]
     ) -> None:
-        key = (uri, bool(is_qa))
-        evict: tuple[object, object, object] | None = None
-        with self._lock:
-            bucket = self._free.setdefault(key, [])
-            if len(self._all_handles) > self._max_total and bucket:
-                evict = entry
-            else:
-                bucket.append(entry)
-        if evict is not None:
-            ev_src, ev_vrt, _ev_nd = evict
-            try:
-                ev_vrt.close()
-            except Exception:
-                pass
-            try:
-                ev_src.close()
-            except Exception:
-                pass
+        eff_uri = self._active_uri(uri)
+        key = (eff_uri, bool(is_qa))
+        cache = self._thread_cache()
+        old = cache.pop(key, None)
+        if old is not None and old is not entry:
+            self._close_entry(old)
+        cache[key] = entry
+        while len(cache) > self._max_per_thread:
+            _ev_key, ev_entry = cache.popitem(last=False)
+            self._close_entry(ev_entry)
 
     def get(self, uri: str, is_qa: bool):
         entry = self._checkout(uri, is_qa)
@@ -2315,36 +2615,49 @@ class _ThreadLocalCogPool:
     def read_window(
         self, uri: str, is_qa: bool, sub_win: Window
     ) -> tuple[np.ndarray, object]:
-        def _do():
-            with rasterio.Env(**self._gdal_env):
-                entry = self._checkout(uri, is_qa)
-                ok = False
-                try:
-                    _src, vrt, raw_nd = entry
-                    arr = vrt.read(1, window=sub_win).astype(np.float32, copy=False)
-                    ok = True
-                    return arr, raw_nd
-                finally:
-                    if ok:
-                        self._checkin(uri, is_qa, entry)
-                    else:
-                        bad_src, bad_vrt, _ = entry
-                        try:
-                            bad_vrt.close()
-                        except Exception:
-                            pass
-                        try:
-                            bad_src.close()
-                        except Exception:
-                            pass
+        attempt_box = [0]
 
-        return _run_with_backoff(_do)
+        def _do():
+            attempt = attempt_box[0]
+            attempt_box[0] += 1
+            if attempt > 0:
+                self._maybe_refresh_sas()
+            entry = self._checkout(uri, is_qa, force_fresh=(attempt > 0))
+            ok = False
+            try:
+                _src, vrt, raw_nd = entry
+                arr = vrt.read(1, window=sub_win).astype(np.float32, copy=False)
+                ok = True
+                return arr, raw_nd
+            except Exception as exc:
+                if attempt < 5:
+                    logger.warning(
+                        "[Fetch Satellite] COG read attempt %d failed (%s); retrying fresh handle",
+                        attempt + 1,
+                        exc,
+                    )
+                raise
+            finally:
+                if ok:
+                    self._checkin(uri, is_qa, entry)
+                else:
+                    self._close_entry(entry)
+
+        try:
+            return _run_with_backoff(_do, retries=5, base_delay=1.0)
+        except Exception as exc:
+            low = str(exc).lower()
+            if any(k in low for k in ("read failed", "vsicurl", "timeout", "timed out", "curl", "connection")):
+                raise RuntimeError(
+                    "Remote satellite server read failed after retries (transient network/server timeout). "
+                    "Re-running usually succeeds; for very large areas, try a coarser Target pixel size (e.g. 30 m) or HLS 30 m."
+                ) from exc
+            raise
 
     def close_all(self) -> None:
         with self._lock:
             handles = list(self._all_handles)
             self._all_handles.clear()
-            self._free.clear()
         for vrt, src in handles:
             try:
                 vrt.close()
@@ -2385,24 +2698,21 @@ def fetch_stac_imagery(ctx: dict, *, out_path: Path, metadata: dict | None = Non
     width, height, out_transform, target_crs = _compute_target_grid_from_wgs84_bbox(
         bbox_wgs84, target_crs, res_m, native_bounds
     )
-    max_mp = float(ctx.get("max_megapixels", 2000.0) or 2000.0)
-    req_mp = (width * height) / 1_000_000.0
-    if req_mp > max_mp:
-        raise RuntimeError(
-            f"Fetch Satellite Imagery: requested AOI grid ({width}x{height} = {req_mp:.2f} MP) "
-            f"exceeds max_megapixels limit ({max_mp:.2f} MP). Shrink the AOI, coarsen resolution_m, or raise max_megapixels."
-        )
 
-    date_start = str(ctx.get("date_start", "2025-01-01") or "2025-01-01").strip()
-    date_end = str(ctx.get("date_end", "2025-12-31") or "2025-12-31").strip()
+    raw_start = str(ctx.get("date_start") or "").strip()
+    raw_end = str(ctx.get("date_end") or "").strip()
+    date_start, date_end, auto_start = _resolve_stac_date_range(raw_start, raw_end)
     max_cloud = float(ctx.get("max_cloud_cover", 20.0) if ctx.get("max_cloud_cover") is not None else 20.0)
-    compositing = str(ctx.get("compositing", "least_cloudy") or "least_cloudy").strip().lower()
-    if compositing not in ("least_cloudy", "median_composite"):
+    compositing = str(ctx.get("compositing", "most_recent") or "most_recent").strip().lower()
+    if compositing not in ("most_recent", "least_cloudy", "median_composite"):
         raise RuntimeError(f"Fetch Satellite Imagery: unsupported compositing {compositing!r}")
     max_scenes = max(1, int(ctx.get("max_scenes", 5) or 5))
     band_preset = str(ctx.get("band_preset", "rgb_nir") or "rgb_nir").strip().lower()
     calibrate = bool(ctx.get("calibrate_reflectance", True))
     clip_to_aoi = bool(ctx.get("clip_to_aoi", True))
+    min_cov_pct = float(ctx.get("min_aoi_coverage_pct", 0.0) or 0.0)
+    min_cov_pct = max(0.0, min(100.0, min_cov_pct))
+    aoi_raster_path = _resolve_aoi_raster_path(ctx) if clip_to_aoi else ""
     sharpen_20m = bool(ctx.get("sharpen_20m", True))
     use_cache = bool(ctx.get("use_cache", True))
     quantize_uint16 = collection not in ("cop-dem-glo-30", "sentinel-1-rtc")
@@ -2436,6 +2746,7 @@ def fetch_stac_imagery(ctx: dict, *, out_path: Path, metadata: dict | None = Non
         "quantize_uint16": quantize_uint16,
         "clip_to_aoi": bool(active_clip_geoms is not None),
         "clip_geom_hash": clip_geom_hash,
+        "min_aoi_coverage_pct": round(min_cov_pct, 2),
         "sharpen_20m": bool(
             sharpen_20m and collection == "sentinel-2-l2a" and res_m < 20.0
         ),
@@ -2465,6 +2776,7 @@ def fetch_stac_imagery(ctx: dict, *, out_path: Path, metadata: dict | None = Non
             "cache_hit": True,
             "stac_items": str(out_path.with_name("stac_items.json")),
             "scenes_used": scenes_used,
+            "acquired_date": str(cached_meta.get("date") or ""),
             "clipped_to_aoi": bool(
                 cached_meta.get("clipped_to_aoi", active_clip_geoms is not None)
             ),
@@ -2504,6 +2816,7 @@ def fetch_stac_imagery(ctx: dict, *, out_path: Path, metadata: dict | None = Non
     if aoi_geom_wgs84 is None:
         aoi_geom_wgs84 = shapely.box(*bbox_wgs84)
 
+    sort_newest = compositing == "most_recent"
     features = _stac_search_features(
         stac_url,
         collection=collection,
@@ -2512,11 +2825,34 @@ def fetch_stac_imagery(ctx: dict, *, out_path: Path, metadata: dict | None = Non
         date_end=date_end,
         max_cloud=max_cloud,
         aoi_geom_wgs84=aoi_geom_wgs84,
+        sort_newest=sort_newest,
     )
+    if not features and auto_start and collection != "cop-dem-glo-30":
+        wide_start, wide_end, _ = _resolve_stac_date_range(
+            "", raw_end, lookback_days=365
+        )
+        if wide_start != date_start:
+            date_start, date_end = wide_start, wide_end
+            features = _stac_search_features(
+                stac_url,
+                collection=collection,
+                bbox_wgs84=bbox_wgs84,
+                date_start=date_start,
+                date_end=date_end,
+                max_cloud=max_cloud,
+                aoi_geom_wgs84=aoi_geom_wgs84,
+                sort_newest=sort_newest,
+            )
     if not features:
+        if date_start == date_end:
+            raise RuntimeError(
+                f"No {collection} satellite pass found on {date_start} (cloud <= {max_cloud:g}%). "
+                "Satellites revisit every ~5-16 days — widen the date range by ±5 days or raise "
+                "Max cloud cover (60-80% for smoky or cloudy scenes)."
+            )
         raise RuntimeError(
-            f"Fetch Satellite Imagery: no scenes matched {collection} for bbox={bbox_wgs84} "
-            f"between {date_start} and {date_end} with cloud <= {max_cloud}%"
+            f"No {collection} scenes found between {date_start} and {date_end} "
+            f"(cloud <= {max_cloud:g}%). Try widening the date range or raising Max cloud cover."
         )
 
     chosen_features = _select_mosaic_features(
@@ -2567,23 +2903,26 @@ def fetch_stac_imagery(ctx: dict, *, out_path: Path, metadata: dict | None = Non
     from rasterio.windows import bounds as window_bounds
     from rasterio.windows import from_bounds as window_from_bounds
 
+    from lynceus.network import gdal_proxy_env
+
     gdal_env: dict[str, object] = {
         "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
         "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": ".tif,.tiff,.ovr",
-        "GDAL_INGESTED_BYTES_AT_OPEN": "524288",
-        "CPL_VSIL_CURL_CHUNK_SIZE": "2097152",
+        "GDAL_INGESTED_BYTES_AT_OPEN": "1048576",
+        "CPL_VSIL_CURL_CHUNK_SIZE": "4194304",
         "VSI_CACHE": "TRUE",
-        "VSI_CACHE_SIZE": "268435456",
-        "GDAL_CACHEMAX": 512 * 1024 * 1024,
+        "VSI_CACHE_SIZE": "67108864",
+        "GDAL_CACHEMAX": 256 * 1024 * 1024,
         "GDAL_NUM_THREADS": "1",
-        "GDAL_HTTP_MULTIRANGE": "YES",
-        "GDAL_HTTP_MULTIPLEX": "YES",
-        "GDAL_HTTP_VERSION": "2TLS",
+        "GDAL_HTTP_MULTIRANGE": "NO",
+        "GDAL_HTTP_MULTIPLEX": "NO",
+        "GDAL_HTTP_VERSION": "1.1",
         "GDAL_HTTP_MERGE_CONSECUTIVE_REQUESTS": "YES",
-        "GDAL_HTTP_TIMEOUT": "30",
-        "GDAL_HTTP_CONNECTTIMEOUT": "15",
-        "GDAL_HTTP_MAX_RETRY": "4",
-        "GDAL_HTTP_RETRY_DELAY": "1",
+        "GDAL_HTTP_TIMEOUT": "60",
+        "GDAL_HTTP_CONNECTTIMEOUT": "20",
+        "GDAL_HTTP_MAX_RETRY": "6",
+        "GDAL_HTTP_RETRY_DELAY": "2",
+        **gdal_proxy_env(),
     }
 
     open_plan: list[tuple[dict, list[tuple[str, float, float, bool, bool, str]]]] = []
@@ -2613,9 +2952,14 @@ def fetch_stac_imagery(ctx: dict, *, out_path: Path, metadata: dict | None = Non
             32,
             int(
                 ctx.get("max_workers")
-                or min(STAC_MAX_WORKERS, max(16, (os.cpu_count() or 4) * 3))
+                or min(STAC_MAX_WORKERS, max(24, (os.cpu_count() or 4) * 3))
             ),
         ),
+    )
+    sas_refresher = (
+        (lambda: _sign_planetary_computer_token(collection))
+        if provider == "planetary_computer"
+        else None
     )
     cog_pool = _ThreadLocalCogPool(
         gdal_env=gdal_env,
@@ -2624,6 +2968,7 @@ def fetch_stac_imagery(ctx: dict, *, out_path: Path, metadata: dict | None = Non
         out_transform=out_transform,
         width=width,
         height=height,
+        sas_refresher=sas_refresher,
     )
 
     logger.info(
@@ -2770,7 +3115,7 @@ def fetch_stac_imagery(ctx: dict, *, out_path: Path, metadata: dict | None = Non
             )
             return res
 
-        with ThreadPoolExecutor(max_workers=workers) as pool_exec:
+        with rasterio.Env(**gdal_env), ThreadPoolExecutor(max_workers=workers) as pool_exec:
             def _active_scenes_for_window(
                 c0: int, r0: int, bw: int, bh: int
             ) -> list[tuple[Window, list[tuple]]]:
@@ -3006,7 +3351,7 @@ def fetch_stac_imagery(ctx: dict, *, out_path: Path, metadata: dict | None = Non
 
             base_reader = (
                 _read_least_cloudy
-                if compositing == "least_cloudy"
+                if compositing in ("most_recent", "least_cloudy")
                 else _read_median_composite
             )
 
@@ -3063,6 +3408,16 @@ def fetch_stac_imagery(ctx: dict, *, out_path: Path, metadata: dict | None = Non
                         dtype=np.uint8,
                         all_touched=False,
                     )
+                    if min_cov_pct > 0.0 and aoi_raster_path:
+                        cov_mask = _raster_aoi_coverage_mask(
+                            aoi_raster_path,
+                            blk_transform,
+                            (bh, bw),
+                            target_crs,
+                            min_cov_pct,
+                        )
+                        if cov_mask is not None:
+                            clip_mask &= cov_mask
                     if not np.any(clip_mask == 1):
                         return None
 
@@ -3155,11 +3510,16 @@ def fetch_stac_imagery(ctx: dict, *, out_path: Path, metadata: dict | None = Non
         timings["write_s"],
     )
 
+    acquired_date = max(
+        (str(it.get("datetime") or "")[:10] for it in items_meta if it.get("datetime")),
+        default="",
+    )
     return {
         "file": str(out_path),
         "cache_hit": False,
         "stac_items": str(out_path.with_name("stac_items.json")),
         "scenes_used": len(chosen_features),
+        "acquired_date": acquired_date,
         "clipped_to_aoi": bool(active_clip_geoms is not None),
         "sharpened_20m": do_sharpen,
         "timings": timings,

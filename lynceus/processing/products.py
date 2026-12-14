@@ -129,7 +129,9 @@ def display_labels(
         common = common_by_base.get(base, "")
         if path and common and path != common:
             rel = os.path.relpath(path, common)
-            if base != Path(path).name:
+            if rel in ("", "."):
+                labels.append(f"{base} — {iid}")
+            elif base != Path(path).name:
                 parent_str = str(Path(rel).parent)
                 rel_dir = "" if parent_str in ("", ".") else parent_str
                 labels.append(f"{base} ({rel_dir})" if rel_dir else f"{base} — {iid}")
@@ -250,14 +252,17 @@ def viewer_for_path(path: str) -> str | None:
 
 
 def _resolve_product_display_name(
-    path_obj: Path, payload: dict | None = None
+    path_obj: Path,
+    payload: dict | None = None,
+    custom_label: str = "",
 ) -> str:
     """Resolve human-readable product name, enriching spectral indices with their index code."""
+    base_name = path_obj.name
     if isinstance(payload, dict):
         explicit = str(payload.get("display_name") or "").strip()
         if explicit:
-            return explicit
-    if path_obj.name.lower() == "vegetation_index.tif":
+            base_name = explicit
+    if base_name == path_obj.name and path_obj.name.lower() == "vegetation_index.tif":
         idx_code = ""
         if isinstance(payload, dict):
             idx_code = str(payload.get("index") or "").strip()
@@ -282,8 +287,10 @@ def _resolve_product_display_name(
             except Exception:
                 pass
         if idx_code:
-            return f"{idx_code.upper()} · {path_obj.name}"
-    return path_obj.name
+            base_name = f"{idx_code.upper()} (Spectral Index)"
+    if custom_label and custom_label.lower() not in base_name.lower():
+        return f"{custom_label} · {base_name}"
+    return base_name
 
 
 def product_for_path(path: str | None, node_name: str) -> OutputProduct | None:
@@ -532,11 +539,12 @@ def flatten_outputs(
             viewer = viewer_for_path(value)
             if viewer is None:
                 continue
+            c_label = str((custom_labels or {}).get(iid) or "").strip()
             products.append(
                 OutputProduct(
                     iid=iid,
                     node_name=node_name,
-                    name=_resolve_product_display_name(path_obj, payload),
+                    name=_resolve_product_display_name(path_obj, payload, custom_label=c_label),
                     viewer=viewer,
                     path=value,
                     size=_file_size(value),

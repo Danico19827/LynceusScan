@@ -752,7 +752,7 @@ class MemoryResilienceTests(unittest.TestCase):
         )
         dtm_caps = effective_node_caps("lynceus.nodes.lidar.terrain.generate_dtm", {})
         dsm_caps = effective_node_caps("lynceus.nodes.lidar.terrain.generate_dsm", {})
-        self.assertEqual(csf_caps.get("tile_weight_factor"), 0.75)
+        self.assertEqual(csf_caps.get("tile_weight_factor"), 2.2)
         self.assertEqual(dtm_caps.get("tile_weight_factor"), 0.25)
         self.assertEqual(dsm_caps.get("tile_weight_factor"), 0.25)
 
@@ -774,7 +774,7 @@ class MemoryResilienceTests(unittest.TestCase):
             modules={"C": "lynceus.nodes.lidar.terrain.classify_ground"},
             configs={"C": {"strategy": "csf"}},
         )
-        self.assertEqual(dag[0].tile_f, 0.75)
+        self.assertEqual(dag[0].tile_f, 2.2)
 
     def test_critical_path_prioritizes_upstream_chain_and_ready_barriers(self) -> None:
         from lynceus.processing.steps import Task

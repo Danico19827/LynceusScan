@@ -6,8 +6,8 @@
     {
       "iid": "45794873",
       "id": "lynceus.nodes.lidar.terrain.classify_ground",
-      "x": -80.0,
-      "y": 180.0,
+      "x": 380.0,
+      "y": 220.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -18,8 +18,8 @@
     {
       "iid": "2b2c7799",
       "id": "lynceus.nodes.lidar.terrain.generate_chm",
-      "x": 480.0,
-      "y": -20.0,
+      "x": 1300.0,
+      "y": 220.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -30,8 +30,8 @@
     {
       "iid": "52e300af",
       "id": "lynceus.nodes.lidar.terrain.generate_dtm",
-      "x": 200.0,
-      "y": -120.0,
+      "x": 840.0,
+      "y": 160.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -43,8 +43,8 @@
     {
       "iid": "0930636f",
       "id": "lynceus.nodes.lidar.terrain.generate_dsm",
-      "x": 200.0,
-      "y": -20.0,
+      "x": 840.0,
+      "y": 300.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -56,48 +56,48 @@
     {
       "iid": "5b1a7730",
       "id": "lynceus.nodes.lidar.source.load_las_laz",
-      "x": -340.0,
-      "y": 180.0,
+      "x": 0.0,
+      "y": 200.0,
       "label": "",
       "config": {}
     },
     {
       "iid": "1d0f2b07",
       "id": "forestry.crown_delineation",
-      "x": 1040.0,
-      "y": -20.0,
+      "x": 2200.0,
+      "y": 260.0,
       "label": "",
       "config": {}
     },
     {
       "iid": "58a456ff",
       "id": "forestry.treetops",
-      "x": 760.0,
-      "y": 60.0,
+      "x": 1680.0,
+      "y": 300.0,
       "label": "",
       "config": {}
     },
     {
       "iid": "eddeb904",
       "id": "forestry.height_strata",
-      "x": 760.0,
-      "y": -100.0,
+      "x": 1680.0,
+      "y": 160.0,
       "label": "",
       "config": {}
     },
     {
       "iid": "f4221c26",
       "id": "forestry.canopy_gaps",
-      "x": 760.0,
-      "y": -200.0,
+      "x": 1680.0,
+      "y": 0.0,
       "label": "",
       "config": {}
     },
     {
       "iid": "06afc806",
       "id": "forestry.area_based",
-      "x": 760.0,
-      "y": 160.0,
+      "x": 1680.0,
+      "y": 440.0,
       "label": "",
       "config": {}
     }
@@ -121,7 +121,7 @@
     },
     {
       "src": "52e300af",
-      "src_out": 1,
+      "src_out": 0,
       "dst": "2b2c7799",
       "dst_in": 0,
       "out_type": "raster",
@@ -129,7 +129,7 @@
     },
     {
       "src": "0930636f",
-      "src_out": 1,
+      "src_out": 0,
       "dst": "2b2c7799",
       "dst_in": 1,
       "out_type": "raster",
@@ -195,15 +195,15 @@
       "src": "45794873",
       "src_out": 0,
       "dst": "06afc806",
-      "dst_in": 1,
+      "dst_in": 2,
       "out_type": "point_cloud",
       "in_type": "point_cloud"
     }
   ],
   "view": {
-    "scale": 0.5630841121495327,
-    "cx": 474.1742738589212,
-    "cy": 63.93360995850623
+    "scale": 0.24526112185686655,
+    "cx": 1243.5725552050474,
+    "cy": 273.1782334384858
   },
   "name": "Forest Inventory (LiDAR + Extensions)",
   "template": {

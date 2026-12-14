@@ -50,6 +50,7 @@ _PRESET_FILTERS = {
 
 PROCESSING_SPECS = {
     "barrier_task": "barrier_fetch_osm",
+    "requires_network": True,
     "input_ports": ("data",),
     "output_files": {"vector": "osm_features.gpkg"},
     "output_port": "vector",

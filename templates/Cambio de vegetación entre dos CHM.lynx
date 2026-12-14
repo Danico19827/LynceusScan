@@ -6,32 +6,34 @@
     {
       "iid": "a1b2c3d4",
       "id": "lynceus.nodes.raster.input_raster",
-      "x": -240.0,
-      "y": -160.0,
+      "x": 0.0,
+      "y": 0.0,
       "label": "CHM Before",
       "config": {
         "pipeline": {
-          "style_preset": "chm"
+          "style_preset": "chm",
+          "strategy": "chm"
         }
       }
     },
     {
       "iid": "b2c3d4e5",
       "id": "lynceus.nodes.raster.input_raster",
-      "x": -240.0,
-      "y": 40.0,
+      "x": 0.0,
+      "y": 180.0,
       "label": "CHM After",
       "config": {
         "pipeline": {
-          "style_preset": "chm"
+          "style_preset": "chm",
+          "strategy": "chm"
         }
       }
     },
     {
       "iid": "c3d4e5f6",
       "id": "lynceus.nodes.raster.ops.chm_difference",
-      "x": 160.0,
-      "y": -60.0,
+      "x": 400.0,
+      "y": 120.0,
       "label": "",
       "config": {}
     }
@@ -55,9 +57,9 @@
     }
   ],
   "view": {
-    "scale": 1.0,
-    "cx": -40.0,
-    "cy": -60.0
+    "scale": 0.7885572139303483,
+    "cx": 355.07886435331227,
+    "cy": 154.7129337539432
   },
   "name": "Canopy Change Between Two CHMs",
   "template": {

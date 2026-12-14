@@ -25,8 +25,9 @@ from PySide6.QtCore import (
     QThreadPool,
     QTimer,
     Signal,
+    Slot,
 )
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap, QTransform
+from PySide6.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTransform
 from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -35,6 +36,7 @@ from PySide6.QtWidgets import (
     QGraphicsView,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QPushButton,
     QScrollArea,
@@ -56,10 +58,12 @@ from lynceus.ui.theming import theme_changed
 from lynceus.ui.viewers.base import SNAPSHOT_SCALE, BaseViewer
 from lynceus.ui.viewers.basemap import (
     BASEMAP_PRESETS,
+    basemap_supports_date,
     get_basemap_preset,
     normalize_valid_crs,
     read_layer_crs,
     render_basemap,
+    resolve_basemap_template,
 )
 from lynceus.ui.viewers.raster_2d import Raster2DViewer
 from lynceus.ui.viewers.vector_2d import Vector2DViewer
@@ -123,12 +127,22 @@ def _vector_transform(image: QImage, bounds: tuple[float, float, float, float]) 
 
 
 class _BasemapSignals(QObject):
-    ready = Signal(int, object, object)  # generation, RGBA ndarray, bounds
+    ready = Signal(int, object, object, str)  # generation, RGBA ndarray, bounds, attribution
     failed = Signal(int, str)
 
 
 class _BasemapTask(QRunnable):
-    def __init__(self, generation, preset_id, crs_str, bounds, target_px, cancelled, signals):
+    def __init__(
+        self,
+        generation,
+        preset_id,
+        crs_str,
+        bounds,
+        target_px,
+        cancelled,
+        signals,
+        date_str: str = "",
+    ):
         super().__init__()
         self.generation = generation
         self.preset_id = preset_id
@@ -137,17 +151,20 @@ class _BasemapTask(QRunnable):
         self.target_px = target_px
         self.cancelled = cancelled
         self.signals = signals
+        self.date_str = str(date_str or "").strip()
 
     def run(self) -> None:
         if self.cancelled.is_set():
             return
         try:
+            _url, attr = resolve_basemap_template(self.preset_id, self.date_str)
             res = render_basemap(
                 self.preset_id,
                 self.crs_str,
                 self.bounds,
                 target_px=self.target_px,
                 cancelled=self.cancelled,
+                date_str=self.date_str,
             )
         except Exception as exc:
             if not self.cancelled.is_set():
@@ -163,7 +180,7 @@ class _BasemapTask(QRunnable):
                 self.signals.failed.emit(self.generation, t("Basemap unavailable"))
             else:
                 rgba, bounds = res
-                self.signals.ready.emit(self.generation, rgba, bounds)
+                self.signals.ready.emit(self.generation, rgba, bounds, attr)
         except RuntimeError:
             pass
 
@@ -469,6 +486,18 @@ class _LayerCard(QFrame):
         self._refresh_eye_icon()
         self._title_lbl.setEnabled(self._visible)
 
+    def set_visible_state(self, visible: bool) -> None:
+        self._visible = bool(visible)
+        self._vis_btn.blockSignals(True)
+        self._vis_btn.setChecked(self._visible)
+        self._vis_btn.blockSignals(False)
+        self._sync_eye_icon()
+
+    def matches_filter(self, needle: str) -> bool:
+        if not needle:
+            return True
+        return needle in self._title_lbl.text().lower() or needle in self._kind_lbl.text().lower()
+
     def set_active(self, active: bool) -> None:
         self._active = active
         accent = THEME_COLORS["accent"]
@@ -530,13 +559,18 @@ class Map2DViewer(BaseViewer):
 
         # Basemap state
         self._basemap_id = "none"
+        self._basemap_date = ""
         self._basemap_item = QGraphicsPixmapItem()
         self._basemap_item.setZValue(-1000.0)
         self._basemap_gen = 0
         self._basemap_cancel: threading.Event | None = None
         self._basemap_signals = _BasemapSignals(self)
-        self._basemap_signals.ready.connect(self._on_basemap_ready)
-        self._basemap_signals.failed.connect(self._on_basemap_failed)
+        self._basemap_signals.ready.connect(
+            self._on_basemap_ready, Qt.ConnectionType.QueuedConnection
+        )
+        self._basemap_signals.failed.connect(
+            self._on_basemap_failed, Qt.ConnectionType.QueuedConnection
+        )
         self._basemap_timer = QTimer(self)
         self._basemap_timer.setSingleShot(True)
         self._basemap_timer.setInterval(_BASEMAP_DEBOUNCE_MS)
@@ -553,6 +587,30 @@ class Map2DViewer(BaseViewer):
         top_layout.setContentsMargins(10, 4, 10, 4)
         top_layout.setSpacing(8)
 
+        self._layers_toggle_btn = QToolButton(top_bar)
+        self._layers_toggle_btn.setText(t("Layers"))
+        self._layers_toggle_btn.setCheckable(True)
+        self._layers_toggle_btn.setChecked(True)
+        self._layers_toggle_btn.setFixedHeight(26)
+        self._layers_toggle_btn.setToolTip(t("Show or hide the layers panel"))
+        top_layout.addWidget(self._layers_toggle_btn)
+
+        self._swipe_btn = QToolButton(top_bar)
+        self._swipe_btn.setText(t("Swipe"))
+        self._swipe_btn.setCheckable(True)
+        self._swipe_btn.setFixedHeight(26)
+        self._swipe_btn.setToolTip(t("Compare the top visible layer against the layer underneath"))
+        self._swipe_btn.toggled.connect(self._on_swipe_toggled)
+        top_layout.addWidget(self._swipe_btn)
+
+        self._swipe_slider = QSlider(Qt.Orientation.Horizontal, top_bar)
+        self._swipe_slider.setRange(0, 100)
+        self._swipe_slider.setValue(50)
+        self._swipe_slider.setFixedWidth(96)
+        self._swipe_slider.setVisible(False)
+        self._swipe_slider.valueChanged.connect(lambda _v: self._update_swipe_clip())
+        top_layout.addWidget(self._swipe_slider)
+
         self._fit_all_btn = QPushButton(t("Fit All"), top_bar)
         bind_themed_icon(self._fit_all_btn, _SVG_FIT, "text", 13)
         self._fit_all_btn.setObjectName("viewerSnapshotButton")
@@ -568,6 +626,27 @@ class Map2DViewer(BaseViewer):
         self._basemap_btn.setToolTip(t("Select georeferenced XYZ basemap (Satellite, Streets, Topo...)"))
         self._basemap_btn.clicked.connect(self._open_basemap_menu)
         top_layout.addWidget(self._basemap_btn)
+
+        self._basemap_date_edit = QLineEdit(top_bar)
+        self._basemap_date_edit.setPlaceholderText(t("YYYY-MM-DD (Latest)"))
+        self._basemap_date_edit.setFixedWidth(145)
+        self._basemap_date_edit.setFixedHeight(26)
+        self._basemap_date_edit.setClearButtonEnabled(True)
+        self._basemap_date_edit.setToolTip(
+            t(
+                "Historical satellite date (YYYY-MM-DD or YYYY). "
+                "Blank = latest. Uses Esri Wayback / EOX Sentinel-2 annual."
+            )
+        )
+        self._basemap_date_edit.editingFinished.connect(self._on_basemap_date_changed)
+        self._basemap_date_edit.returnPressed.connect(self._on_basemap_date_changed)
+        self._basemap_date_edit.textChanged.connect(
+            lambda txt: self._on_basemap_date_changed()
+            if not txt.strip() and self._basemap_date
+            else None
+        )
+        self._basemap_date_edit.setVisible(False)
+        top_layout.addWidget(self._basemap_date_edit)
 
         self._basemap_status = QLabel("", top_bar)
         self._basemap_status.setObjectName("panelHint")
@@ -592,9 +671,11 @@ class Map2DViewer(BaseViewer):
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
         splitter.setHandleWidth(4)
 
-        sidebar = QWidget(splitter)
+        self._sidebar = QWidget(splitter)
+        sidebar = self._sidebar
         sidebar.setMinimumWidth(236)
         sidebar.setMaximumWidth(360)
+        self._layers_toggle_btn.toggled.connect(sidebar.setVisible)
         sb_layout = QVBoxLayout(sidebar)
         sb_layout.setContentsMargins(10, 10, 8, 10)
         sb_layout.setSpacing(8)
@@ -618,6 +699,53 @@ class Map2DViewer(BaseViewer):
         self._add_layer_btn.clicked.connect(self._open_add_layer_menu)
         sb_header.addWidget(self._add_layer_btn)
         sb_layout.addLayout(sb_header)
+
+        sb_quick = QHBoxLayout()
+        sb_quick.setContentsMargins(0, 0, 0, 0)
+        sb_quick.setSpacing(4)
+
+        self._show_all_btn = QToolButton(sidebar)
+        bind_themed_icon(self._show_all_btn, _SVG_EYE, "text", 12)
+        self._show_all_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._show_all_btn.setText(t("Show all"))
+        self._show_all_btn.setToolTip(t("Show all layers"))
+        self._show_all_btn.setFixedHeight(22)
+        self._show_all_btn.clicked.connect(lambda: self.set_all_layers_visible(True))
+        sb_quick.addWidget(self._show_all_btn)
+
+        self._hide_all_btn = QToolButton(sidebar)
+        bind_themed_icon(self._hide_all_btn, _SVG_EYE_OFF, "muted", 12)
+        self._hide_all_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._hide_all_btn.setText(t("Hide all"))
+        self._hide_all_btn.setToolTip(t("Hide all layers"))
+        self._hide_all_btn.setFixedHeight(22)
+        self._hide_all_btn.clicked.connect(lambda: self.set_all_layers_visible(False))
+        sb_quick.addWidget(self._hide_all_btn)
+
+        self._solo_btn = QToolButton(sidebar)
+        self._solo_btn.setText(t("Solo"))
+        self._solo_btn.setToolTip(t("Show only the selected layer"))
+        self._solo_btn.setFixedHeight(22)
+        self._solo_btn.clicked.connect(self.solo_selected_layer)
+        sb_quick.addWidget(self._solo_btn)
+
+        sb_quick.addStretch(1)
+
+        self._clear_layers_btn = QToolButton(sidebar)
+        bind_themed_icon(self._clear_layers_btn, _SVG_CLOSE, "muted", 11)
+        self._clear_layers_btn.setAutoRaise(True)
+        self._clear_layers_btn.setFixedSize(22, 22)
+        self._clear_layers_btn.setToolTip(t("Remove all layers"))
+        self._clear_layers_btn.clicked.connect(self.clear_layers)
+        sb_quick.addWidget(self._clear_layers_btn)
+        sb_layout.addLayout(sb_quick)
+
+        self._layer_filter = QLineEdit(sidebar)
+        self._layer_filter.setPlaceholderText(t("Filter layers..."))
+        self._layer_filter.setClearButtonEnabled(True)
+        self._layer_filter.setFixedHeight(24)
+        self._layer_filter.textChanged.connect(self._apply_layer_filter)
+        sb_layout.addWidget(self._layer_filter)
 
         self._stack_scroll = QScrollArea(sidebar)
         self._stack_scroll.setWidgetResizable(True)
@@ -678,9 +806,33 @@ class Map2DViewer(BaseViewer):
         self._opacity_val = QLabel("100%", self._context_frame)
         self._opacity_val.setStyleSheet("font-size: 11px; min-width: 34px;")
         ctx_header.addWidget(self._opacity_val)
+
+        self._fit_layer_btn = QToolButton(self._context_frame)
+        bind_themed_icon(self._fit_layer_btn, _SVG_FIT, "muted", 12)
+        self._fit_layer_btn.setAutoRaise(True)
+        self._fit_layer_btn.setFixedSize(22, 22)
+        self._fit_layer_btn.setToolTip(t("Zoom to selected layer"))
+        self._fit_layer_btn.setEnabled(False)
+        self._fit_layer_btn.clicked.connect(lambda: self.fit_layer(self._selected_key))
+        ctx_header.addWidget(self._fit_layer_btn)
+
+        self._ctx_toggle_btn = QToolButton(self._context_frame)
+        self._ctx_toggle_btn.setCheckable(True)
+        self._ctx_toggle_btn.setChecked(True)
+        self._ctx_toggle_btn.setFixedSize(22, 22)
+        self._ctx_toggle_btn.setAutoRaise(True)
+        self._ctx_toggle_btn.setToolTip(t("Show or hide layer controls"))
+        self._refresh_ctx_toggle_icon = bind_themed_icon(
+            self._ctx_toggle_btn,
+            lambda: _SVG_DOWN if self._ctx_toggle_btn.isChecked() else _SVG_UP,
+            "muted",
+            12,
+        )
+        ctx_header.addWidget(self._ctx_toggle_btn)
         ctx_layout.addLayout(ctx_header)
 
         self._inspector_stack = QStackedWidget(self._context_frame)
+        self._ctx_toggle_btn.toggled.connect(self._on_ctx_toggled)
         self._empty_ctx = QLabel(t("Select a layer to inspect its controls"), self._inspector_stack)
         self._empty_ctx.setObjectName("panelHint")
         self._empty_ctx.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -695,6 +847,9 @@ class Map2DViewer(BaseViewer):
         splitter.setSizes([268, 792])
         self._layout.addWidget(splitter, 1)
         self.resize(1060, 700)
+        self.setAcceptDrops(True)
+        self._swipe_orig_pixmaps: dict[str, QPixmap] = {}
+        self._install_shortcuts()
 
         self._refresh_theme_styles()
         viewer_ref = weakref.ref(self)
@@ -782,6 +937,7 @@ class Map2DViewer(BaseViewer):
         preset = get_basemap_preset(preset_id)
         self._basemap_id = preset.id
         self._basemap_btn.setText(f"{t('Basemap')}: {t(preset.label)}")
+        self._basemap_date_edit.setVisible(basemap_supports_date(preset.id))
         if preset.id == "none":
             self._cancel_basemap()
             self._basemap_item.setPixmap(QPixmap())
@@ -791,6 +947,24 @@ class Map2DViewer(BaseViewer):
             self._basemap_status.setText(t("No CRS on loaded layers"))
             return
         self._refresh_basemap()
+
+    def set_basemap_date(self, date_str: str) -> None:
+        cleaned = str(date_str or "").strip()
+        self._basemap_date = cleaned
+        if self._basemap_date_edit.text().strip() != cleaned:
+            self._basemap_date_edit.blockSignals(True)
+            self._basemap_date_edit.setText(cleaned)
+            self._basemap_date_edit.blockSignals(False)
+        if basemap_supports_date(self._basemap_id) and self._project_crs():
+            self._refresh_basemap()
+
+    def _on_basemap_date_changed(self) -> None:
+        cleaned = self._basemap_date_edit.text().strip()
+        if cleaned == self._basemap_date:
+            return
+        self._basemap_date = cleaned
+        if basemap_supports_date(self._basemap_id) and self._project_crs():
+            self._refresh_basemap()
 
     def _schedule_basemap_refresh(self) -> None:
         if self._basemap_id != "none" and self._project_crs():
@@ -824,10 +998,14 @@ class Map2DViewer(BaseViewer):
             target_px,
             cancel,
             self._basemap_signals,
+            date_str=self._basemap_date,
         )
         QThreadPool.globalInstance().start(task)
 
-    def _on_basemap_ready(self, generation: int, rgba, bounds) -> None:
+    @Slot(int, object, object, str)
+    def _on_basemap_ready(
+        self, generation: int, rgba, bounds, attribution: str = ""
+    ) -> None:
         if generation != self._basemap_gen or self._basemap_id == "none":
             return
         h, w = int(rgba.shape[0]), int(rgba.shape[1])
@@ -836,8 +1014,9 @@ class Map2DViewer(BaseViewer):
         self._basemap_item.setPixmap(QPixmap.fromImage(img))
         self._basemap_item.setTransform(tr)
         preset = get_basemap_preset(self._basemap_id)
-        self._basemap_status.setText(preset.attribution)
+        self._basemap_status.setText(attribution or preset.attribution)
 
+    @Slot(int, str)
     def _on_basemap_failed(self, generation: int, message: str) -> None:
         if generation != self._basemap_gen or self._basemap_id == "none":
             return
@@ -854,6 +1033,16 @@ class Map2DViewer(BaseViewer):
                 products = list(self._available_products_fn() or [])
             except Exception:
                 products = []
+        # Disambiguate products that share the same node_name + filename.
+        base_labels: dict[str, int] = {}
+        for prod in products:
+            if prod.viewer not in ("raster", "vector", "grid_metrics") or not prod.path:
+                continue
+            lbl = f"{prod.node_name} — {prod.name}" if prod.node_name else prod.name
+            if prod.segment:
+                lbl = f"[{prod.segment}] {lbl}"
+            base_labels[lbl] = base_labels.get(lbl, 0) + 1
+
         added_any = False
         for prod in products:
             if prod.viewer not in ("raster", "vector", "grid_metrics") or not prod.path:
@@ -862,6 +1051,10 @@ class Map2DViewer(BaseViewer):
             label = f"{prod.node_name} — {prod.name}" if prod.node_name else prod.name
             if prod.segment:
                 label = f"[{prod.segment}] {label}"
+            if base_labels.get(label, 0) > 1:
+                scope = prod.iid or Path(prod.path).parent.name
+                if scope:
+                    label = f"{label} [{scope}]"
             act = menu.addAction(label)
             act.setCheckable(True)
             act.setChecked(_norm_key(prod.path) in loaded_keys)
@@ -920,6 +1113,10 @@ class Map2DViewer(BaseViewer):
         title = product.name or Path(product.path).name
         if product.segment:
             title = f"{title} · {product.segment}"
+        if any(lyr.title == title for lyr in self._layers):
+            scope = product.iid or Path(product.path).parent.name
+            if scope:
+                title = f"{title} [{scope}]"
         kind = "vector" if is_vector else "raster"
         layer = _MapLayer(
             key=key,
@@ -947,6 +1144,10 @@ class Map2DViewer(BaseViewer):
         card.move_up.connect(lambda k=key: self._move_layer(k, -1))
         card.move_down.connect(lambda k=key: self._move_layer(k, +1))
         card.removed.connect(self.remove_layer)
+        card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        card.customContextMenuRequested.connect(
+            lambda pos, k=key, c=card: self._show_layer_context_menu(k, c.mapToGlobal(pos))
+        )
         self._cards[key] = card
 
         self._inspector_stack.addWidget(child)
@@ -1034,6 +1235,44 @@ class Map2DViewer(BaseViewer):
         if not union.isNull():
             self._view.fit_bounds(union)
 
+    def fit_layer(self, key: str | None = None) -> None:
+        layer = self._layer(key or self._selected_key)
+        if layer is not None and layer.bounds is not None and not layer.bounds.isNull():
+            self._view.fit_bounds(layer.bounds)
+
+    def set_all_layers_visible(self, visible: bool) -> None:
+        vis = bool(visible)
+        for layer in self._layers:
+            layer.visible = vis
+            layer.pixmap_item.setVisible(vis)
+            card = self._cards.get(layer.key)
+            if card is not None:
+                card.set_visible_state(vis)
+
+    def solo_selected_layer(self) -> None:
+        if self._selected_key is None:
+            return
+        for layer in self._layers:
+            vis = layer.key == self._selected_key
+            layer.visible = vis
+            layer.pixmap_item.setVisible(vis)
+            card = self._cards.get(layer.key)
+            if card is not None:
+                card.set_visible_state(vis)
+
+    def clear_layers(self) -> None:
+        for key in [lyr.key for lyr in self._layers]:
+            self.remove_layer(key)
+
+    def _apply_layer_filter(self, text: str) -> None:
+        needle = (text or "").strip().lower()
+        for card in self._cards.values():
+            card.setVisible(card.matches_filter(needle))
+
+    def _on_ctx_toggled(self, expanded: bool) -> None:
+        self._inspector_stack.setVisible(expanded)
+        self._refresh_ctx_toggle_icon()
+
     def _layer(self, key: str | None) -> _MapLayer | None:
         if key is None:
             return None
@@ -1051,7 +1290,9 @@ class Map2DViewer(BaseViewer):
             self._active_kind_pill.hide()
             self._opacity_slider.setEnabled(False)
             self._opacity_val.setText("100%")
+            self._fit_layer_btn.setEnabled(False)
             return
+        self._fit_layer_btn.setEnabled(True)
         self._view.set_profile_mode(
             isinstance(layer.viewer, Raster2DViewer)
             and layer.viewer._profile_button.isChecked()
@@ -1119,8 +1360,133 @@ class Map2DViewer(BaseViewer):
 
     def _on_cursor_moved(self, x: float, y: float) -> None:
         crs = self._project_crs()
-        suffix = f"  ·  {crs}" if crs and crs.startswith("EPSG:") else ""
-        self._coords_lbl.setText(f"X: {x:,.2f}  ·  Y: {y:,.2f}{suffix}")
+        parts = [f"X: {x:,.2f}", f"Y: {y:,.2f}"]
+        layer = self._layer(self._selected_key)
+        if layer is not None and isinstance(layer.viewer, Raster2DViewer) and layer.visible:
+            pt = layer.pixmap_item.mapFromScene(QPointF(x, -y))
+            val = layer.viewer.sample_value_at_image(pt.x(), pt.y())
+            if val is not None:
+                parts.append(f"val: {val:.3f}")
+        if crs and crs.startswith("EPSG:"):
+            parts.append(crs)
+        self._coords_lbl.setText("  ·  ".join(parts))
+
+    def _install_shortcuts(self) -> None:
+        bindings = (
+            ("F", self.fit_all),
+            ("L", lambda: self._layers_toggle_btn.toggle()),
+            ("H", self._toggle_selected_visibility),
+            ("S", self.solo_selected_layer),
+            ("Escape", lambda: self._swipe_btn.setChecked(False)),
+        )
+        self._shortcuts: list[QShortcut] = []
+        for seq, fn in bindings:
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            sc.activated.connect(fn)
+            self._shortcuts.append(sc)
+
+    def _toggle_selected_visibility(self) -> None:
+        layer = self._layer(self._selected_key)
+        if layer is None:
+            return
+        vis = not layer.visible
+        layer.visible = vis
+        layer.pixmap_item.setVisible(vis)
+        card = self._cards.get(layer.key)
+        if card is not None:
+            card.set_visible_state(vis)
+
+    def _show_layer_context_menu(self, key: str, global_pos) -> None:
+        layer = self._layer(key)
+        if layer is None:
+            return
+        menu = QMenu(self)
+        act_solo = menu.addAction(t("Solo"))
+        act_all = menu.addAction(t("Show all"))
+        act_zoom = menu.addAction(t("Zoom to selected layer"))
+        menu.addSeparator()
+        act_copy = menu.addAction(t("Copy path"))
+        act_open = menu.addAction(t("Open in File Explorer"))
+        menu.addSeparator()
+        act_rm = menu.addAction(t("Remove layer"))
+        chosen = menu.exec(global_pos)
+        if chosen == act_solo:
+            self._select_layer(key)
+            self.solo_selected_layer()
+        elif chosen == act_all:
+            self.set_all_layers_visible(True)
+        elif chosen == act_zoom:
+            self.fit_layer(key)
+        elif chosen == act_copy and layer.path:
+            from PySide6.QtWidgets import QApplication
+
+            QApplication.clipboard().setText(str(layer.path))
+        elif chosen == act_open and layer.path:
+            from lynceus.ui.runs_panel import open_in_file_explorer
+
+            open_in_file_explorer(Path(layer.path).parent)
+        elif chosen == act_rm:
+            self.remove_layer(key)
+
+    def _on_swipe_toggled(self, enabled: bool) -> None:
+        self._swipe_slider.setVisible(bool(enabled))
+        if enabled:
+            self._update_swipe_clip()
+        else:
+            for k, orig in list(self._swipe_orig_pixmaps.items()):
+                lyr = self._layer(k)
+                if lyr is not None:
+                    lyr.pixmap_item.setPixmap(orig)
+            self._swipe_orig_pixmaps.clear()
+
+    def _update_swipe_clip(self) -> None:
+        if not self._swipe_btn.isChecked():
+            return
+        for k, orig in list(self._swipe_orig_pixmaps.items()):
+            lyr = self._layer(k)
+            if lyr is not None:
+                lyr.pixmap_item.setPixmap(orig)
+        self._swipe_orig_pixmaps.clear()
+        top_layer = next(
+            (lyr for lyr in self._layers if lyr.visible and not lyr.pixmap_item.pixmap().isNull()),
+            None,
+        )
+        if top_layer is None:
+            return
+        orig = top_layer.pixmap_item.pixmap()
+        self._swipe_orig_pixmaps[top_layer.key] = orig
+        frac = self._swipe_slider.value() / 100.0
+        cut_x = max(0, min(orig.width(), int(round(orig.width() * frac))))
+        clipped = QPixmap(orig.size())
+        clipped.fill(Qt.GlobalColor.transparent)
+        if cut_x > 0:
+            p = QPainter(clipped)
+            p.drawPixmap(0, 0, orig, 0, 0, cut_x, orig.height())
+            p.end()
+        top_layer.pixmap_item.setPixmap(clipped)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.toLocalFile().lower().endswith((".tif", ".tiff", ".vrt", ".gpkg")):
+                    event.acceptProposedAction()
+                    return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:
+        added = False
+        for url in event.mimeData().urls():
+            path = url.toLocalFile()
+            if path.lower().endswith((".tif", ".tiff", ".vrt", ".gpkg")):
+                prod = product_for_path(path, Path(path).name)
+                if prod is not None and prod.viewer in ("raster", "vector", "grid_metrics"):
+                    self.add_product(prod)
+                    added = True
+        if added:
+            event.acceptProposedAction()
+        else:
+            super().dropEvent(event)
 
     def closeEvent(self, event) -> None:
         self._basemap_timer.stop()

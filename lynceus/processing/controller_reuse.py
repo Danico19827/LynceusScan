@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -168,15 +169,16 @@ def _scan_prov_dir(
     *,
     provenance_path=None,
 ) -> None:
-    """Append ``(dir, provenance)`` for a completed mini-session dir."""
+    """Append ``(dir, provenance)`` for completed, or clean nodes of failed/cancelled runs."""
     meta_file = entry / "session_meta.json"
+    status: str | None = None
     if meta_file.exists():
         try:
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
             status = meta.get("pipeline_status")
         except (OSError, ValueError, TypeError):
             status = None
-        if status not in (None, "completed"):
+        if status not in (None, "completed", "failed", "cancelled"):
             return
     prov_file = (
         provenance_path(entry)
@@ -189,8 +191,29 @@ def _scan_prov_dir(
         data = json.loads(prov_file.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return
-    if isinstance(data, dict) and isinstance(data.get("nodes"), dict):
-        results.append((entry, data))
+    if not (isinstance(data, dict) and isinstance(data.get("nodes"), dict)):
+        return
+    if status in ("failed", "cancelled"):
+        failed_ids: set[str] = set()
+        state_file = entry / "session_state.json"
+        if state_file.exists():
+            try:
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+                failed_ids = {str(i) for i in (state.get("failed_nodes") or [])}
+            except (OSError, ValueError, TypeError):
+                failed_ids = set()
+        clean_nodes = {
+            iid: node
+            for iid, node in data["nodes"].items()
+            if isinstance(node, dict)
+            and str(iid) not in failed_ids
+            and not node.get("error")
+            and not node.get("incomplete")
+        }
+        if not clean_nodes:
+            return
+        data = {**data, "nodes": clean_nodes}
+    results.append((entry, data))
 
 
 def _prior_provenances(
@@ -234,6 +257,8 @@ def _find_reusable(
         if key in consumed:
             continue
         if isinstance(entry, dict) and entry.get("module") == module_id:
+            if entry.get("error") or entry.get("incomplete"):
+                continue
             if entry.get("fp") == fp:
                 consumed.add(key)
                 return prev_dir, entry
@@ -447,6 +472,29 @@ def _link_or_copy_file(src: Path, dst: Path) -> bool:
         except OSError:
             pass
     return False
+
+
+_TILE_ID_TAG = re.compile(r"^([0-9a-f]{8})_[cC]\d{4}_[rR]\d{4}")
+
+
+def _owned_bundle_files(rel_paths, tag: str) -> list[str]:
+    """Keep only the files one instance's tile domain produced.
+
+    Bundle globs are module-wide, so two live instances of the same module that
+    share a stream directory (disjoint tile domains keep the legacy unscoped
+    layout) record each other's tiles in their bundles. Tile ids carry the
+    source tag, so an instance's files are still identifiable; named products
+    (mosaics, merges, exports and their sidecars) pass through untouched.
+    """
+    rels = list(rel_paths or [])
+    if not tag:
+        return rels
+    kept = []
+    for rel in rels:
+        match = _TILE_ID_TAG.match(Path(rel).name.split(".")[0])
+        if not match or match.group(1) == tag:
+            kept.append(rel)
+    return kept
 
 
 def _materialize_bundle(

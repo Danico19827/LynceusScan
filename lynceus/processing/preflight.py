@@ -233,12 +233,25 @@ def _summarize_sources(
     if metric_boxes:
         distinct_crss = {crs for crs, _ in metric_boxes}
         if len(distinct_crss) <= 1:
-            mx0 = min(b[0] for _, b in metric_boxes)
-            my0 = min(b[1] for _, b in metric_boxes)
-            mx1 = max(b[2] for _, b in metric_boxes)
-            my1 = max(b[3] for _, b in metric_boxes)
-            if mx1 > mx0 and my1 > my0:
-                area_m2 = float((mx1 - mx0) * (my1 - my0))
+            if len(metric_boxes) == 1:
+                val = _bbox_area(metric_boxes[0][1])
+                area_m2 = float(val) if val > 0.0 else None
+            else:
+                try:
+                    import shapely
+
+                    geoms = [
+                        shapely.box(b[0], b[1], b[2], b[3])
+                        for _, b in metric_boxes
+                        if b[2] > b[0] and b[3] > b[1]
+                    ]
+                    if geoms:
+                        val = float(shapely.unary_union(geoms).area)
+                        area_m2 = val if val > 0.0 else None
+                except Exception:
+                    summed = sum(_bbox_area(b) for _, b in metric_boxes)
+                    if summed > 0.0:
+                        area_m2 = float(summed)
         else:
             summed = sum(_bbox_area(b) for _, b in metric_boxes)
             if summed > 0.0:

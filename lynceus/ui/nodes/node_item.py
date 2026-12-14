@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
 import uuid
+import weakref
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
@@ -13,7 +14,7 @@ from PySide6.QtGui import (
     QPen,
     QPolygonF,
 )
-from PySide6.QtWidgets import QGraphicsItem, QGraphicsObject
+from PySide6.QtWidgets import QApplication, QGraphicsItem, QGraphicsObject
 
 from lynceus.nodes.ports import (
     PortDef,
@@ -76,6 +77,8 @@ CACHE_BADGE_BG = QColor("#1b4d4f")
 CACHE_BADGE_FG = QColor("#8fe0e0")
 MUTED_BADGE_BG = QColor("#5c4418")
 MUTED_BADGE_FG = QColor("#f0c46c")
+ONLINE_BADGE_BG = QColor("#16394d")
+ONLINE_BADGE_FG = QColor("#67c8f7")
 
 
 def _category_badge(category: str) -> str:
@@ -90,6 +93,63 @@ def _port_label_font() -> QFont:
     font = QFont()
     font.setPointSize(scaled_point_size(8))
     return font
+
+
+PORT_CYCLE_INTERVAL_MS = 2000
+
+
+class _PortCycleTicker:
+    """Shared 2 s ticker advancing unwired polymorphic socket colors cleanly."""
+
+    def __init__(self) -> None:
+        self.step = 0
+        self._items: weakref.WeakSet = weakref.WeakSet()
+        self._timer: QTimer | None = None
+
+    def register(self, item: "NodeItem") -> None:
+        self._items.add(item)
+        self._sync_timer()
+
+    def unregister(self, item: "NodeItem") -> None:
+        self._items.discard(item)
+        self._sync_timer()
+
+    def _has_cycling_item(self) -> bool:
+        for it in list(self._items):
+            try:
+                if it.has_cycling_ports():
+                    return True
+            except RuntimeError:
+                self._items.discard(it)
+        return False
+
+    def _sync_timer(self) -> None:
+        if self._has_cycling_item():
+            if self._timer is None:
+                app = QApplication.instance()
+                self._timer = QTimer(app)
+                self._timer.setInterval(PORT_CYCLE_INTERVAL_MS)
+                self._timer.timeout.connect(self._tick)
+            if not self._timer.isActive():
+                self._timer.start()
+        elif self._timer is not None and self._timer.isActive():
+            self._timer.stop()
+
+    def _tick(self) -> None:
+        self.step += 1
+        any_left = False
+        for it in list(self._items):
+            try:
+                if it.has_cycling_ports():
+                    any_left = True
+                    it.update()
+            except RuntimeError:
+                self._items.discard(it)
+        if not any_left and self._timer is not None:
+            self._timer.stop()
+
+
+_PORT_CYCLE_TICKER = _PortCycleTicker()
 
 
 def _is_dark_surface() -> bool:
@@ -144,7 +204,13 @@ class NodeItem(QGraphicsObject):
         self.iid = uuid.uuid4().hex[:8]
         # Keep the registry's English name as the translation source.
         self._node_name_en = node_name
+        from lynceus.plugins.registry import manager
+
         self._node_name = t(node_name)
+        info = manager.node_info(node_id)
+        self._requires_network = bool(
+            getattr(info, "requires_network", False) if info is not None else False
+        )
         # A custom instance label is cosmetic and does not affect execution.
         self._label = ""
         self._category = category
@@ -228,6 +294,11 @@ class NodeItem(QGraphicsObject):
             )
 
         self._recompute()
+        _PORT_CYCLE_TICKER.register(self)
+
+    def has_cycling_ports(self) -> bool:
+        """True if this node currently holds an unwired multi-format port."""
+        return any(p.cycle_colors() for p in self._input_ports + self._output_ports)
 
     def rebuild_ports(self, inputs: tuple, outputs: tuple) -> None:
         """Rebuilds ports on a node that was unavailable (no module).
@@ -272,7 +343,7 @@ class NodeItem(QGraphicsObject):
         tpl = self._dynamic_template()
         if tpl is None or index < len(self._input_ports):
             return
-        limit = min(MAX_DYNAMIC_PORTS, index + 1)
+        limit = index + 1
         changed = False
         while len(self._input_ports) < limit:
             slot_num = len(self._input_ports) + 1
@@ -317,27 +388,26 @@ class NodeItem(QGraphicsObject):
         if tpl is not None and any(p.dynamic for p in self._input_ports):
             dyn_indices = [i for i, p in enumerate(self._input_ports) if p.dynamic]
             if dyn_indices and all(self._input_ports[i].connections for i in dyn_indices):
-                if len(self._input_ports) < MAX_DYNAMIC_PORTS:
-                    slot_num = len(self._input_ports) + 1
-                    name_en = f"{get_display_name(tpl.port_type)} {slot_num}"
-                    self._input_ports.append(
-                        Port(
-                            self,
-                            "input",
-                            t(name_en),
-                            tpl.port_type,
-                            1,
-                            name_en=name_en,
-                            required=False,
-                            group=tpl.group,
-                            accepts=tpl.accepts,
-                            type_var=tpl.type_var,
-                            dynamic=True,
-                            auto_typed=False,
-                            dynamic_slot=slot_num,
-                        )
+                slot_num = len(self._input_ports) + 1
+                name_en = f"{get_display_name(tpl.port_type)} {slot_num}"
+                self._input_ports.append(
+                    Port(
+                        self,
+                        "input",
+                        t(name_en),
+                        tpl.port_type,
+                        1,
+                        name_en=name_en,
+                        required=False,
+                        group=tpl.group,
+                        accepts=tpl.accepts,
+                        type_var=tpl.type_var,
+                        dynamic=True,
+                        auto_typed=False,
+                        dynamic_slot=slot_num,
                     )
-                    changed = True
+                )
+                changed = True
             else:
                 last_connected = max(
                     (i for i, p in enumerate(self._input_ports) if p.connections),
@@ -345,7 +415,7 @@ class NodeItem(QGraphicsObject):
                 )
                 desired_len = max(
                     len(self._declared_inputs),
-                    min(MAX_DYNAMIC_PORTS, last_connected + 2),
+                    last_connected + 2,
                 )
                 while (
                     len(self._input_ports) > desired_len
@@ -410,6 +480,7 @@ class NodeItem(QGraphicsObject):
 
         if changed:
             self._recompute()
+            _PORT_CYCLE_TICKER._sync_timer()
             self.update()
         return changed
 
@@ -819,12 +890,14 @@ class NodeItem(QGraphicsObject):
     # ---------- painting ----------
 
     def _header_badges(self) -> list[tuple[str, QColor, QColor]]:
-        """Compact right-aligned header badges (MUTED / CACHE)."""
+        """Compact right-aligned header badges (ONLINE / MUTED / CACHE)."""
         badges: list[tuple[str, QColor, QColor]] = []
         if self._muted:
             badges.append((t("MUTED"), MUTED_BADGE_BG, MUTED_BADGE_FG))
         elif self._status == STATUS_CACHED:
             badges.append((t("CACHE"), CACHE_BADGE_BG, CACHE_BADGE_FG))
+        if self._requires_network:
+            badges.append((t("ONLINE"), ONLINE_BADGE_BG, ONLINE_BADGE_FG))
         return badges
 
     def _close_rect(self, frame_right: float) -> QRectF:
@@ -992,7 +1065,7 @@ class NodeItem(QGraphicsObject):
     def _paint_port(self, painter: QPainter, port: Port) -> None:
         center = self.port_center(port)
         hovered = self._hovered_port is port
-        base = QColor(get_port_color(port.port_type_id))
+        base = QColor(port.active_display_color(_PORT_CYCLE_TICKER.step))
         poly = port.is_polymorphic()
         radius = PORT_DOT_SIZE / 2
 
@@ -1134,10 +1207,12 @@ class NodeItem(QGraphicsObject):
 
     def on_connection_changed(self) -> None:
         """Hook: called when something connects/disconnects to its ports."""
+        _PORT_CYCLE_TICKER._sync_timer()
         self.update()
 
     def on_node_removed(self) -> None:
         """Hook: called when the node is removed from the canvas."""
+        _PORT_CYCLE_TICKER.unregister(self)
 
     def mousePressEvent(self, event) -> None:
         region = self._hit_region(event.pos())

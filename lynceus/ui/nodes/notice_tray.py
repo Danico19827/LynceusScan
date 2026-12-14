@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QProgressBar,
+    QSizePolicy,
     QToolButton,
     QVBoxLayout,
 )
@@ -95,12 +96,39 @@ source of truth for tests; the stylesheet owns the pixels)."""
 _NOTICE_FAMILY_LABELS: dict[str, str] = {
     "datum": "Ground datum missing",
     "dtm": "Outside DTM coverage",
+    "ortho_coverage": "Outside orthomosaic / raster coverage",
     "grid": "CHM / metric grid misaligned",
     "withheld": "Vendor withheld flag",
     "overlap": "Vendor overlap flag",
     "resample": "Resampling to first input",
     "bounded": "Bounded (windowed) merge",
 }
+
+_TILE_PREFIX_RE = re.compile(r"^[0-9a-f]{6,}_c\d+_r\d+(?:_\d+)?:\s*", re.IGNORECASE)
+_TILE_ID_RE = re.compile(r"^[0-9a-f]{6,}_c\d+_r\d+", re.IGNORECASE)
+
+
+def _humanize_failure_reason(reason: str) -> str:
+    """Turn raw low-level exceptions into concise, actionable English guidance."""
+    text = " ".join(str(reason or "").split())
+    if not text:
+        return ""
+    low = text.lower()
+    if "read failed" in low and "retries" not in low:
+        return (
+            "Remote data read failed (transient network/server error). "
+            "Try running again; for very large areas, use a coarser pixel size."
+        )
+    if "memoryerror" in low or "unable to allocate" in low:
+        return (
+            "Out of memory while processing this node. "
+            "Try a smaller area, coarser resolution, or enabling tiling/segmentation."
+        )
+    if "no such file or directory" in low or "cannot open" in low:
+        return f"Input file could not be opened — verify the file exists and is readable ({text})."
+    if "timed out" in low or "timeout" in low:
+        return "Network request timed out — check your internet connection and try again."
+    return text
 
 
 def failure_report_text(
@@ -112,14 +140,28 @@ def failure_report_text(
 ) -> str:
     """Durable end-of-run failure report (pure; item 44).
 
-    Status-bar rows are ephemeral and per-node messages can be dismissed or
-    pruned, so the closing summary is the record that survives: which nodes
-    failed, why, and where the session lives. ``names`` maps iid to a
-    display label; unknown ids fall back to the iid.
+    Separates actual root-cause failures from downstream nodes skipped due to
+    ``blocked by failed dependency`` so the user sees the real problem first
+    instead of a wall of cascading dependency errors.
     """
-    lines = [t("Run finished with {n} failed task(s)").format(n=failed)]
-    for iid in sorted(failed_nodes or {}):
-        reason = " ".join(str((failed_nodes or {})[iid] or "").split())
+    nodes_map = failed_nodes or {}
+    root_causes: list[tuple[str, str]] = []
+    skipped_count = 0
+    for iid in sorted(nodes_map):
+        raw_reason = " ".join(str(nodes_map[iid] or "").split())
+        if raw_reason.lower() == "blocked by failed dependency":
+            skipped_count += 1
+            continue
+        root_causes.append((iid, _humanize_failure_reason(raw_reason)))
+
+    if root_causes and skipped_count > 0:
+        lines = [
+            f"{len(root_causes)} node(s) failed ({skipped_count} downstream skipped)"
+        ]
+    else:
+        lines = [t("Run finished with {n} failed task(s)").format(n=failed)]
+
+    for iid, reason in root_causes:
         if len(reason) > FAILURE_REASON_MAX:
             reason = reason[: FAILURE_REASON_MAX - 1].rstrip() + "…"
         label = str((names or {}).get(iid) or iid)
@@ -156,6 +198,8 @@ def _notice_family(
         or ("no ground points in tile" in low and "no dtm" in low)
     ):
         return ("datum", _NOTICE_FAMILY_LABELS["datum"])
+    if "outside orthomosaic coverage" in low or "fell outside orthomosaic" in low:
+        return ("ortho_coverage", _NOTICE_FAMILY_LABELS["ortho_coverage"])
     if "outside dtm coverage" in low or "outside its coverage" in low:
         return ("dtm", _NOTICE_FAMILY_LABELS["dtm"])
     if "not aligned with the" in low and ("pixel grid" in low or "ratio" in low):
@@ -176,6 +220,13 @@ def _notice_family(
         or "processed in windows" in low
     ):
         return ("bounded", _NOTICE_FAMILY_LABELS["bounded"])
+    # Generic fallback for any per-tile warning ("<tile_id>: <N> ...") so
+    # multi-tile runs never flood the tray with N identical rows.
+    m = _TILE_PREFIX_RE.match(text)
+    if m:
+        body = text[m.end() :].strip()
+        pattern = re.sub(r"\d+(?:\.\d+)?", "#", body)
+        return (f"tile:{pattern.lower()}", re.sub(r"\d+(?:\.\d+)?\s*", "", body).strip() or body)
     return None
 
 
@@ -194,7 +245,7 @@ def _notice_node(text: str) -> str:
         return ""
     if any(ch in head for ch in ".;!?"):
         return ""
-    if head.startswith("Source") or head.startswith("Merge"):
+    if head.startswith("Source") or head.startswith("Merge") or _TILE_ID_RE.match(head):
         return ""
     return head
 
@@ -213,8 +264,9 @@ class _NoticeRow(QFrame):
         self._live_active = False
         self._last_update_ts = time.monotonic()
 
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(10, 6, 5, 6)
+        outer.setContentsMargins(10, 7, 6, 7)
         outer.setSpacing(4)
 
         top = QHBoxLayout()
@@ -226,7 +278,8 @@ class _NoticeRow(QFrame):
         self._body = QLabel(t(text))
         self._body.setObjectName("noticeText")
         self._body.setWordWrap(True)
-        self._body.setMaximumWidth(NOTICE_ROW_MAX_TEXT)
+        self._body.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self._body.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         dismiss = QToolButton()
         dismiss.setObjectName("noticeDismiss")
         dismiss.setAutoRaise(True)
@@ -235,9 +288,9 @@ class _NoticeRow(QFrame):
         dismiss.setToolTip(t("Dismiss"))
         bind_themed_icon(dismiss, ICON_CLOSE, "muted", 11)
         dismiss.clicked.connect(self.dismissed)
-        top.addWidget(dot, 0)
+        top.addWidget(dot, 0, Qt.AlignmentFlag.AlignTop)
         top.addWidget(self._body, 1)
-        top.addWidget(dismiss, 0)
+        top.addWidget(dismiss, 0, Qt.AlignmentFlag.AlignTop)
         outer.addLayout(top)
 
         self._progress = QProgressBar(self)
@@ -556,16 +609,40 @@ class _NoticeTray(QFrame):
             self._more_btn.setVisible(False)
         if self._rows:
             if not self._collapsed:
-                # Expanded: fixed width so the tray does not resize as rows
-                # are added/removed (keeps the text readable and stable).
+                # Expanded: fixed width so every row fills the tray evenly and
+                # wraps to the exact same width before measuring heights.
                 self.setMinimumWidth(NOTICE_MAX_WIDTH)
                 self.setMaximumWidth(NOTICE_MAX_WIDTH)
+                inner_w = NOTICE_MAX_WIDTH - 20
+                for row in self._rows:
+                    if row.isVisible():
+                        row.setMinimumHeight(0)
+                        rlay = row.layout()
+                        if rlay is not None:
+                            row_h = (
+                                rlay.totalHeightForWidth(inner_w)
+                                if rlay.hasHeightForWidth()
+                                else row.sizeHint().height()
+                            )
+                            row.setMinimumHeight(max(row.minimumSizeHint().height(), row_h))
+                            rlay.activate()
             else:
                 # Collapsed: shrink to the header only.
                 self.setMinimumWidth(0)
                 self.setMaximumWidth(NOTICE_MAX_WIDTH)
             self.setVisible(True)
-            self.adjustSize()
+            lay = self.layout()
+            if lay is not None:
+                lay.activate()
+            target_h = (
+                lay.totalHeightForWidth(NOTICE_MAX_WIDTH)
+                if (not self._collapsed and lay is not None and lay.hasHeightForWidth())
+                else self.sizeHint().height()
+            )
+            self.resize(
+                self.sizeHint().width() if self._collapsed else NOTICE_MAX_WIDTH,
+                max(self.minimumSizeHint().height(), target_h),
+            )
             self._canvas._position_notice_tray()
         else:
             self.setMinimumWidth(0)

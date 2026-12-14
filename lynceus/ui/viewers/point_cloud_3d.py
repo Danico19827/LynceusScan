@@ -23,6 +23,7 @@ from OpenGL.GL import (
     GL_LINES,
     GL_POINTS,
     GL_RENDERER,
+    GL_UNSIGNED_BYTE,
     GL_VENDOR,
     glClear,
     glClearColor,
@@ -33,6 +34,8 @@ from OpenGL.GL import (
     glGetString,
     glPointSize,
     glUniform1f,
+    glUniform1fv,
+    glUniform1i,
     glViewport,
 )
 
@@ -97,7 +100,7 @@ from lynceus.ui.viewers.point_cloud_loader import (
     _auto_point_budget as _auto_point_budget,
     _bounded_sample_merge as _bounded_sample_merge,
     _CLASS_COLOR_LUT as _CLASS_COLOR_LUT,
-    _interleaved_points,
+    _interleaved_points as _interleaved_points,
     _localize_coordinates as _localize_coordinates,
     _PointCloudLoader,
     _shuffled_order,
@@ -107,7 +110,7 @@ from lynceus.ui.viewers.point_cloud_loader import (
     cross_section,
     cross_section_stats,
     elevation_labels,
-    filter_points_by_class,
+    filter_points_by_class as filter_points_by_class,
     find_cached_preview as find_cached_preview,
     legend_entries,
     load_preview_cache as load_preview_cache,
@@ -251,14 +254,23 @@ class _SectionChart(QWidget):
 POINT_VERTEX = """
 #version 330 core
 in vec3 aPos;
-in vec3 aColor;
+in vec4 aColor;
 uniform mat4 uMVP;
 uniform float uPointSize;
+uniform int uColorIsByte;
+uniform int uClassFilterOn;
+uniform float uClassVisible[256];
 out vec3 vColor;
 void main() {
+    if (uClassFilterOn != 0 && uColorIsByte != 0 && uClassVisible[int(aColor.a * 255.0 + 0.5)] < 0.5) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        gl_PointSize = 0.0;
+        vColor = vec3(0.0);
+        return;
+    }
     gl_Position = uMVP * vec4(aPos, 1.0);
     gl_PointSize = uPointSize;
-    vColor = aColor;
+    vColor = aColor.rgb;
 }
 """
 
@@ -284,6 +296,114 @@ void main() {
 """
 
 
+class _LassoOverlay(QWidget):
+    """Mouse-passthrough overlay painting the live screen-space lasso & measure."""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self._pts: list[QPointF] = []
+        self._shape_kind: str = "lasso"
+        self._measure_pts: list[QPointF] = []
+        self._measure_label: str = ""
+        self._saved_polys: list[tuple[QPolygonF, QColor, Qt.PenStyle, str]] = []
+        self._saved_lines: list[tuple[QPointF, QPointF, QColor, Qt.PenStyle]] = []
+        self._saved_tags: list[tuple[QPointF, QColor, str]] = []
+
+    def set_points(self, pts: list[QPointF], shape: str = "lasso") -> None:
+        self._pts = list(pts)
+        self._shape_kind = shape or "lasso"
+        self.update()
+
+    def set_measure(self, pts: list[QPointF], label: str = "") -> None:
+        self._measure_pts = list(pts)
+        self._measure_label = str(label or "")
+        self.update()
+
+    def set_saved_overlays(
+        self,
+        polys: list[tuple[QPolygonF, QColor, Qt.PenStyle, str]],
+        lines: list[tuple[QPointF, QPointF, QColor, Qt.PenStyle]],
+        tags: list[tuple[QPointF, QColor, str]],
+    ) -> None:
+        self._saved_polys = polys
+        self._saved_lines = lines
+        self._saved_tags = tags
+        self.update()
+
+    def has_content(self) -> bool:
+        return bool(
+            len(self._pts) >= 2
+            or self._measure_pts
+            or self._saved_polys
+            or self._saved_lines
+            or self._saved_tags
+        )
+
+    def paintEvent(self, _event) -> None:
+        if not self.has_content():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        for poly, color, style, _label in self._saved_polys:
+            fill = QColor(color)
+            fill.setAlpha(28)
+            pen = QPen(color, 1.6, style)
+            painter.setBrush(fill)
+            painter.setPen(pen)
+            painter.drawPolygon(poly)
+        for p0, p1, color, style in self._saved_lines:
+            painter.setPen(QPen(color, 1.8, style))
+            painter.drawLine(p0, p1)
+        for anchor, color, text in self._saved_tags:
+            if not text:
+                continue
+            fm = painter.fontMetrics()
+            tw = fm.horizontalAdvance(text) + 10
+            th = fm.height() + 4
+            rect = QRectF(anchor.x() - tw * 0.5, anchor.y() - th * 0.5, tw, th)
+            painter.setPen(QPen(color, 1.0))
+            painter.setBrush(QColor(18, 20, 24, 210))
+            painter.drawRoundedRect(rect, 4.0, 4.0)
+            painter.setPen(color)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+        if len(self._pts) >= 2:
+            painter.setBrush(QColor(56, 189, 248, 45))
+            painter.setPen(QPen(QColor(56, 189, 248, 230), 2.0))
+            if self._shape_kind == "rect":
+                painter.drawRect(QRectF(self._pts[0], self._pts[-1]).normalized())
+            elif self._shape_kind == "circle":
+                c = self._pts[0]
+                d = self._pts[-1] - c
+                r = math.hypot(d.x(), d.y())
+                painter.drawEllipse(c, r, r)
+            else:
+                painter.drawPolygon(QPolygonF(self._pts))
+        if self._measure_pts:
+            pen = QPen(QColor(251, 191, 36, 240), 2.2)
+            painter.setPen(pen)
+            painter.setBrush(QColor(251, 191, 36, 240))
+            if len(self._measure_pts) >= 2:
+                painter.drawLine(self._measure_pts[0], self._measure_pts[1])
+            for pt in self._measure_pts[:2]:
+                painter.drawEllipse(pt, 4.5, 4.5)
+            if self._measure_label:
+                anchor = self._measure_pts[-1]
+                fm = painter.fontMetrics()
+                tw = fm.horizontalAdvance(self._measure_label) + 14
+                th = fm.height() + 8
+                bx = min(max(8.0, anchor.x() + 10.0), max(8.0, self.width() - tw - 8.0))
+                by = min(max(8.0, anchor.y() - th - 6.0), max(8.0, self.height() - th - 8.0))
+                rect = QRectF(bx, by, tw, th)
+                painter.setPen(QPen(QColor(251, 191, 36, 190), 1.0))
+                painter.setBrush(QColor(18, 20, 24, 225))
+                painter.drawRoundedRect(rect, 5.0, 5.0)
+                painter.setPen(QColor(254, 243, 199))
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._measure_label)
+        painter.end()
+
+
 class _GLView(QOpenGLWidget):
     upload_requested = Signal()
     points_uploaded = Signal(int)
@@ -292,12 +412,16 @@ class _GLView(QOpenGLWidget):
     # conversion at emit time (exact up to 2**53, plenty for buffers).
     upload_progress = Signal(float, float)
     render_failed = Signal(str)
-    upload_chunk_bytes = 4 * 1024 * 1024
+    lasso_completed = Signal(object)
+    measure_picked = Signal(object)
+    camera_changed = Signal()
+    upload_chunk_bytes = 8 * 1024 * 1024
+    lod_target_points = 500_000
     # One QOpenGLBuffer.allocate() takes a C int: anything past 2 GiB
     # raises OverflowError in the binding, and several integrated drivers
     # further cap single allocations around 256-512 MB. Point data is
     # striped over several buffers of at most this many points
-    # (10M x 24 B = 240 MB), so dense clouds upload anywhere.
+    # (10M x 16 B = 160 MB), so dense clouds upload anywhere.
     vbo_split_points = 10_000_000
 
     def __init__(self, parent: QWidget | None = None):
@@ -336,6 +460,23 @@ class _GLView(QOpenGLWidget):
         self._upload_timer.setInterval(1)
         self._upload_timer.timeout.connect(self._upload_next_points_chunk)
         # Active class codes for classification-mode filtering.
+        self._class_lut = np.ones(256, dtype=np.float32)
+        self._class_filter_on = 0
+        self._gl_checked_once = False
+        self._loc_pos_p = -1
+        self._loc_color_p = -1
+        self._loc_pos_l = -1
+        self._loc_color_l = -1
+        self._loc_class_filter_on = -1
+        self._loc_class_visible = -1
+        self._loc_color_is_byte = -1
+        self._points_is_rgba8 = True
+        self._lasso_mode = False
+        self._draw_tool = "orbit"
+        self._measure_mode = False
+        self._lasso_pts: list[QPointF] = []
+        self._lasso_overlay = _LassoOverlay(self)
+        self._lasso_overlay.hide()
         self._active_class_codes: frozenset[int] | None = None
         self._upload_total_bytes = 0
         self._upload_done_bytes = 0
@@ -392,6 +533,9 @@ class _GLView(QOpenGLWidget):
         self._refresh_display(reset_view=True)
         self.upload_requested.emit()
 
+    def set_extra_scalars(self, scalars: dict[str, np.ndarray] | None) -> None:
+        self._source_scalars = dict(scalars or {})
+
     def set_color_mode(self, mode: str) -> None:
         if mode == "rgb" and self._source_rgb is None:
             mode = "elevation"
@@ -401,12 +545,21 @@ class _GLView(QOpenGLWidget):
         self.upload_requested.emit()
 
     def set_active_classes(self, codes: frozenset[int] | None) -> None:
-        """Show only the given LAS class codes; None shows all (default)."""
+        """Show only the given LAS class codes via shader LUT (0 ms, no re-upload)."""
         if codes == self._active_class_codes:
             return
         self._active_class_codes = codes
-        # Force re-upload so colors reflect new filter.
-        self._refresh_display(reset_view=False)
+        if codes is None:
+            self._class_filter_on = 0
+            self._class_lut.fill(1.0)
+        else:
+            self._class_filter_on = 1
+            self._class_lut.fill(0.0)
+            for code in codes:
+                ic = int(code)
+                if 0 <= ic <= 255:
+                    self._class_lut[ic] = 1.0
+        self.update()
 
     def active_class_codes(self) -> frozenset[int] | None:
         return self._active_class_codes
@@ -468,10 +621,18 @@ class _GLView(QOpenGLWidget):
         self._points_program = self._make_program(POINT_VERTEX)
         self._lines_program = self._make_program(LINE_VERTEX)
 
-        # uniform locations (PySide6 resolves float uniforms via int location)
+        # uniform & attribute locations cached once (no per-frame driver lookups)
         self._loc_mvp_p = self._points_program.uniformLocation("uMVP")
         self._loc_size_p = self._points_program.uniformLocation("uPointSize")
+        self._loc_color_is_byte = self._points_program.uniformLocation("uColorIsByte")
+        self._loc_class_filter_on = self._points_program.uniformLocation("uClassFilterOn")
+        self._loc_class_visible = self._points_program.uniformLocation("uClassVisible")
+        self._loc_pos_p = self._points_program.attributeLocation("aPos")
+        self._loc_color_p = self._points_program.attributeLocation("aColor")
         self._loc_mvp_l = self._lines_program.uniformLocation("uMVP")
+        self._loc_pos_l = self._lines_program.attributeLocation("aPos")
+        self._loc_color_l = self._lines_program.attributeLocation("aColor")
+        self._gl_checked_once = False
         self._check_programs()
         try:
             note_gpu_renderer(glGetString(GL_VENDOR),
@@ -543,6 +704,7 @@ class _GLView(QOpenGLWidget):
 
     def queue_points_upload(self, data: np.ndarray, point_count: int) -> None:
         self._retire_point_buffers()
+        self._points_is_rgba8 = int(data.strides[0]) == 16
         self._upload_pieces = self._split_pieces(data, self.vbo_split_points)
         self._upload_piece = 0
         self._upload_written = 0
@@ -608,12 +770,13 @@ class _GLView(QOpenGLWidget):
         points_per_chunk = max(1, self.upload_chunk_bytes // bytes_per_point)
         start = self._upload_written // bytes_per_point
         end = min(data.shape[0], start + points_per_chunk)
-        chunk = data[start:end].tobytes()
+        chunk_arr = np.ascontiguousarray(data[start:end])
+        chunk_bytes = chunk_arr.nbytes
 
         vbo = self._upload_vbo
         assert vbo is not None
         vbo.bind()
-        vbo.write(int(start * bytes_per_point), chunk, len(chunk))
+        vbo.write(int(start * bytes_per_point), memoryview(chunk_arr), int(chunk_bytes))
         vbo.release()
         self._upload_written = end * bytes_per_point
 
@@ -735,13 +898,29 @@ class _GLView(QOpenGLWidget):
 
     def _bind_attributes(self, program: QOpenGLShaderProgram, vbo: QOpenGLBuffer) -> None:
         stride = 6 * 4
-        pos_loc = program.attributeLocation("aPos")
-        color_loc = program.attributeLocation("aColor")
+        pos_loc = self._loc_pos_l
+        color_loc = self._loc_color_l
         vbo.bind()
         program.enableAttributeArray(pos_loc)
         program.setAttributeBuffer(pos_loc, GL_FLOAT, 0, 3, stride)
         program.enableAttributeArray(color_loc)
         program.setAttributeBuffer(color_loc, GL_FLOAT, 12, 3, stride)
+        vbo.release()
+
+    def _bind_point_attributes(self, program: QOpenGLShaderProgram, vbo: QOpenGLBuffer) -> None:
+        vbo.bind()
+        if self._points_is_rgba8:
+            # 16 B/pt: float32[3] pos (offset 0) + uint8[4] rgb+class (offset 12).
+            program.enableAttributeArray(self._loc_pos_p)
+            program.setAttributeBuffer(self._loc_pos_p, GL_FLOAT, 0, 3, 16)
+            program.enableAttributeArray(self._loc_color_p)
+            program.setAttributeBuffer(self._loc_color_p, GL_UNSIGNED_BYTE, 12, 4, 16)
+        else:
+            # Legacy 24 B/pt: float32[3] pos + float32[3] rgb.
+            program.enableAttributeArray(self._loc_pos_p)
+            program.setAttributeBuffer(self._loc_pos_p, GL_FLOAT, 0, 3, 24)
+            program.enableAttributeArray(self._loc_color_p)
+            program.setAttributeBuffer(self._loc_color_p, GL_FLOAT, 12, 3, 24)
         vbo.release()
 
     def _fail_render_once(self, message: str) -> None:
@@ -765,15 +944,15 @@ class _GLView(QOpenGLWidget):
         import time
 
         started = time.perf_counter()
-        # Drain pre-existing flags: Qt/driver calls outside this frame may
-        # leave a stale error behind, and blaming it on the frame would
-        # latch a healthy viewer on the very first paint.
-        for _ in range(8):
-            try:
-                if not glGetError():
+        # Drain pre-existing flags once on the first frame only; calling
+        # glGetError() every frame forces a CPU-GPU stall on Windows drivers.
+        if not self._gl_checked_once:
+            for _ in range(8):
+                try:
+                    if not glGetError():
+                        break
+                except Exception:
                     break
-            except Exception:
-                break
         if self._vao is not None:
             self._vao.bind()
         try:
@@ -802,21 +981,41 @@ class _GLView(QOpenGLWidget):
             self._points_program.bind()
             self._points_program.setUniformValue(self._loc_mvp_p, mvp)
             glUniform1f(self._loc_size_p, float(self._point_size))
+            if self._loc_color_is_byte >= 0:
+                glUniform1i(self._loc_color_is_byte, 1 if self._points_is_rgba8 else 0)
+            if self._loc_class_filter_on >= 0:
+                glUniform1i(self._loc_class_filter_on, int(self._class_filter_on))
+            if self._class_filter_on and self._loc_class_visible >= 0:
+                glUniform1fv(self._loc_class_visible, 256, self._class_lut)
             glPointSize(float(self._point_size))
+            # Dynamic orbit/pan LOD: draw a proportional subset while dragging
+            # (points are shuffled), then snap to 100% on mouse release.
+            lod_frac = 1.0
+            if (
+                self._drag_mode in ("orbit", "pan")
+                and self._points_count > self.lod_target_points
+            ):
+                lod_frac = max(
+                    0.25,
+                    min(1.0, self.lod_target_points / float(self._points_count)),
+                )
             for vbo, count in self._points_vbos:
                 if vbo is None or not vbo.isCreated() or count <= 0:
                     continue
-                self._bind_attributes(self._points_program, vbo)
-                glDrawArrays(GL_POINTS, 0, int(count))
+                draw_count = int(count) if lod_frac >= 0.999 else max(1, int(count * lod_frac))
+                self._bind_point_attributes(self._points_program, vbo)
+                glDrawArrays(GL_POINTS, 0, draw_count)
 
         if self._show_axes and self._lines_count and self._lines_program is not None:
             self._lines_program.bind()
             self._lines_program.setUniformValue(self._loc_mvp_l, mvp)
             self._bind_attributes(self._lines_program, self._lines_vbo)
             glDrawArrays(GL_LINES, 0, self._lines_count)
-        pending = glGetError()
-        if pending:
-            raise RuntimeError(f"GL error {pending:#x} after frame")
+        if not self._gl_checked_once:
+            self._gl_checked_once = True
+            pending = glGetError()
+            if pending:
+                raise RuntimeError(f"GL error {pending:#x} after frame")
 
     def render_image(self, scale: float = SNAPSHOT_SCALE) -> QImage | None:
         """Re-render the current camera into an offscreen buffer.
@@ -901,6 +1100,7 @@ class _GLView(QOpenGLWidget):
 
     def reset_view(self) -> None:
         self._fit_to_data()
+        self.camera_changed.emit()
 
     def set_view_preset(self, preset: str) -> None:
         presets = {
@@ -912,6 +1112,7 @@ class _GLView(QOpenGLWidget):
         if preset not in presets:
             return
         self._yaw, self._pitch = presets[preset]
+        self.camera_changed.emit()
         self.update()
 
     def set_background_mode(self, mode: str) -> None:
@@ -933,8 +1134,108 @@ class _GLView(QOpenGLWidget):
     # Interaction.
     # ------------------------------------------------------------------
 
+    def set_measure_mode(self, enabled: bool) -> None:
+        self._measure_mode = bool(enabled)
+        if self._measure_mode:
+            self._lasso_mode = False
+            self._lasso_pts.clear()
+            self._lasso_overlay.set_points([])
+            self._lasso_overlay.setGeometry(self.rect())
+            self._lasso_overlay.show()
+            self._lasso_overlay.raise_()
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self._lasso_overlay.set_measure([], "")
+            if not self._lasso_mode:
+                self._lasso_overlay.hide()
+                self.unsetCursor()
+
+    def project_point_to_screen(self, xyz_view: np.ndarray) -> QPointF | None:
+        mvp = np.array(self._mvp().data(), dtype=np.float64).reshape(4, 4).T
+        hom = np.array([xyz_view[0], xyz_view[1], xyz_view[2], 1.0], dtype=np.float64)
+        clip = mvp @ hom
+        if clip[3] <= 1e-6:
+            return None
+        ndc_x = clip[0] / clip[3]
+        ndc_y = clip[1] / clip[3]
+        sx = (ndc_x + 1.0) * 0.5 * max(1, self.width())
+        sy = (1.0 - ndc_y) * 0.5 * max(1, self.height())
+        return QPointF(sx, sy)
+
+    def pick_nearest_point(self, screen_pos: QPointF, radius_px: float = 24.0) -> np.ndarray | None:
+        pts = self._source_positions
+        if pts is None or pts.shape[0] == 0:
+            return None
+        step = max(1, pts.shape[0] // 150_000)
+        sample = pts[::step]
+        mvp = np.array(self._mvp().data(), dtype=np.float64).reshape(4, 4).T
+        hom = np.empty((sample.shape[0], 4), dtype=np.float64)
+        hom[:, :3] = sample
+        hom[:, 3] = 1.0
+        clip = hom @ mvp.T
+        w = clip[:, 3]
+        valid = w > 1e-6
+        if not np.any(valid):
+            return None
+        ndc_x = clip[valid, 0] / w[valid]
+        ndc_y = clip[valid, 1] / w[valid]
+        ndc_z = clip[valid, 2] / w[valid]
+        in_view = (ndc_z >= -1.0) & (ndc_z <= 1.0)
+        if not np.any(in_view):
+            return None
+        vw = max(1, self.width())
+        vh = max(1, self.height())
+        sx = (ndc_x[in_view] + 1.0) * 0.5 * vw
+        sy = (1.0 - ndc_y[in_view]) * 0.5 * vh
+        dist2 = (sx - screen_pos.x()) ** 2 + (sy - screen_pos.y()) ** 2
+        best = int(np.argmin(dist2))
+        if dist2[best] > radius_px * radius_px:
+            return None
+        cand = sample[valid][in_view][best]
+        return np.asarray(cand, dtype=np.float64)
+
+    def set_draw_tool(self, tool: str) -> None:
+        kind = str(tool or "orbit").lower()
+        if kind not in ("orbit", "lasso", "rect", "circle"):
+            kind = "orbit"
+        self._draw_tool = kind
+        self._lasso_mode = kind != "orbit"
+        if self._lasso_mode:
+            self._measure_mode = False
+        self._lasso_pts.clear()
+        self._lasso_overlay.set_points([], kind)
+        if self._lasso_mode:
+            self._lasso_overlay.setGeometry(self.rect())
+            self._lasso_overlay.show()
+            self._lasso_overlay.raise_()
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            if not self._measure_mode:
+                self._lasso_overlay.hide()
+                self.unsetCursor()
+
+    def set_lasso_mode(self, enabled: bool) -> None:
+        self.set_draw_tool("lasso" if enabled else "orbit")
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._lasso_overlay.setGeometry(self.rect())
+        self.camera_changed.emit()
+
     def mousePressEvent(self, event) -> None:
         self._last_mouse = event.position().toPoint()
+        if self._measure_mode and event.button() == Qt.MouseButton.LeftButton:
+            picked = self.pick_nearest_point(event.position())
+            if picked is not None:
+                self.measure_picked.emit(picked)
+            event.accept()
+            return
+        if self._lasso_mode and event.button() == Qt.MouseButton.LeftButton:
+            self._drag_mode = "lasso"
+            self._lasso_pts = [event.position()]
+            self._lasso_overlay.set_points(self._lasso_pts, self._draw_tool)
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_mode = "orbit"
         elif event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
@@ -942,12 +1243,23 @@ class _GLView(QOpenGLWidget):
         event.accept()
 
     def mouseMoveEvent(self, event) -> None:
+        if self._drag_mode == "lasso":
+            pt = event.position()
+            if self._draw_tool in ("rect", "circle") and self._lasso_pts:
+                self._lasso_pts = [self._lasso_pts[0], pt]
+                self._lasso_overlay.set_points(self._lasso_pts, self._draw_tool)
+            elif not self._lasso_pts or (pt - self._lasso_pts[-1]).manhattanLength() >= 4:
+                self._lasso_pts.append(pt)
+                self._lasso_overlay.set_points(self._lasso_pts, self._draw_tool)
+            event.accept()
+            return
         pos = event.position().toPoint()
         delta = pos - self._last_mouse
         self._last_mouse = pos
         if self._drag_mode == "orbit":
             self._yaw -= delta.x() * 0.3
             self._pitch = max(-89.0, min(89.0, self._pitch - delta.y() * 0.3))
+            self.camera_changed.emit()
             self.update()
         elif self._drag_mode == "pan":
             yaw = math.radians(self._yaw)
@@ -961,11 +1273,50 @@ class _GLView(QOpenGLWidget):
             up = QVector3D.crossProduct(right, forward).normalized()
             factor = self._distance * 0.002
             self._target += right * (-delta.x() * factor) + up * (delta.y() * factor)
+            self.camera_changed.emit()
             self.update()
         event.accept()
 
     def mouseReleaseEvent(self, event) -> None:
+        if self._drag_mode == "lasso":
+            pts = list(self._lasso_pts)
+            shape = self._draw_tool
+            self._lasso_pts.clear()
+            self._lasso_overlay.set_points([], shape)
+            self._drag_mode = None
+            w = max(1, self.width())
+            h = max(1, self.height())
+            screen_poly: list[QPointF] = []
+            if shape == "rect" and len(pts) >= 2:
+                r = QRectF(pts[0], pts[-1]).normalized()
+                if r.width() >= 2.0 and r.height() >= 2.0:
+                    screen_poly = [r.topLeft(), r.topRight(), r.bottomRight(), r.bottomLeft()]
+            elif shape == "circle" and len(pts) >= 2:
+                c = pts[0]
+                d = pts[-1] - c
+                rad = math.hypot(d.x(), d.y())
+                if rad >= 2.0:
+                    screen_poly = [
+                        QPointF(
+                            c.x() + rad * math.cos(2.0 * math.pi * i / 36.0),
+                            c.y() + rad * math.sin(2.0 * math.pi * i / 36.0),
+                        )
+                        for i in range(36)
+                    ]
+            elif len(pts) >= 3:
+                screen_poly = pts
+            if len(screen_poly) >= 3:
+                poly_ndc = [
+                    [2.0 * p.x() / w - 1.0, 1.0 - 2.0 * p.y() / h] for p in screen_poly
+                ]
+                mvp = np.array(self._mvp().data(), dtype=np.float64).reshape(4, 4).T
+                self.lasso_completed.emit((poly_ndc, mvp))
+            event.accept()
+            return
+        was_dragging = self._drag_mode in ("orbit", "pan")
         self._drag_mode = None
+        if was_dragging and self._points_count > self.lod_target_points:
+            self.update()
         event.accept()
 
     def mouseDoubleClickEvent(self, event) -> None:
@@ -975,6 +1326,7 @@ class _GLView(QOpenGLWidget):
     def wheelEvent(self, event) -> None:
         steps = event.angleDelta().y() / 120.0
         self._distance = max(0.01, self._distance * (0.85 ** steps))
+        self.camera_changed.emit()
         self.update()
         event.accept()
 
@@ -1012,8 +1364,16 @@ class PointCloud3DViewer(BaseViewer):
 
     load_progress = Signal(float, float)
 
-    def __init__(self, kind: str, parent: QWidget | None = None):
+    def __init__(self, kind: str, parent: QWidget | None = None, *, edit_mode: bool = False):
         super().__init__(kind, parent)
+        self._edit_mode = bool(edit_mode)
+        self._source_origin = np.zeros(3, dtype=np.float64)
+        self._original_positions: np.ndarray | None = None
+        self._original_rgb: np.ndarray | None = None
+        self._original_classes: np.ndarray | None = None
+        self._source_file: str | None = None
+        self._edit_panel = None
+        self._classify_button = None
         self.load_progress.connect(self._on_load_progress)
         control_bar = QWidget(self)
         control_bar.setObjectName("pointCloudControls")
@@ -1081,8 +1441,23 @@ class PointCloud3DViewer(BaseViewer):
         controls.addWidget(self._class_button)
         self._class_checks: dict[int, QCheckBox] = {}
         self._class_menu_codes: tuple[int, ...] = ()
-        self._hidden_classes: set[int] = self._read_hidden_setting()
+        self._hidden_classes: set[int] = set()
         language_changed.connect(self._on_language_changed)
+        self.setAcceptDrops(True)
+        from PySide6.QtGui import QKeySequence, QShortcut
+
+        self._shortcuts: list[QShortcut] = []
+        for _seq, _fn in (
+            ("R", lambda: self._gl.reset_view()),
+            ("A", lambda: self._set_all_classes(True)),
+            ("7", lambda: self._set_preset_view(0.0, -89.5)),
+            ("1", lambda: self._set_preset_view(0.0, 0.0)),
+            ("3", lambda: self._set_preset_view(90.0, 0.0)),
+        ):
+            _sc = QShortcut(QKeySequence(_seq), self)
+            _sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            _sc.activated.connect(_fn)
+            self._shortcuts.append(_sc)
 
         _add_sep()
         density_label = QLabel(t("Density"))
@@ -1183,6 +1558,16 @@ class PointCloud3DViewer(BaseViewer):
         self._axes_button.toggled.connect(self._on_axes_toggled)
         controls.addWidget(self._axes_button)
 
+        self._measure_button = QToolButton(self)
+        self._measure_button.setText(t("Measure"))
+        self._measure_button.setProperty("origText_en", "Measure")
+        self._measure_button.setMinimumHeight(24)
+        self._measure_button.setCheckable(True)
+        self._measure_button.setToolTip(t("Click two points to measure 3D distance, ΔZ, and slope"))
+        self._measure_button.toggled.connect(self._on_measure_toggled)
+        controls.addWidget(self._measure_button)
+        self._measure_world_pts: list[np.ndarray] = []
+
         controls.addStretch(1)
         self._loaded_label = QLabel("-- pts")
         self._loaded_label.setMinimumWidth(72)
@@ -1206,8 +1591,38 @@ class PointCloud3DViewer(BaseViewer):
         self._gl.render_failed.connect(
             self._on_gl_render_failed, Qt.ConnectionType.QueuedConnection
         )
+        self._gl.measure_picked.connect(self._on_measure_picked)
+        self._gl.camera_changed.connect(self._on_camera_changed_overlays)
         self._layout.addWidget(self._gl)
         self._gl.hide()
+
+        if self._edit_mode:
+            from lynceus.ui.viewers.class_edit_panel import ClassEditPanel
+
+            self._classify_button = QToolButton(self)
+            self._classify_button.setText(t("Classify"))
+            self._classify_button.setCheckable(True)
+            self._classify_button.setChecked(True)
+            self._classify_button.setMinimumHeight(24)
+            self._classify_button.setToolTip(
+                t("Show or hide the interactive classification panel")
+            )
+            self._classify_button.toggled.connect(self._on_classify_panel_toggled)
+            controls.insertWidget(controls.count() - 3, self._classify_button)
+
+            self._edit_panel = ClassEditPanel(self._gl)
+            self._edit_panel.draw_tool_changed.connect(self._gl.set_draw_tool)
+            self._edit_panel.rules_changed.connect(self._mark_edit_pending)
+            self._edit_panel.crop_regions_changed.connect(self._mark_edit_pending)
+            self._edit_panel.preview_requested.connect(self._apply_edit_rules)
+            self._edit_panel.reset_preview_requested.connect(self._reset_edit_preview)
+            self._edit_panel.add_box_requested.connect(self._on_add_box_rule)
+            self._edit_panel.save_requested.connect(self._on_save_class_rules)
+            self._edit_panel.load_requested.connect(self._on_load_class_rules)
+            self._edit_panel.export_requested.connect(self._on_export_reclassified)
+            self._edit_panel.crop_requested.connect(self._on_export_cropped)
+            self._gl.lasso_completed.connect(self._on_lasso_completed)
+            self._edit_panel.show()
 
         # Floating classification legend over the viewport (top-right):
         # an inline bar with up to 19 swatch+label pairs eats half the
@@ -1236,10 +1651,10 @@ class PointCloud3DViewer(BaseViewer):
         ramp_row = QHBoxLayout()
         ramp_row.setContentsMargins(0, 0, 0, 0)
         ramp_row.setSpacing(6)
-        ramp = QLabel()
-        ramp.setPixmap(QPixmap.fromImage(elevation_ramp_image()))
-        ramp.setFixedSize(14, 122)
-        ramp_row.addWidget(ramp, 0, Qt.AlignmentFlag.AlignTop)
+        self._elev_ramp_label = QLabel()
+        self._elev_ramp_label.setPixmap(QPixmap.fromImage(elevation_ramp_image()))
+        self._elev_ramp_label.setFixedSize(14, 122)
+        ramp_row.addWidget(self._elev_ramp_label, 0, Qt.AlignmentFlag.AlignTop)
         ticks = QVBoxLayout()
         ticks.setContentsMargins(0, 0, 0, 0)
         ticks.setSpacing(0)
@@ -1374,8 +1789,14 @@ class PointCloud3DViewer(BaseViewer):
             return
 
         self._gl.hide()
-        loader = _PointCloudLoader(tiles, on_progress=self.load_progress.emit)
-        self.start_async_load(loader.run, self._on_loaded, self._on_failed)
+        self._hidden_classes = set()
+        self._source_file = (
+            str(payload["file"])
+            if isinstance(payload, dict) and payload.get("file")
+            else (str(tiles[0]["file"]) if len(tiles) == 1 and isinstance(tiles[0], dict) and tiles[0].get("file") else None)
+        )
+        self._loader = _PointCloudLoader(tiles, on_progress=self.load_progress.emit)
+        self.start_async_load(self._loader.run, self._on_loaded, self._on_failed)
 
     def capture_image(self, scale: float = SNAPSHOT_SCALE) -> QImage | None:
         """Supersampled viewport plus the control bar and floating legends.
@@ -1437,37 +1858,13 @@ class PointCloud3DViewer(BaseViewer):
         self._sync_elevation_legend()
 
     # -- classification filter -------------------------------------------
-    def _read_hidden_setting(self) -> set[int]:
-        from PySide6.QtCore import QSettings
-
-        from lynceus.ui.settings_keys import (
-            SETTINGS_APP,
-            SETTINGS_ORG,
-            VIEWER_HIDDEN_CLASSES_KEY,
-        )
-
-        raw = QSettings(SETTINGS_ORG, SETTINGS_APP).value(
-            VIEWER_HIDDEN_CLASSES_KEY, "", type=str
-        ) or ""
-        return {int(part) for part in raw.split(",") if part.strip().isdigit()}
-
     def _hidden_codes(self) -> set[int]:
         return set(self._hidden_classes)
 
     def _save_hidden(self, hidden: set[int]) -> None:
-        from PySide6.QtCore import QSettings
-
-        from lynceus.ui.settings_keys import (
-            SETTINGS_APP,
-            SETTINGS_ORG,
-            VIEWER_HIDDEN_CLASSES_KEY,
-        )
-
+        # Keep hidden classes scoped to the current viewer/cloud only so opening
+        # a different cloud always starts with every class visible.
         self._hidden_classes = set(hidden)
-        QSettings(SETTINGS_ORG, SETTINGS_APP).setValue(
-            VIEWER_HIDDEN_CLASSES_KEY,
-            ",".join(str(c) for c in sorted(hidden)),
-        )
 
     def _rebuild_class_menu(self, classes) -> None:
         """One checkbox row per class present in the loaded cloud."""
@@ -1512,12 +1909,18 @@ class PointCloud3DViewer(BaseViewer):
         mode = self._color_combo.currentData()
         if mode == "classification" and self._gl._source_classes is not None:
             codes = self._active_codes()
-            if codes is None or len(codes):
-                # There are points to draw: the empty-filter placeholder may
-                # have hidden the viewport, so bring it back before uploading.
-                self._placeholder.hide()
-                self._gl.show()
+            # Keep the GL viewport and floating class legend visible even when
+            # every class is unchecked; the vertex shader clips hidden classes
+            # in 0 ms so the user can toggle classes back on directly from it.
+            self._placeholder.hide()
+            self._gl.show()
             self._gl.set_active_classes(codes)
+            if codes is None:
+                self._loaded_label.setText(self._count_label(self._gl.source_point_count()))
+            else:
+                cls_arr = self._gl._source_classes
+                vis = int(np.sum(np.isin(cls_arr, list(codes)))) if codes else 0
+                self._loaded_label.setText(self._count_label(vis))
         else:
             self._gl.set_active_classes(None)
         self._sync_class_button()
@@ -1571,15 +1974,17 @@ class PointCloud3DViewer(BaseViewer):
             self._sync_class_row(box)
         self._apply_class_filter()
 
-    def _set_all_classes(self, checked: bool) -> None:
-        for box in self._class_checks.values():
-            box.blockSignals(True)
-            box.setChecked(checked)
-            box.blockSignals(False)
+    def _set_all_classes(self, visible: bool) -> None:
+        for box in (*self._class_checks.values(), *self._legend_checks.values()):
+            if box.isChecked() != visible:
+                box.blockSignals(True)
+                box.setChecked(visible)
+                box.blockSignals(False)
             self._sync_class_row(box)
         self._save_hidden(
-            set() if checked else set(self._class_checks)
+            set() if visible else set(self._class_menu_codes)
         )
+        self._sync_class_button()
         self._apply_class_filter()
 
     def _on_language_changed(self, _code: str = "") -> None:
@@ -1653,8 +2058,13 @@ class PointCloud3DViewer(BaseViewer):
             btn_none.setText(t("None"))
             btn_none.setAutoRaise(True)
             btn_none.clicked.connect(lambda _c=False: self._set_all_classes(False))
+            btn_inv = QToolButton(quick_bar)
+            btn_inv.setText(t("Invert"))
+            btn_inv.setAutoRaise(True)
+            btn_inv.clicked.connect(lambda _c=False: self._invert_classes())
             quick_layout.addWidget(btn_all)
             quick_layout.addWidget(btn_none)
+            quick_layout.addWidget(btn_inv)
             quick_layout.addStretch(1)
             quick_bar.show()
             layout.addWidget(quick_bar)
@@ -1664,7 +2074,7 @@ class PointCloud3DViewer(BaseViewer):
                 if total_cls and code in counts_by_code:
                     pct = 100.0 * counts_by_code[code] / total_cls
                     label_text = f"{label_text} ({pct:.1f}%)"
-                box = QCheckBox(label_text)
+                box = QCheckBox(label_text, self._class_legend)
                 box.setObjectName("viewerLegendText")
                 box.setProperty("classRgb", QColor.fromRgbF(*rgb))
                 box.setIcon(class_swatch_icon(rgb, 14))
@@ -1672,13 +2082,14 @@ class PointCloud3DViewer(BaseViewer):
                 box.toggled.connect(
                     lambda state, c=code: self._on_class_toggled(c, state)
                 )
+                box.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+                box.customContextMenuRequested.connect(
+                    lambda pos, c=code, b=box: self._show_class_context_menu(c, b.mapToGlobal(pos))
+                )
                 self._sync_class_row(box)
                 self._legend_checks[code] = box
-                # Freshly built rows start hidden, and a hidden row is an
-                # "empty" layout item: without show() the legend would size
-                # itself as margins-only before the event loop shows them.
-                box.show()
                 layout.addWidget(box)
+                box.show()
             self._class_legend.show()
             self._place_legend()
         else:
@@ -1689,19 +2100,85 @@ class PointCloud3DViewer(BaseViewer):
         mode = self._bg_modes[self._bg_index]
         self._gl.set_background_mode(mode)
 
-    def _on_axes_toggled(self, checked: bool) -> None:
-        self._gl.set_axes_visible(checked)
-
-    def _set_all_classes(self, visible: bool) -> None:
-        if visible:
-            self._hidden_classes.clear()
-        else:
-            self._hidden_classes.update(self._class_menu_codes)
-        self._write_hidden_setting()
-        self._sync_class_checks()
-        self._sync_legend_checks()
+    def _invert_classes(self) -> None:
+        new_hidden = {
+            c for c in self._class_menu_codes if c not in self._hidden_classes
+        }
+        for code, box in self._class_checks.items():
+            vis = code not in new_hidden
+            box.blockSignals(True)
+            box.setChecked(vis)
+            box.blockSignals(False)
+            self._sync_class_row(box)
+        for code, box in self._legend_checks.items():
+            vis = code not in new_hidden
+            box.blockSignals(True)
+            box.setChecked(vis)
+            box.blockSignals(False)
+            self._sync_class_row(box)
+        self._save_hidden(new_hidden)
         self._sync_class_button()
         self._apply_class_filter()
+
+    def _solo_class(self, target_code: int) -> None:
+        new_hidden = {c for c in self._class_menu_codes if c != target_code}
+        for code, box in self._class_checks.items():
+            vis = code == target_code
+            box.blockSignals(True)
+            box.setChecked(vis)
+            box.blockSignals(False)
+            self._sync_class_row(box)
+        for code, box in self._legend_checks.items():
+            vis = code == target_code
+            box.blockSignals(True)
+            box.setChecked(vis)
+            box.blockSignals(False)
+            self._sync_class_row(box)
+        self._save_hidden(new_hidden)
+        self._sync_class_button()
+        self._apply_class_filter()
+
+    def _show_class_context_menu(self, code: int, global_pos) -> None:
+        menu = QMenu(self)
+        act_solo = menu.addAction(t("Solo"))
+        act_all = menu.addAction(t("Show all classes"))
+        act_inv = menu.addAction(t("Invert"))
+        chosen = menu.exec(global_pos)
+        if chosen == act_solo:
+            self._solo_class(code)
+        elif chosen == act_all:
+            self._set_all_classes(True)
+        elif chosen == act_inv:
+            self._invert_classes()
+
+    def _set_preset_view(self, yaw: float, pitch: float) -> None:
+        gl = self._gl
+        if hasattr(gl, "_yaw") and hasattr(gl, "_pitch"):
+            gl._yaw = float(yaw)
+            gl._pitch = float(pitch)
+            gl.update()
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.toLocalFile().lower().endswith((".las", ".laz")):
+                    event.acceptProposedAction()
+                    return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:
+        for url in event.mimeData().urls():
+            path = url.toLocalFile()
+            if path.lower().endswith((".las", ".laz")):
+                from pathlib import Path
+
+                self.set_payload({"file": path, "name": Path(path).name, "kind": "point_cloud"})
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
+    def _on_axes_toggled(self, checked: bool) -> None:
+        self._gl.set_axes_visible(checked)
 
     def _sync_legend_checks(self) -> None:
         """Reflect the current filter on the legend checkboxes."""
@@ -1874,19 +2351,604 @@ class PointCloud3DViewer(BaseViewer):
         self._sync_elevation_legend()
 
     def _sync_elevation_legend(self) -> None:
+        mode = str(self._color_combo.currentData() or "")
         visible = (
             self._elev_range_values is not None
-            and self._color_combo.currentData() == "elevation"
+            and (mode == "elevation" or mode.startswith("scalar:"))
         )
+        if visible:
+            if mode.startswith("scalar:"):
+                scalar_name = mode[len("scalar:") :]
+                self._elev_title.setText(self._format_scalar_label(scalar_name))
+                self._elev_ramp_label.setPixmap(
+                    QPixmap.fromImage(self._scalar_ramp_image(scalar_name))
+                )
+            else:
+                self._elev_title.setText(t("Elevation (m)"))
+                self._elev_ramp_label.setPixmap(QPixmap.fromImage(elevation_ramp_image()))
         self._elev_legend.setVisible(visible)
         if visible:
             self._place_legend()
+
+    @staticmethod
+    def _format_scalar_label(name: str) -> str:
+        clean = str(name or "").strip()
+        if len(clean) <= 6:
+            return clean.upper()
+        return clean.replace("_", " ").title()
+
+    @staticmethod
+    def _scalar_ramp_image(scalar_name: str, width: int = 14, height: int = 122) -> QImage:
+        from PySide6.QtGui import QColor, QLinearGradient, QPainter
+        from lynceus.ui.viewers.point_cloud_loader import ramp_stops_for_scalar
+
+        img = QImage(width, height, QImage.Format.Format_ARGB32)
+        img.fill(Qt.GlobalColor.transparent)
+        grad = QLinearGradient(0, height - 1, 0, 0)
+        for pos, hx in ramp_stops_for_scalar(scalar_name):
+            grad.setColorAt(max(0.0, min(1.0, float(pos))), QColor(hx))
+        painter = QPainter(img)
+        painter.fillRect(0, 0, width, height, grad)
+        painter.end()
+        return img
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._place_legend()
         self._place_stats_chip()
         self._place_section_panel()
+        self._place_edit_panel()
+
+    def _place_edit_panel(self) -> None:
+        if self._edit_panel is None or not self._edit_panel.isVisible():
+            return
+        margin = 8
+        self._edit_panel.adjustSize()
+        self._edit_panel.move(margin, margin)
+        self._edit_panel.raise_()
+
+    def _on_classify_panel_toggled(self, visible: bool) -> None:
+        if self._edit_panel is None:
+            return
+        self._edit_panel.setVisible(visible)
+        if not visible:
+            self._gl.set_lasso_mode(False)
+        else:
+            self._place_edit_panel()
+        self._update_saved_overlays()
+
+    def _on_lasso_completed(self, payload) -> None:
+        if self._edit_panel is None:
+            return
+        poly_ndc, mvp_view = payload
+        ox, oy, oz = (float(v) for v in self._source_origin)
+        mvp_v = np.array(mvp_view, dtype=np.float64)
+        mvp_world = mvp_v.copy()
+        mvp_world[:, 3] = (
+            mvp_world[:, 3]
+            - mvp_world[:, 0] * ox
+            - mvp_world[:, 1] * oy
+            - mvp_world[:, 2] * oz
+        )
+        # Unproject polygon vertices to 3D world coordinates at the median depth
+        # of cloud points inside the polygon so the outline stays anchored in 3D.
+        preview_world_pts: list[list[float]] = []
+        try:
+            inv_mvp = np.linalg.inv(mvp_v)
+            anchor_z = 0.0
+            base_pos = self._gl._source_positions
+            if base_pos is not None and base_pos.shape[0] > 0:
+                step = max(1, base_pos.shape[0] // 50_000)
+                sample = base_pos[::step].astype(np.float64)
+                hom = np.empty((sample.shape[0], 4), dtype=np.float64)
+                hom[:, :3] = sample
+                hom[:, 3] = 1.0
+                clip = hom @ mvp_v.T
+                w_arr = clip[:, 3]
+                ok = w_arr > 1e-6
+                if np.any(ok):
+                    nx = clip[ok, 0] / w_arr[ok]
+                    ny = clip[ok, 1] / w_arr[ok]
+                    nz = clip[ok, 2] / w_arr[ok]
+                    in_depth = (nz >= -1.0) & (nz <= 1.0)
+                    from lynceus.processing.class_rules import _points_in_polygon_2d
+
+                    hit = in_depth & _points_in_polygon_2d(nx, ny, poly_ndc)
+                    if np.any(hit):
+                        anchor_z = float(np.median(nz[hit]))
+                    elif np.any(in_depth):
+                        anchor_z = float(np.median(nz[in_depth]))
+            ndc_hom = np.array(
+                [[float(x), float(y), anchor_z, 1.0] for x, y in poly_ndc],
+                dtype=np.float64,
+            )
+            world_h = ndc_hom @ inv_mvp.T
+            world_w = world_h[:, 3:4]
+            if np.all(np.abs(world_w) > 1e-9):
+                pts_view = world_h[:, :3] / world_w
+                pts_world = pts_view + np.array([ox, oy, oz], dtype=np.float64)
+                preview_world_pts = pts_world.tolist()
+        except Exception:
+            preview_world_pts = []
+        geom = {
+            "type": "screen_lasso",
+            "polygon_ndc": poly_ndc,
+            "mvp": mvp_world.tolist(),
+        }
+        if preview_world_pts:
+            geom["preview_world_pts"] = preview_world_pts
+        if self._edit_panel.active_mode() == "crop":
+            self._edit_panel.add_crop_region(geom)
+            self._edit_panel.set_status(t("Crop lasso added."))
+        else:
+            self._edit_panel.add_rule(geom)
+            self._edit_panel.set_status(t("Lasso rule added."))
+
+    def _on_add_box_rule(self) -> None:
+        base_pos = self._original_positions if self._original_positions is not None else self._gl._source_positions
+        if self._edit_panel is None or base_pos is None:
+            return
+        from lynceus.ui.viewers.class_edit_panel import _BoxRuleDialog
+
+        pts = base_pos.astype(np.float64) + self._source_origin
+        lo = pts.min(axis=0)
+        hi = pts.max(axis=0)
+        dlg = _BoxRuleDialog(
+            (float(lo[0]), float(lo[1]), float(lo[2]), float(hi[0]), float(hi[1]), float(hi[2])),
+            parent=self,
+        )
+        if dlg.exec() != dlg.DialogCode.Accepted:
+            return
+        geom = {"type": "box", "bounds": dlg.bounds()}
+        if self._edit_panel.active_mode() == "crop":
+            self._edit_panel.add_crop_region(geom)
+            self._edit_panel.set_status(t("Crop box added."))
+        else:
+            self._edit_panel.add_rule(geom)
+            self._edit_panel.set_status(t("Box rule added."))
+
+    def _on_camera_changed_overlays(self) -> None:
+        self._update_measure_overlay()
+        self._update_saved_overlays()
+
+    def _update_saved_overlays(self) -> None:
+        overlay = self._gl._lasso_overlay
+        if self._edit_panel is None or not self._edit_panel.isVisible():
+            overlay.set_saved_overlays([], [], [])
+            return
+        vw = max(1, self._gl.width())
+        vh = max(1, self._gl.height())
+        ox, oy, oz = (float(v) for v in self._source_origin)
+        polys: list[tuple[QPolygonF, QColor, Qt.PenStyle, str]] = []
+        lines: list[tuple[QPointF, QPointF, QColor, Qt.PenStyle]] = []
+        tags: list[tuple[QPointF, QColor, str]] = []
+
+        edge_pairs = (
+            (0, 1), (1, 3), (3, 2), (2, 0),
+            (4, 5), (5, 7), (7, 6), (6, 4),
+            (0, 4), (1, 5), (2, 6), (3, 7),
+        )
+
+        def _append_shape(entry: dict, color: QColor, style: Qt.PenStyle, label: str) -> None:
+            if not entry.get("enabled", True):
+                return
+            kind = str(entry.get("type") or "").lower()
+            if kind == "screen_lasso":
+                world_pts = entry.get("preview_world_pts")
+                if world_pts and len(world_pts) >= 3:
+                    pts: list[QPointF] = []
+                    for wp in world_pts:
+                        p_view = np.array(
+                            [float(wp[0]) - ox, float(wp[1]) - oy, float(wp[2]) - oz],
+                            dtype=np.float64,
+                        )
+                        sp = self._gl.project_point_to_screen(p_view)
+                        if sp is not None:
+                            pts.append(sp)
+                    if len(pts) < 3:
+                        return
+                else:
+                    ndc = entry.get("polygon_ndc") or []
+                    if len(ndc) < 3:
+                        return
+                    pts = [
+                        QPointF((float(x) + 1.0) * 0.5 * vw, (1.0 - float(y)) * 0.5 * vh)
+                        for x, y in ndc
+                    ]
+                polys.append((QPolygonF(pts), color, style, label))
+                cx = sum(p.x() for p in pts) / len(pts)
+                cy = sum(p.y() for p in pts) / len(pts)
+                tags.append((QPointF(cx, cy), color, label))
+            elif kind == "box":
+                b = entry.get("bounds")
+                if not b or len(b) != 6:
+                    return
+                x0, y0, z0, x1, y1, z1 = (float(v) for v in b)
+                corners = [
+                    np.array([x - ox, y - oy, z - oz], dtype=np.float64)
+                    for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)
+                ]
+                proj = [self._gl.project_point_to_screen(c) for c in corners]
+                for i0, i1 in edge_pairs:
+                    if proj[i0] is not None and proj[i1] is not None:
+                        lines.append((proj[i0], proj[i1], color, style))  # type: ignore[arg-type]
+                center = self._gl.project_point_to_screen(
+                    np.array([0.5 * (x0 + x1) - ox, 0.5 * (y0 + y1) - oy, 0.5 * (z0 + z1) - oz])
+                )
+                if center is not None:
+                    tags.append((center, color, label))
+
+        for idx, r in enumerate(self._edit_panel.rules(), start=1):
+            _append_shape(
+                r,
+                QColor(34, 197, 94, 220),
+                Qt.PenStyle.SolidLine,
+                f"#{idx} cls {r.get('target_class', '?')}",
+            )
+        for idx, r in enumerate(self._edit_panel.crop_regions(), start=1):
+            is_sub = str(r.get("op") or "add") == "subtract"
+            _append_shape(
+                r,
+                QColor(248, 113, 113, 220) if is_sub else QColor(56, 189, 248, 220),
+                Qt.PenStyle.DashLine if is_sub else Qt.PenStyle.SolidLine,
+                f"#{idx} {'−' if is_sub else '+'}",
+            )
+
+        overlay.set_saved_overlays(polys, lines, tags)
+        if overlay.has_content():
+            overlay.setGeometry(self._gl.rect())
+            overlay.show()
+            overlay.raise_()
+
+    def _mark_edit_pending(self) -> None:
+        if self._edit_panel is not None:
+            self._edit_panel.set_status(t("Pending changes — click Preview."))
+            self._update_saved_overlays()
+
+    def _reset_edit_preview(self) -> None:
+        if self._edit_panel is None or self._original_positions is None:
+            return
+        self._edit_gen = int(getattr(self, "_edit_gen", 0)) + 1
+        self._gl._source_positions = self._original_positions
+        self._gl._source_rgb = self._original_rgb
+        self._gl._source_classes = self._original_classes
+        self._gl._display_order = None
+        self._stats_positions = self._original_positions
+        self._stats_classes = self._original_classes
+        if self._original_classes is not None:
+            self._rebuild_class_menu(self._original_classes)
+        self._apply_class_filter()
+        self._request_gl_upload()
+        self._edit_panel.set_status(t("Original preview restored."))
+
+    def _apply_edit_rules(self) -> None:
+        if self._edit_panel is None or self._original_positions is None:
+            return
+        full_pos = self._original_positions
+        full_rgb = self._original_rgb
+        full_cls = self._original_classes
+        origin = np.asarray(self._source_origin, dtype=np.float64)
+        rules = [dict(r) for r in self._edit_panel.rules()]
+        regions = [dict(r) for r in self._edit_panel.crop_regions() if r.get("enabled", True)]
+        crop_mode = self._edit_panel.crop_mode()
+        gen = int(getattr(self, "_edit_gen", 0)) + 1
+        self._edit_gen = gen
+        self._edit_panel.set_status(t("Processing preview..."))
+
+        def _work(cancelled):
+            if cancelled.is_set():
+                return None
+            from lynceus.processing.class_rules import apply_class_rules, compute_rules_mask
+
+            need_world = bool(rules or regions)
+            xyz_world = (
+                (full_pos.astype(np.float64) + origin)
+                if need_world
+                else None
+            )
+            cls_out = full_cls
+            changed = 0
+            if full_cls is not None:
+                if rules and xyz_world is not None:
+                    cls_out = apply_class_rules(xyz_world, full_cls, rules)
+                    changed = int(np.sum(cls_out != full_cls))
+                else:
+                    cls_out = full_cls
+            if cancelled.is_set():
+                return None
+            if regions and xyz_world is not None:
+                mask = compute_rules_mask(xyz_world, regions)
+                if crop_mode == "remove":
+                    mask = ~mask
+                disp_pos = full_pos[mask]
+                disp_rgb = full_rgb[mask] if full_rgb is not None else None
+                disp_cls = cls_out[mask] if cls_out is not None else None
+                kept = int(disp_pos.shape[0])
+                total = int(full_pos.shape[0])
+            else:
+                disp_pos = full_pos
+                disp_rgb = full_rgb
+                disp_cls = cls_out
+                kept = int(full_pos.shape[0])
+                total = kept
+            return gen, disp_pos, disp_rgb, disp_cls, changed, kept, total, bool(regions)
+
+        def _done(result) -> None:
+            if result is None or self._edit_panel is None:
+                return
+            r_gen, disp_pos, disp_rgb, disp_cls, changed, kept, total, has_regions = result
+            if r_gen != getattr(self, "_edit_gen", 0):
+                return
+            self._gl._source_positions = disp_pos
+            self._gl._source_rgb = disp_rgb
+            self._gl._source_classes = disp_cls
+            self._gl._display_order = None
+            self._stats_positions = disp_pos
+            self._stats_classes = disp_cls
+            if disp_cls is not None:
+                self._rebuild_class_menu(disp_cls)
+            self._apply_class_filter()
+            self._request_gl_upload()
+            if has_regions:
+                self._edit_panel.set_status(
+                    t("{k} / {t} preview pts kept.").format(k=f"{kept:,}", t=f"{total:,}")
+                )
+            else:
+                self._edit_panel.set_status(
+                    t("{n} preview points reclassified.").format(n=f"{changed:,}")
+                )
+
+        def _err(message: str) -> None:
+            if self._edit_panel is not None:
+                self._edit_panel.set_status(str(message))
+
+        self.start_async_load(_work, _done, _err, show_loading=False)
+
+    def _on_save_class_rules(self) -> None:
+        if self._edit_panel is None:
+            return
+        from PySide6.QtWidgets import QFileDialog
+
+        from lynceus.processing.class_rules import save_rules
+
+        path, _ = QFileDialog.getSaveFileName(
+            self, t("Save Classification Rules"), "class_rules.json", "JSON (*.json)"
+        )
+        if not path:
+            return
+        save_rules(path, self._edit_panel.rules())
+        self._edit_panel.set_status(t("Rules saved."))
+
+    def _on_load_class_rules(self) -> None:
+        if self._edit_panel is None:
+            return
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+        from lynceus.processing.class_rules import load_rules
+
+        path, _ = QFileDialog.getOpenFileName(
+            self, t("Load Classification Rules"), "", "JSON (*.json)"
+        )
+        if not path:
+            return
+        try:
+            rules = load_rules(path)
+        except Exception as exc:
+            QMessageBox.critical(self, t("Load Classification Rules"), str(exc))
+            return
+        self._edit_panel.set_rules(rules)
+        self._edit_panel.set_status(t("Loaded {n} rules.").format(n=len(rules)))
+
+    def _on_measure_toggled(self, enabled: bool) -> None:
+        self._measure_world_pts.clear()
+        self._gl.set_measure_mode(enabled)
+
+    def _update_measure_overlay(self) -> None:
+        if not self._measure_world_pts:
+            return
+        screen_pts: list[QPointF] = []
+        for p in self._measure_world_pts:
+            sp = self._gl.project_point_to_screen(p)
+            if sp is not None:
+                screen_pts.append(sp)
+        if not screen_pts:
+            self._gl._lasso_overlay.set_measure([], "")
+            return
+        if len(self._measure_world_pts) == 2:
+            d = self._measure_world_pts[1] - self._measure_world_pts[0]
+            dist_3d = float(np.linalg.norm(d))
+            dist_h = float(np.hypot(d[0], d[1]))
+            dz = float(d[2])
+            slope_deg = float(np.degrees(np.arctan2(abs(dz), max(1e-9, dist_h))))
+            label = f"3D: {dist_3d:.2f} m · H: {dist_h:.2f} m · ΔZ: {dz:+.2f} m · {slope_deg:.1f}°"
+        else:
+            label = t("Pick second point...")
+        self._gl._lasso_overlay.set_measure(screen_pts, label)
+
+    def _on_measure_picked(self, xyz_view: np.ndarray) -> None:
+        if len(self._measure_world_pts) >= 2:
+            self._measure_world_pts.clear()
+        self._measure_world_pts.append(np.asarray(xyz_view, dtype=np.float64))
+        self._update_measure_overlay()
+
+    def _on_export_cropped(self) -> None:
+        if self._edit_panel is None:
+            return
+        from pathlib import Path
+
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+        if not self._source_file or not Path(self._source_file).is_file():
+            QMessageBox.warning(
+                self,
+                t("Export Cropped LAS/LAZ"),
+                t("Export requires a single source LAS/LAZ file."),
+            )
+            return
+        regions = [dict(r) for r in self._edit_panel.crop_regions()]
+        if not any(r.get("enabled", True) for r in regions):
+            QMessageBox.warning(
+                self,
+                t("Export Cropped LAS/LAZ"),
+                t("Add and enable at least one region in the Crop tab."),
+            )
+            return
+        crop_mode = self._edit_panel.crop_mode()
+        src_file = str(self._source_file)
+        default_name = f"{Path(src_file).stem}_cropped.laz"
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            t("Export Cropped Point Cloud"),
+            default_name,
+            "LAZ (*.laz);;LAS (*.las)",
+        )
+        if not dest:
+            return
+
+        self._edit_panel.set_status(t("Exporting cropped cloud..."))
+
+        def _work(cancelled):
+            import laspy
+
+            from lynceus.processing.class_rules import compute_rules_mask
+
+            kept = 0
+            with laspy.open(src_file) as reader:
+                hdr = reader.header.copy()
+                with laspy.open(dest, mode="w", header=hdr) as writer:
+                    for chunk in reader.chunk_iterator(500_000):
+                        if cancelled.is_set():
+                            return None
+                        xyz = np.column_stack(
+                            (
+                                np.asarray(chunk.x, dtype=np.float64),
+                                np.asarray(chunk.y, dtype=np.float64),
+                                np.asarray(chunk.z, dtype=np.float64),
+                            )
+                        )
+                        mask = compute_rules_mask(xyz, regions)
+                        if crop_mode == "remove":
+                            mask = ~mask
+                        if np.any(mask):
+                            kept += int(np.sum(mask))
+                            writer.write_points(chunk[mask])
+            return kept
+
+        def _done(kept) -> None:
+            if kept is None:
+                return
+            msg = t("Cropped ({n} pts kept).").format(n=f"{int(kept):,}")
+            if self._edit_panel is not None:
+                self._edit_panel.set_status(msg)
+            QMessageBox.information(
+                self,
+                t("Export Cropped LAS/LAZ"),
+                f"{Path(dest).name}\n{msg}",
+            )
+
+        def _err(exc_msg: str) -> None:
+            if self._edit_panel is not None:
+                self._edit_panel.set_status(str(exc_msg))
+            QMessageBox.critical(self, t("Export Cropped LAS/LAZ"), str(exc_msg))
+
+        self.start_async_load(_work, _done, _err, show_loading=False)
+
+    def _on_export_reclassified(self) -> None:
+        if self._edit_panel is None:
+            return
+        from pathlib import Path
+
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+        if not self._source_file or not Path(self._source_file).is_file():
+            QMessageBox.warning(
+                self,
+                t("Export LAS/LAZ"),
+                t("Export requires a single source LAS/LAZ file."),
+            )
+            return
+        rules = [dict(r) for r in self._edit_panel.rules()]
+        if not rules:
+            QMessageBox.warning(
+                self,
+                t("Export LAS/LAZ"),
+                t("No classification rules to apply."),
+            )
+            return
+        src_file = str(self._source_file)
+        default_name = f"{Path(src_file).stem}_reclassified.laz"
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            t("Export Reclassified Point Cloud"),
+            default_name,
+            "LAZ (*.laz);;LAS (*.las)",
+        )
+        if not dest:
+            return
+
+        self._edit_panel.set_status(t("Exporting reclassified cloud..."))
+
+        def _work(cancelled):
+            import laspy
+
+            from lynceus.processing.class_rules import apply_class_rules
+
+            max_target = max(
+                (int(r.get("target_class", 0)) for r in rules if r.get("enabled", True)),
+                default=0,
+            )
+            total_changed = 0
+            with laspy.open(src_file) as reader:
+                hdr = reader.header.copy()
+                if max_target > 31 and hdr.point_format.id < 6:
+                    hdr.point_format = laspy.PointFormat(6)
+                    hdr.version = laspy.header.Version(1, 4)
+                with laspy.open(dest, mode="w", header=hdr) as writer:
+                    for chunk in reader.chunk_iterator(500_000):
+                        if cancelled.is_set():
+                            return None
+                        xyz = np.column_stack(
+                            (
+                                np.asarray(chunk.x, dtype=np.float64),
+                                np.asarray(chunk.y, dtype=np.float64),
+                                np.asarray(chunk.z, dtype=np.float64),
+                            )
+                        )
+                        cls_in = np.asarray(chunk.classification, dtype=np.uint8)
+                        cls_out = apply_class_rules(xyz, cls_in, rules)
+                        total_changed += int(np.sum(cls_out != cls_in))
+                        if hdr.point_format.id != reader.header.point_format.id:
+                            rec = laspy.ScaleAwarePointRecord.zeros(
+                                len(chunk), header=hdr
+                            )
+                            rec.x = chunk.x
+                            rec.y = chunk.y
+                            rec.z = chunk.z
+                            rec.classification = cls_out
+                            writer.write_points(rec)
+                        else:
+                            chunk.classification = cls_out
+                            writer.write_points(chunk)
+            return total_changed
+
+        def _done(total_changed) -> None:
+            if total_changed is None:
+                return
+            msg = t("Exported ({n} pts changed).").format(n=f"{int(total_changed):,}")
+            if self._edit_panel is not None:
+                self._edit_panel.set_status(msg)
+            QMessageBox.information(
+                self,
+                t("Export LAS/LAZ"),
+                f"{Path(dest).name}\n{msg}",
+            )
+
+        def _err(exc_msg: str) -> None:
+            if self._edit_panel is not None:
+                self._edit_panel.set_status(str(exc_msg))
+            QMessageBox.critical(self, t("Export LAS/LAZ"), str(exc_msg))
+
+        self.start_async_load(_work, _done, _err, show_loading=False)
 
     def _on_density_changed(self, value: int) -> None:
         self._density_label.setText(f"{value}%")
@@ -1901,7 +2963,18 @@ class PointCloud3DViewer(BaseViewer):
             self._stats_chip.hide()
             self._close_section()
             return
-        positions, rgb, classes, display_order = data
+        positions, rgb, classes = data[:3]
+        display_order = data[3]
+        for idx in range(self._color_combo.count() - 1, -1, -1):
+            item_data = str(self._color_combo.itemData(idx) or "")
+            if item_data.startswith("scalar:"):
+                self._color_combo.removeItem(idx)
+        extra_scalars = getattr(getattr(self, "_loader", None), "extra_scalars", {}) or {}
+        self._gl.set_extra_scalars(extra_scalars)
+        for name in extra_scalars:
+            self._color_combo.addItem(self._format_scalar_label(name), f"scalar:{name}")
+        if extra_scalars:
+            self._color_combo.setMinimumWidth(140)
         rgb_index = self._color_combo.findData("rgb")
         class_index = self._color_combo.findData("classification")
         self._color_combo.model().item(rgb_index).setEnabled(rgb is not None)
@@ -1928,29 +3001,43 @@ class PointCloud3DViewer(BaseViewer):
         self._class_button.setVisible(mode == "classification")
         self._rebuild_class_menu(classes)
         self._gl.set_points(positions, rgb, classes, display_order, mode)
+        self._source_origin = np.asarray(
+            getattr(getattr(self, "_loader", None), "origin", np.zeros(3)),
+            dtype=np.float64,
+        )
+        self._original_positions = positions
+        self._original_rgb = rgb
+        self._original_classes = (
+            np.asarray(classes, dtype=np.uint8).copy() if classes is not None else None
+        )
         self._loaded_label.setText(f"{self._gl.point_count():,} pts")
         self._stats_positions = positions
         self._stats_classes = classes
         self._refresh_stats_chip()
         self._apply_class_filter()
+        self._place_edit_panel()
 
     def _request_gl_upload(self) -> None:
         source_positions = self._gl._source_positions
         if source_positions is None:
             return
         color_mode = self._gl.color_mode()
-        active_codes = self._gl.active_class_codes()
-        positions, rgb, classes = filter_points_by_class(
-            source_positions,
-            self._gl._source_rgb,
-            self._gl._source_classes,
-            active_codes,
-        )
+        # Keep all points in the 16 B/pt VBO; the vertex shader filters classes
+        # via uClassVisible[256] in 0 ms without rebuilding GPU buffers.
+        positions = source_positions
+        rgb = self._gl._source_rgb
+        classes = self._gl._source_classes
+        scalar_source = None
+        if color_mode.startswith("scalar:"):
+            scalar_name = color_mode[len("scalar:") :]
+            raw_scalar = (getattr(self._gl, "_source_scalars", None) or {}).get(
+                scalar_name
+            )
+            if raw_scalar is not None and raw_scalar.shape[0] == source_positions.shape[0]:
+                scalar_source = raw_scalar
         self._gl.cancel_pending_points_upload()
         total = positions.shape[0]
         if total == 0:
-            # Every class is switched off: say so instead of showing a stale
-            # cloud from the previous filter state.
             self._progress.hide()
             self._gl.hide()
             self._loaded_label.setText(self._count_label(0))
@@ -1958,34 +3045,52 @@ class PointCloud3DViewer(BaseViewer):
             return
         count = max(1, int(total * self._gl.density() / 100))
         order = self._gl._display_order
-        if count < total and (
-            active_codes is not None
-            or order is None
-            or order.shape[0] != total
+        if (
+            (count < total or total > self._gl.lod_target_points)
+            and (order is None or order.shape[0] != total)
         ):
-            # Built on first subsampled draw only (density < 100). A class
-            # filter changes the point set, so the cached order no longer
-            # indexes it.
             order = _shuffled_order(total)
-            if active_codes is None:
-                self._gl._display_order = order
+            self._gl._display_order = order
 
         def prepare(cancelled):
             if cancelled.is_set():
                 return None
-            indices = order[:count] if count < total else None
+            from lynceus.ui.viewers.point_cloud_loader import _pack_vertices_rgba8
+
+            indices = (
+                order[:count]
+                if (count < total or (order is not None and total > self._gl.lod_target_points))
+                else None
+            )
             selected_positions = positions if indices is None else positions[indices]
             selected_rgb = rgb if indices is None or rgb is None else rgb[indices]
             selected_classes = (
                 classes if indices is None or classes is None else classes[indices]
             )
-            data = _interleaved_points(
-                selected_positions, selected_rgb, selected_classes, color_mode
+            selected_scalar = (
+                scalar_source
+                if indices is None or scalar_source is None
+                else scalar_source[indices]
             )
-            # Same subset the colors are normalized against: the legend
-            # must describe exactly the ramp on screen.
-            z_min = float(selected_positions[:, 2].min())
-            z_max = float(selected_positions[:, 2].max())
+            data = _pack_vertices_rgba8(
+                selected_positions,
+                selected_rgb,
+                selected_classes,
+                color_mode,
+                scalar_values=selected_scalar,
+            )
+            if selected_scalar is not None:
+                valid = np.isfinite(selected_scalar) & (
+                    selected_scalar != np.float32(-9999.0)
+                )
+                if np.any(valid):
+                    z_min = float(selected_scalar[valid].min())
+                    z_max = float(selected_scalar[valid].max())
+                else:
+                    z_min, z_max = 0.0, 1.0
+            else:
+                z_min = float(selected_positions[:, 2].min())
+                z_max = float(selected_positions[:, 2].max())
             return data, count, z_min, z_max
 
         def prepared(result) -> None:

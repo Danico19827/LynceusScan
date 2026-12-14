@@ -17,6 +17,7 @@ from lynceus.ui.settings_keys import (
     ACCEL_MODE_KEY,
     CPU_PERCENT_DEFAULT,
     CPU_PERCENT_KEY,
+    KEEP_INTERMEDIATES_DEFAULT,
     KEEP_INTERMEDIATES_KEY,
     MEMORY_PERCENT_DEFAULT,
     MEMORY_PERCENT_KEY,
@@ -86,7 +87,9 @@ def _run_preferences() -> dict:
         "acceleration_mode": mode,
         "acceleration_backend": backend,
         "acceleration_device": settings.value(ACCEL_DEVICE_KEY, "") or "",
-        "keep_intermediates": _setting_bool(KEEP_INTERMEDIATES_KEY, False),
+        "keep_intermediates": _setting_bool(
+            KEEP_INTERMEDIATES_KEY, KEEP_INTERMEDIATES_DEFAULT
+        ),
         "operator": {"name": op_name, "org": op_org}
         if (op_name or op_org)
         else None,

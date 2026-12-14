@@ -65,30 +65,52 @@ PROCESSING_SPECS = {
             "options": [
                 ("NDVI -- Plant Vigor & Biomass (NIR / Red)", "ndvi"),
                 ("NDRE -- Chlorophyll & Nitrogen (NIR / Red Edge)", "ndre"),
+                ("CIre -- Chlorophyll Red-Edge Index (NIR / Red Edge)", "cire"),
                 ("GNDVI -- Canopy Greenness (NIR / Green)", "gndvi"),
                 ("SAVI -- Soil-Adjusted Vegetation (sparse cover)", "savi"),
+                ("MSAVI2 -- Self-Adjusting Soil Vegetation (crops)", "msavi2"),
                 ("EVI -- Dense Canopy Vigor (Blue / Red / NIR)", "evi"),
                 ("NDWI -- Open Water Bodies (Green / NIR)", "ndwi"),
+                ("MNDWI -- Modified Water Index (Green / SWIR-1)", "mndwi"),
+                ("NDTI -- Water Turbidity & Sediments (Red / Green)", "ndti"),
+                ("NDSI -- Snow & Ice Cover (Green / SWIR-1)", "ndsi"),
                 ("NDMI -- Vegetation Moisture Stress (NIR / SWIR-1)", "ndmi"),
                 ("NBR -- Burn Severity & Fire Scars (NIR / SWIR-2)", "nbr"),
+                ("NBR2 -- Post-Fire Moisture & Recovery (SWIR-1 / SWIR-2)", "nbr2"),
+                ("BAI -- Burned Area / Fresh Ash (Red / NIR)", "bai"),
                 ("NDBI -- Urban & Built-Up Surfaces (SWIR-1 / NIR)", "ndbi"),
+                ("BSI -- Bare Soil & Erosion (SWIR-1 / Red / NIR / Blue)", "bsi"),
+                ("SI -- Salinity & Salt Flats (Blue / Red)", "si"),
+                ("Clay Minerals -- Hydrothermal Alteration (SWIR-1 / SWIR-2)", "clay"),
+                ("Iron Oxide -- Lithology & Ferric Soil (Red / Blue)", "iron_oxide"),
                 ("VARI -- RGB Visible Greenness (no NIR)", "vari"),
                 ("GLI -- Green Leaf Index (RGB drones)", "gli"),
                 ("Custom -- Normalized (NIR - Red) / (NIR + Red)", "custom"),
             ],
             "option_hints": {
-                "ndvi": "Standard vegetation health index (-1 to 1): high on dense green plants, near 0 on bare soil, negative on water.",
-                "ndre": "Sensitive to chlorophyll and nitrogen in dense crops or forests where NDVI saturates (requires Red Edge band).",
-                "gndvi": "Uses Green instead of Red; responds strongly to chlorophyll concentration in mature canopies.",
-                "savi": "Corrects NDVI for exposed bare soil beneath young or sparse vegetation using Soil brightness correction L.",
-                "evi": "Resists soil background and haze in dense tropical or forest canopies (expects 0-1 calibrated reflectance).",
-                "ndwi": "McFeeters Water Index: highlights lakes, rivers, and flooded areas cleanly (values above 0 suggest water).",
-                "ndmi": "Measures leaf water content and drought stress in forests or irrigated fields (requires SWIR-1).",
-                "nbr": "Normalized Burn Ratio: maps fire scars and burn severity across forested landscapes (requires SWIR-2).",
-                "ndbi": "Highlights rooftops, pavement, and exposed non-vegetated soil (requires SWIR-1).",
-                "vari": "Measures plant greenness from regular Red-Green-Blue camera photos with no infrared sensor required.",
-                "gli": "Separates green foliage from bare ground and shadow on standard RGB drone orthomosaics.",
-                "custom": "Computes a normalized ratio (Band A - Band B) / (Band A + Band B) using the NIR and Red channels below.",
+                "ndvi": "Formula: (NIR - Red) / (NIR + Red). Standard vegetation health index (-1 to 1): high on dense green plants, near 0 on bare soil, negative on water.",
+                "ndre": "Formula: (NIR - RedEdge) / (NIR + RedEdge). Sensitive to chlorophyll and nitrogen in dense crops or forests where NDVI saturates.",
+                "cire": "Formula: (NIR / RedEdge) - 1. Quantifies canopy chlorophyll linearly without saturating in dense crops.",
+                "gndvi": "Formula: (NIR - Green) / (NIR + Green). Uses Green instead of Red; responds strongly to chlorophyll concentration in mature canopies.",
+                "savi": "Formula: ((NIR - Red) / (NIR + Red + L)) * (1 + L). Corrects NDVI for exposed bare soil beneath young or sparse vegetation using L.",
+                "msavi2": "Formula: (2*NIR + 1 - sqrt((2*NIR + 1)^2 - 8*(NIR - Red))) / 2. Self-adjusting Soil-Adjusted Vegetation Index for emerging crops.",
+                "evi": "Formula: 2.5 * (NIR - Red) / (NIR + 6*Red - 7.5*Blue + 1). Resists soil background and haze in dense canopies (expects 0-1 reflectance).",
+                "ndwi": "Formula: (Green - NIR) / (Green + NIR). McFeeters Water Index: highlights lakes, rivers, and flooded areas cleanly (> 0 suggests water).",
+                "mndwi": "Formula: (Green - SWIR1) / (Green + SWIR1). Modified NDWI: suppresses urban rooftop and mountain-shadow false positives.",
+                "ndti": "Formula: (Red - Green) / (Red + Green). Normalized Difference Turbidity Index: highlights suspended sediments and muddy plumes.",
+                "ndsi": "Formula: (Green - SWIR1) / (Green + SWIR1). Normalized Difference Snow Index: cleanly separates snow and glaciers from clouds.",
+                "ndmi": "Formula: (NIR - SWIR1) / (NIR + SWIR1). Measures leaf water content and drought stress in forests or irrigated fields.",
+                "nbr": "Formula: (NIR - SWIR2) / (NIR + SWIR2). Normalized Burn Ratio: maps fire scars and burn severity across forested landscapes.",
+                "nbr2": "Formula: (SWIR1 - SWIR2) / (SWIR1 + SWIR2). Modified Burn Ratio: highlights post-fire soil moisture and vegetation recovery.",
+                "bai": "Formula: 1 / ((0.1 - Red)^2 + (0.06 - NIR)^2). Burned Area Index: highlights fresh charcoal and ash immediately after wildfires.",
+                "ndbi": "Formula: (SWIR1 - NIR) / (SWIR1 + NIR). Highlights rooftops, pavement, and exposed non-vegetated soil.",
+                "bsi": "Formula: ((SWIR1 + Red) - (NIR + Blue)) / ((SWIR1 + Red) + (NIR + Blue)). Bare Soil Index: isolates exposed soil, erosion, and dirt roads.",
+                "si": "Formula: sqrt(Blue * Red). Salinity Index: highlights salt crusts, salares, and saline soils in arid basins.",
+                "clay": "Formula: SWIR1 / SWIR2. Clay Minerals Ratio: highlights clay-rich hydrothermal alteration zones and lithology.",
+                "iron_oxide": "Formula: Red / Blue. Iron Oxide Ratio: highlights ferric iron-rich rocks, outcrops, and oxidized soils.",
+                "vari": "Formula: (Green - Red) / (Green + Red - Blue). Measures plant greenness from regular RGB camera photos with no infrared sensor.",
+                "gli": "Formula: (2*Green - Red - Blue) / (2*Green + Red + Blue). Separates green foliage from bare ground and shadow on RGB orthomosaics.",
+                "custom": "Formula: (Band_A - Band_B) / (Band_A + Band_B) using the NIR (A) and Red (B) channel overrides below.",
             },
             "description": "Which spectral index formula to compute across every pixel.",
             "impact": "Selects the spectral bands used and assigns a matching QGIS color palette automatically.",
@@ -225,13 +247,24 @@ PROCESSING_SPECS = {
 _INDEX_BANDS: dict[str, tuple[str, ...]] = {
     "ndvi": ("nir_band", "red_band"),
     "ndre": ("nir_band", "rededge_band"),
+    "cire": ("nir_band", "rededge_band"),
     "gndvi": ("nir_band", "green_band"),
     "savi": ("nir_band", "red_band"),
+    "msavi2": ("nir_band", "red_band"),
     "evi": ("nir_band", "red_band", "blue_band"),
     "ndwi": ("green_band", "nir_band"),
+    "mndwi": ("green_band", "swir1_band"),
+    "ndti": ("red_band", "green_band"),
+    "ndsi": ("green_band", "swir1_band"),
     "ndmi": ("nir_band", "swir1_band"),
     "nbr": ("nir_band", "swir2_band"),
+    "nbr2": ("swir1_band", "swir2_band"),
+    "bai": ("red_band", "nir_band"),
     "ndbi": ("swir1_band", "nir_band"),
+    "bsi": ("swir1_band", "red_band", "nir_band", "blue_band"),
+    "si": ("blue_band", "red_band"),
+    "clay": ("swir1_band", "swir2_band"),
+    "iron_oxide": ("red_band", "blue_band"),
     "vari": ("green_band", "red_band", "blue_band"),
     "gli": ("green_band", "red_band", "blue_band"),
     "custom": ("nir_band", "red_band"),
@@ -260,9 +293,27 @@ _BAND_DEFAULTS: dict[str, int] = {
 _INDEX_TO_RAMP: dict[str, str] = {
     "ndmi": "ndmi",
     "ndre": "ndre",
+    "cire": "ndre",
     "ndwi": "ndwi",
+    "mndwi": "ndwi",
+    "ndti": "ndti",
+    "ndsi": "ndsi",
     "nbr": "nbr",
+    "nbr2": "nbr",
+    "bai": "bai",
     "ndbi": "ndbi",
+    "bsi": "bsi",
+    "si": "si",
+    "clay": "clay",
+    "iron_oxide": "iron_oxide",
+}
+
+_RATIO_CLAMPS: dict[str, tuple[float, float]] = {
+    "bai": (0.0, 2000.0),
+    "cire": (-1.0, 15.0),
+    "si": (0.0, 10.0),
+    "clay": (0.0, 10.0),
+    "iron_oxide": (0.0, 10.0),
 }
 
 
@@ -337,6 +388,10 @@ def barrier_vegetation_index(ctx: dict) -> dict:
         src_nd = float(ds.nodata) if ds.nodata is not None else None
         scale_offsets = band_scale_offsets(src, band_numbers)
         crs_out = clean_crs(ctx.get("crs")) or (str(ds.crs) if ds.crs else None)
+        sample_step = max(
+            1, int(math.sqrt(max(1, (int(ds.width) * int(ds.height)) / 250_000)))
+        )
+        sample_chunks: list[np.ndarray] = []
 
         try:
             with _open_tiled_output(
@@ -349,6 +404,8 @@ def barrier_vegetation_index(ctx: dict) -> dict:
                 1,
                 "float32",
                 metadata=prov_doc,
+                blocksize=512,
+                zlevel=1,
             ) as dst:
                 dst.set_band_description(1, preset.upper())
 
@@ -358,22 +415,25 @@ def barrier_vegetation_index(ctx: dict) -> dict:
                         bw = min(_INDEX_BLOCK, int(ds.width) - c0)
                         win = Window(c0, r0, bw, bh)
                         bands = ds.read(band_numbers, window=win).astype(
-                            np.float64, copy=False
+                            np.float32, copy=False
                         )
 
                         valid = np.ones((bh, bw), dtype=bool)
                         for b_arr in bands:
                             valid &= np.isfinite(b_arr)
-                            valid &= b_arr != nodata
+                            valid &= b_arr != np.float32(nodata)
                             if src_nd is not None and math.isfinite(src_nd):
-                                valid &= b_arr != src_nd
+                                valid &= b_arr != np.float32(src_nd)
 
                         if not valid.any():
                             continue
 
                         for b_i, (sc, off) in enumerate(scale_offsets):
                             if sc != 1.0 or off != 0.0:
-                                bands[b_i, valid] = bands[b_i, valid] * sc + off
+                                bands[b_i, valid] = (
+                                    bands[b_i, valid] * np.float32(sc)
+                                    + np.float32(off)
+                                )
 
                         if preset == "evi" and not evi_uncalibrated:
                             if float(np.max(bands[0][valid])) > 2.0 or float(np.max(bands[1][valid])) > 2.0:
@@ -381,27 +441,89 @@ def barrier_vegetation_index(ctx: dict) -> dict:
 
                         neg_mask = np.zeros((bh, bw), dtype=bool)
                         for b_arr in bands:
-                            neg_mask |= valid & (b_arr < -0.01)
+                            neg_mask |= valid & (b_arr < np.float32(-0.01))
 
                         if preset in ("vari", "gli"):
                             g, r, b = bands[0], bands[1], bands[2]
                             if preset == "vari":
                                 top, bottom = g - r, g + r - b
                             else:
-                                top, bottom = 2.0 * g - r - b, 2.0 * g + r + b
+                                top, bottom = np.float32(2.0) * g - r - b, np.float32(2.0) * g + r + b
+                            with np.errstate(divide="ignore", invalid="ignore"):
+                                ratio = np.where(valid & (bottom != 0.0), top / bottom, np.nan)
                         elif preset == "evi":
                             nir, red, blue = bands[0], bands[1], bands[2]
-                            top = 2.5 * (nir - red)
-                            bottom = nir + 6.0 * red - 7.5 * blue + 1.0
+                            top = np.float32(2.5) * (nir - red)
+                            bottom = (
+                                nir
+                                + np.float32(6.0) * red
+                                - np.float32(7.5) * blue
+                                + np.float32(1.0)
+                            )
+                            with np.errstate(divide="ignore", invalid="ignore"):
+                                ratio = np.where(valid & (bottom != 0.0), top / bottom, np.nan)
+                        elif preset == "bsi":
+                            swir1, red, nir, blue = bands[0], bands[1], bands[2], bands[3]
+                            top = (swir1 + red) - (nir + blue)
+                            bottom = (swir1 + red) + (nir + blue)
+                            with np.errstate(divide="ignore", invalid="ignore"):
+                                ratio = np.where(valid & (bottom != 0.0), top / bottom, np.nan)
+                        elif preset == "msavi2":
+                            nir, red = bands[0], bands[1]
+                            two = np.float32(2.0)
+                            one = np.float32(1.0)
+                            inner = np.maximum(
+                                (two * nir + one) ** 2 - np.float32(8.0) * (nir - red),
+                                np.float32(0.0),
+                            )
+                            ratio = np.where(
+                                valid,
+                                np.float32(0.5) * (two * nir + one - np.sqrt(inner)),
+                                np.nan,
+                            )
+                        elif preset == "bai":
+                            red, nir = bands[0], bands[1]
+                            denom = (
+                                (np.float32(0.1) - red) ** 2
+                                + (np.float32(0.06) - nir) ** 2
+                            )
+                            with np.errstate(divide="ignore", invalid="ignore"):
+                                ratio = np.where(
+                                    valid & (denom > np.float32(1e-8)),
+                                    np.float32(1.0) / denom,
+                                    np.nan,
+                                )
+                        elif preset == "cire":
+                            nir, re_b = bands[0], bands[1]
+                            with np.errstate(divide="ignore", invalid="ignore"):
+                                ratio = np.where(
+                                    valid & (re_b > np.float32(1e-6)),
+                                    (nir / re_b) - np.float32(1.0),
+                                    np.nan,
+                                )
+                        elif preset == "si":
+                            blue, red = bands[0], bands[1]
+                            ratio = np.where(
+                                valid,
+                                np.sqrt(np.maximum(blue * red, np.float32(0.0))),
+                                np.nan,
+                            )
+                        elif preset in ("clay", "iron_oxide"):
+                            num, den = bands[0], bands[1]
+                            with np.errstate(divide="ignore", invalid="ignore"):
+                                ratio = np.where(
+                                    valid & (den > np.float32(1e-6)), num / den, np.nan
+                                )
                         else:
                             a, b = bands[0], bands[1]
                             top, bottom = a - b, a + b
                             if preset == "savi":
-                                bottom = bottom + L
-                                top = top * (1.0 + L)
+                                L32 = np.float32(L)
+                                bottom = bottom + L32
+                                top = top * (np.float32(1.0) + L32)
+                            with np.errstate(divide="ignore", invalid="ignore"):
+                                ratio = np.where(valid & (bottom != 0.0), top / bottom, np.nan)
 
-                        with np.errstate(divide="ignore", invalid="ignore"):
-                            ratio = np.where(valid & (bottom != 0.0), top / bottom, np.nan)
                         finite = np.isfinite(ratio)
                         if not finite.any():
                             continue
@@ -409,14 +531,24 @@ def barrier_vegetation_index(ctx: dict) -> dict:
                         any_valid = True
                         total_valid_cells += int(np.count_nonzero(finite))
                         neg_input_cells += int(np.count_nonzero(neg_mask & finite))
-                        saturated_ratio_cells += int(
-                            np.count_nonzero(finite & (np.abs(ratio) > 1.0001))
-                        )
+                        lo_clip, hi_clip = _RATIO_CLAMPS.get(preset, (-1.0, 1.0))
+                        if preset not in _RATIO_CLAMPS:
+                            saturated_ratio_cells += int(
+                                np.count_nonzero(finite & (np.abs(ratio) > 1.0001))
+                            )
+                        clipped = np.clip(
+                            ratio[finite],
+                            np.float32(lo_clip),
+                            np.float32(hi_clip),
+                        ).astype(np.float32)
                         out_blk = np.full((bh, bw), nodata, dtype=np.float32)
-                        out_blk[finite] = np.clip(ratio[finite], -1.0, 1.0).astype(
-                            np.float32
-                        )
+                        out_blk[finite] = clipped
                         dst.write(out_blk, 1, window=win)
+                        if stretch_mode == "parcel":
+                            sub_v = out_blk[::sample_step, ::sample_step]
+                            sub_m = finite[::sample_step, ::sample_step]
+                            if sub_m.any():
+                                sample_chunks.append(sub_v[sub_m])
 
             tmp_path.replace(out_path)
         finally:
@@ -440,7 +572,17 @@ def barrier_vegetation_index(ctx: dict) -> dict:
             style_entry["min"] = 0.0
             style_entry["max"] = 1.0
         else:
-            style_entry["stretch"] = base_ramp.get("stretch", (2.0, 98.0))
+            pcts = base_ramp.get("stretch", (2.0, 98.0))
+            style_entry["stretch"] = pcts
+            if sample_chunks:
+                sample_arr = np.concatenate(sample_chunks)
+                if sample_arr.size:
+                    p_lo, p_hi = np.percentile(
+                        sample_arr, (float(pcts[0]), float(pcts[1]))
+                    )
+                    if math.isfinite(float(p_lo)) and math.isfinite(float(p_hi)) and p_hi > p_lo:
+                        style_entry["min"] = float(p_lo)
+                        style_entry["max"] = float(p_hi)
         generate_qml(str(out_path), entry=style_entry)
 
     if not any_valid:
@@ -472,6 +614,7 @@ def barrier_vegetation_index(ctx: dict) -> dict:
         {
             "source_raster": str(src),
             "index": preset,
+            "formula": PROCESSING_SPECS["config_schema"]["index"]["option_hints"].get(preset, ""),
             "bands": band_numbers,
             "band_names": [_PARAM_TO_CANONICAL[k] for k in band_keys],
             "stretch_mode": stretch_mode,
@@ -484,7 +627,7 @@ def barrier_vegetation_index(ctx: dict) -> dict:
         "kind": "Spectral Index",
         "node": NODE_ID,
         "index": preset,
-        "display_name": f"{preset.upper()} · {out_path.name}",
+        "display_name": f"{preset.upper()} (Spectral Index)",
     }
     if warnings:
         payload["warnings"] = warnings

@@ -7,6 +7,7 @@ per instance (iid) and the engine applies them as overrides over the
 defaults when compiling the DAG (build_dag).
 """
 
+import html
 import math
 import weakref
 
@@ -31,6 +32,14 @@ from PySide6.QtWidgets import (
 )
 
 from lynceus.nodes._variants import STRATEGY_FIELD, strategy_options
+from lynceus.nodes.ports import (
+    ANY_PORT_ID,
+    PortType,
+    accepted_input_specs,
+    all_specs,
+    get_display_name,
+    get_port_color,
+)
 from lynceus.plugins.locale import t
 from lynceus.processing.steps import (
     discover_node_capabilities,
@@ -623,6 +632,8 @@ class InspectorPanel(QWidget):
                     summary_wrap_l.addWidget(summary_lbl)
                     self._form.addWidget(summary_wrap)
 
+            self._add_input_ports_section(available_w)
+
             if not self._current_schema:
                 note_orig = "This node has no configurable options"
                 note = QLabel(t(note_orig))
@@ -692,6 +703,80 @@ class InspectorPanel(QWidget):
             self._building = False
         self._sync_viewport_width(force=True)
         self._schedule_viewport_sync()
+
+    def _add_input_ports_section(self, available_w: int) -> None:
+        """Show each input port and all upstream data formats compatible with it."""
+        if self._item is None or not hasattr(self._item, "inputs"):
+            return
+        live_inputs = list(self._item.inputs() or ())
+        if not live_inputs:
+            return
+
+        hdr_en = "Input ports"
+        header = QLabel(t(hdr_en).upper(), self._form_host)
+        header.setObjectName("inspectorGroupHeader")
+        header.setProperty("origText_en", hdr_en)
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setWordWrap(True)
+        header.setMinimumSize(0, 0)
+        self._measure_wrapped_label(header, available_w)
+        self._wrapped_labels.append((header, 0))
+        self._form.addWidget(header)
+
+        rows_html: list[str] = []
+        for port in live_inputs:
+            p_name = t(port.name_en) if getattr(port, "name_en", None) else str(port.name)
+            req_txt = t("Required") if port.required else t("Optional")
+
+            specs = list(accepted_input_specs(port.input_def()))
+            if not specs:
+                specs = [
+                    s
+                    for s in all_specs()
+                    if s.port_id not in (ANY_PORT_ID, PortType.DATA.value)
+                ]
+            fmt_parts = [
+                f'<span style="color:{s.color};">\u25cf</span> {html.escape(t(s.display_name))}'
+                for s in specs
+            ]
+            accepts_txt = (
+                " \u00b7 ".join(fmt_parts)
+                if fmt_parts
+                else html.escape(t(get_display_name(port.port_type_id)))
+            )
+
+            conn_html = ""
+            if getattr(port, "connections", None):
+                conn = port.connections[-1]
+                src_type = conn.source.port_type_id
+                c_col = get_port_color(src_type)
+                c_lbl = html.escape(t(get_display_name(src_type)))
+                conn_html = (
+                    f' &nbsp;·&nbsp; <span style="color:{c_col}; font-weight:600;">'
+                    f'\u25cf {html.escape(t("Connected"))}: {c_lbl}</span>'
+                )
+
+            rows_html.append(
+                f"<div><b>{html.escape(p_name)}</b> "
+                f'<span style="opacity:0.75;">({html.escape(req_txt)})</span>'
+                f"{conn_html}<br>"
+                f'<span style="opacity:0.88;">{html.escape(t("Accepts"))}: {accepts_txt}</span>'
+                f"</div>"
+            )
+
+        wrap = QWidget(self._form_host)
+        wrap_l = QVBoxLayout(wrap)
+        wrap_l.setContentsMargins(0, 0, 0, 6)
+        wrap_l.setSpacing(0)
+        lbl = QLabel("".join(rows_html), wrap)
+        lbl.setObjectName("inspectorPortsSummary")
+        lbl.setTextFormat(Qt.TextFormat.RichText)
+        lbl.setWordWrap(True)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self._measure_wrapped_label(lbl, available_w)
+        self._wrapped_labels.append((lbl, 0))
+        wrap_l.addWidget(lbl)
+        self._form.addWidget(wrap)
 
     def _measure_wrapped_label(
         self, label: QLabel, available_w: int | None = None
@@ -1164,6 +1249,45 @@ class InspectorPanel(QWidget):
                 lambda v, k=key: self._on_value(k, float(v))
             )
             return self._wrap_numeric_field(key, spec, spin)
+
+        if ftype in ("file", "dir", "folder"):
+            from pathlib import Path
+
+            from PySide6.QtWidgets import QFileDialog
+
+            container = QWidget()
+            row = QHBoxLayout(container)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(4)
+            edit = QLineEdit()
+            if value is not None:
+                edit.setText(str(value))
+                edit.setCursorPosition(0)
+            edit.textEdited.connect(
+                lambda text, k=key: self._on_value(k, str(text))
+            )
+            btn = QToolButton()
+            btn.setText(t("Browse..."))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+            def _pick(_checked=False, k=key, e=edit, kind=ftype, sp=spec) -> None:
+                cur = e.text().strip()
+                start = str(Path(cur).parent) if (cur and kind == "file") else cur
+                title = t(str(sp.get("label") or ("Select folder" if kind != "file" else "Select file")))
+                if kind == "file":
+                    flt = str(sp.get("file_filter") or "All Files (*)")
+                    chosen, _ = QFileDialog.getOpenFileName(container, title, start, flt)
+                else:
+                    chosen = QFileDialog.getExistingDirectory(container, title, start)
+                if chosen:
+                    e.setText(chosen)
+                    e.setCursorPosition(0)
+                    self._on_value(k, chosen)
+
+            btn.clicked.connect(_pick)
+            row.addWidget(edit, 1)
+            row.addWidget(btn, 0)
+            return container
 
         edit = QLineEdit()
         if value is not None:

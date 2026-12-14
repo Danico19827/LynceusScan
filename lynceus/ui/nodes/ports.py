@@ -13,7 +13,10 @@ from lynceus.nodes.ports import (
     PortDef,
     PortType,
     _normalize_id,
+    accepted_input_specs,
+    all_specs,
     can_connect_port,
+    get_port_color,
     is_polymorphic_input,
 )
 
@@ -84,6 +87,44 @@ class Port:
         if self.declared_type_id == ANY_PORT_ID:
             return True
         return is_polymorphic_input(self.input_def())
+
+    def cycle_colors(self) -> tuple[str, ...]:
+        """Concrete format colors to cycle while this multi-format port has no wire."""
+        if self.connections:
+            return ()
+        if self.kind == "output":
+            if not self.is_polymorphic():
+                return ()
+            specs = [
+                s
+                for s in all_specs()
+                if s.port_id not in (ANY_PORT_ID, PortType.DATA.value)
+            ]
+        else:
+            specs = list(accepted_input_specs(self.input_def()))
+            if not specs and self.is_polymorphic():
+                specs = [
+                    s
+                    for s in all_specs()
+                    if s.port_id not in (ANY_PORT_ID, PortType.DATA.value)
+                ]
+        colors: list[str] = []
+        for spec in specs:
+            if spec.color and spec.color not in colors:
+                colors.append(spec.color)
+        return tuple(colors) if len(colors) >= 2 else ()
+
+    def active_display_color(self, cycle_step: int = 0) -> str:
+        """Display hex color: fixed to connected format when wired, else cycling."""
+        if self.connections:
+            conn = self.connections[-1]
+            peer = conn.source if self.kind == "input" else conn.target
+            if self.kind == "input":
+                return get_port_color(peer.port_type_id)
+        cols = self.cycle_colors()
+        if cols:
+            return cols[int(cycle_step) % len(cols)]
+        return get_port_color(self.port_type_id)
 
     def is_full(self) -> bool:
         if self.max_connections is None or self.max_connections <= 0:

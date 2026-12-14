@@ -1,14 +1,30 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
+import logging
+import os
 from pathlib import Path
 
 import psutil
 import time as _time
-from PySide6.QtCore import QByteArray, QEvent, QPoint, QRect, QSettings, QSize, QTimer, Qt, QUrl
+from PySide6.QtCore import (
+    QByteArray,
+    QEvent,
+    QPoint,
+    QRect,
+    QSettings,
+    QSize,
+    QThread,
+    QTimer,
+    Qt,
+    QUrl,
+    Signal,
+    Slot,
+)
 from PySide6.QtGui import (
     QAction,
     QDesktopServices,
     QFont,
+    QFontMetrics,
     QKeySequence,
     QMouseEvent,
 )
@@ -74,6 +90,26 @@ from lynceus.ui.ui_loader import load_ui_inplace
 
 MAINWINDOW_UI_PATH = str(resource_path("lynceus/ui/mainwindow.ui"))
 _FRAMELESS_REEXPORTS = (MIN_WINDOW_SIZE, RESIZE_MARGIN, _EDGE_CURSORS)
+_logger = logging.getLogger(__name__)
+
+
+class _UpdateCheckWorker(QThread):
+    """Fetch the signed online catalog off the GUI thread to detect updates."""
+
+    check_done = Signal(bool, object)
+    check_failed = Signal(bool, str)
+
+    def __init__(self, manual: bool, parent=None):
+        super().__init__(parent)
+        self._manual = manual
+
+    def run(self) -> None:
+        try:
+            from lynceus.plugins.catalog import list_catalog
+
+            self.check_done.emit(self._manual, list_catalog())
+        except Exception as exc:
+            self.check_failed.emit(self._manual, str(exc))
 
 
 class MainWindow(QMainWindow):
@@ -86,6 +122,16 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("LynceusScan")
         self._init_status_dot()
         self._init_runs_panel()
+        self._live_bridge = None
+        try:
+            from lynceus.ui.live_bridge import LiveBridge
+
+            self._live_bridge = LiveBridge(self)
+            self._live_bridge.start()
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).warning("LiveBridge failed to start: %s", exc)
         self._init_library_search()
         self._refresh_library()
         self.libraryNodes.node_add_requested.connect(self.canvasView.add_node)
@@ -122,7 +168,6 @@ class MainWindow(QMainWindow):
         self._init_project_state()
         self._connect_project_actions()
         self._install_edit_menu()
-        self._install_extensions_menu()
         self._install_template_actions()
         self._install_preview_action()
         self._install_tools_menu()
@@ -174,6 +219,10 @@ class MainWindow(QMainWindow):
         self._window_maximized = False
         self._normal_geometry: QRect | None = None
 
+        self._last_catalog_entries = None
+        self._available_updates = []
+        self._update_worker: _UpdateCheckWorker | None = None
+
         self._install_window_controls()
         self._enable_edge_tracking()
 
@@ -182,6 +231,7 @@ class MainWindow(QMainWindow):
         self._init_metrics_display()
         self._init_terminal_panel()
         self._setup_language()
+        QTimer.singleShot(2500, self._maybe_check_extension_updates)
 
     # ---------- language ----------
 
@@ -209,6 +259,16 @@ class MainWindow(QMainWindow):
         self._apply_text_direction(locale_manager.language)
         language_changed.connect(self._on_language_changed)
         translate_widget(self)
+        qtb = getattr(self, "_quick_toolbar", None)
+        if qtb is not None:
+            qtb.setWindowTitle(t("Quick Tools"))
+            for act in qtb.actions():
+                orig = act.property("origText_en")
+                if orig:
+                    act.setText(t(str(orig)))
+                orig_tip = act.property("origTip_en")
+                if orig_tip:
+                    act.setToolTip(t(str(orig_tip)))
 
     def _set_language(self, code: str) -> None:
         locale_manager.set_language(code)
@@ -283,6 +343,16 @@ class MainWindow(QMainWindow):
         self.canvasView.retranslate_items()
         self.inspectorPanel.refresh()
         translate_widget(self)
+        qtb = getattr(self, "_quick_toolbar", None)
+        if qtb is not None:
+            qtb.setWindowTitle(t("Quick Tools"))
+            for act in qtb.actions():
+                orig = act.property("origText_en")
+                if orig:
+                    act.setText(t(str(orig)))
+                orig_tip = act.property("origTip_en")
+                if orig_tip:
+                    act.setToolTip(t(str(orig_tip)))
         self._refresh_status_elision()
         # The floating overlay toolbar must reflow to fit longer Spanish text.
         # A plain adjustSize() reuses stale layout hints; reflow() invalidates
@@ -294,6 +364,8 @@ class MainWindow(QMainWindow):
         if runs is not None:
             runs.refresh()
         self._refresh_terminal_badge_text()
+        self._update_title()
+        self._apply_available_updates(self._available_updates)
 
     def _on_extensions_changed(self) -> None:
         from lynceus.plugins.theme import theme_manager
@@ -311,6 +383,7 @@ class MainWindow(QMainWindow):
             apply_theme(THEME_DEFAULT)
         self._refresh_library()
         self.canvasView.refresh_node_availability()
+        self._recompute_available_updates()
 
     # ---------- View menu actions ----------
 
@@ -456,17 +529,49 @@ class MainWindow(QMainWindow):
             file_menu.addMenu(self._recent_menu)
         self._rebuild_recent_menu()
 
-    def _install_extensions_menu(self) -> None:
-        file_menu = getattr(self, "fileMenu", None)
-        if file_menu is None:
+    def _install_extensions_menu(self, menubar=None) -> None:
+        """Dedicated top-level Extensions menu between Tools and Help."""
+        if menubar is None:
+            menubar = getattr(self, "menubar", None)
+        if menubar is None:
             return
-        action = QAction("Extensions...", self)
-        action.triggered.connect(self.show_extensions_dialog)
-        before = getattr(self, "actionExit", None)
-        if before is not None:
-            file_menu.insertAction(before, action)
-        else:
-            file_menu.addAction(action)
+        ext_menu = QMenu(t("Extensions"), menubar)
+        ext_menu.menuAction().setProperty("origText_en", "Extensions")
+
+        manage_act = QAction(t("Manage Extensions..."), self)
+        manage_act.setProperty("origText_en", "Manage Extensions...")
+        manage_act.triggered.connect(lambda: self.show_extensions_dialog(0))
+        ext_menu.addAction(manage_act)
+
+        catalog_act = QAction(t("Online Catalog..."), self)
+        catalog_act.setProperty("origText_en", "Online Catalog...")
+        catalog_act.triggered.connect(lambda: self.show_extensions_dialog(1))
+        ext_menu.addAction(catalog_act)
+
+        check_act = QAction(t("Check for Updates"), self)
+        check_act.setProperty("origText_en", "Check for Updates")
+        check_act.triggered.connect(
+            lambda: self.check_extension_updates(manual=True)
+        )
+        ext_menu.addAction(check_act)
+
+        ext_menu.addSeparator()
+
+        folder_act = QAction(t("Open Extensions Folder"), self)
+        folder_act.setProperty("origText_en", "Open Extensions Folder")
+        folder_act.triggered.connect(self._open_extensions_folder)
+        ext_menu.addAction(folder_act)
+
+        menubar.addMenu(ext_menu)
+        self._extensions_menu = ext_menu
+        self._catalog_action = catalog_act
+
+    def _open_extensions_folder(self) -> None:
+        from lynceus.ui.runs_panel import open_in_file_explorer
+
+        ext_dir = manager.extensions_dir
+        ext_dir.mkdir(parents=True, exist_ok=True)
+        open_in_file_explorer(ext_dir)
 
     def _install_template_actions(self) -> None:
         file_menu = getattr(self, "fileMenu", None)
@@ -596,6 +701,26 @@ class MainWindow(QMainWindow):
             return
         tools_menu = QMenu(t("Tools"), menubar)
         tools_menu.menuAction().setProperty("origText_en", "Tools")
+        explore_menu = QMenu(t("Explore & Edit"), tools_menu)
+        explore_menu.menuAction().setProperty("origText_en", "Explore & Edit")
+        map_2d_act = QAction(t("Open 2D Layered Map Viewer..."), self)
+        map_2d_act.setProperty("origText_en", "Open 2D Layered Map Viewer...")
+        map_2d_act.triggered.connect(self._open_standalone_map_2d)
+        explore_menu.addAction(map_2d_act)
+        pc_3d_act = QAction(t("Open 3D Point Cloud Viewer..."), self)
+        pc_3d_act.setProperty("origText_en", "Open 3D Point Cloud Viewer...")
+        pc_3d_act.triggered.connect(self._open_standalone_point_cloud_3d)
+        explore_menu.addAction(pc_3d_act)
+        draw_poly_act = QAction(t("Draw Polygons (Export GeoPackage)..."), self)
+        draw_poly_act.setProperty("origText_en", "Draw Polygons (Export GeoPackage)...")
+        draw_poly_act.triggered.connect(self._open_standalone_draw_polygons)
+        explore_menu.addAction(draw_poly_act)
+        inspect_pc_act = QAction(t("Inspect Point Cloud (QA/QC)..."), self)
+        inspect_pc_act.setProperty("origText_en", "Inspect Point Cloud (QA/QC)...")
+        inspect_pc_act.triggered.connect(self._open_standalone_cloud_inspector)
+        explore_menu.addAction(inspect_pc_act)
+        tools_menu.addMenu(explore_menu)
+        tools_menu.addSeparator()
         prefs = QAction(t("Preferences..."), self)
         prefs.setProperty("origText_en", "Preferences...")
         prefs.triggered.connect(self.show_preferences)
@@ -605,7 +730,202 @@ class MainWindow(QMainWindow):
         ai_act.triggered.connect(self._open_ai_settings)
         tools_menu.addAction(ai_act)
         menubar.addMenu(tools_menu)
+        self._install_extensions_menu(menubar)
         self._install_help_menu(menubar)
+        self._install_quick_toolbar()
+
+    def _install_quick_toolbar(self) -> None:
+        """Install a single compact, theme-aware icon strip for daily actions."""
+        from PySide6.QtWidgets import QToolBar
+
+        from lynceus.ui.icons import (
+            ICON_FOLDER,
+            ICON_GRID,
+            ICON_LAYERS,
+            ICON_LAYOUT,
+            ICON_PLUS,
+            ICON_SLIDERS,
+            bind_themed_icon,
+        )
+
+        if getattr(self, "_quick_toolbar", None) is not None:
+            return
+        tb = QToolBar(t("Quick Tools"), self)
+        tb.setObjectName("quickToolsBar")
+        tb.setMovable(False)
+        tb.setFloatable(False)
+        tb.setIconSize(QSize(15, 15))
+        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        tb.setStyleSheet(
+            "QToolBar#quickToolsBar { spacing: 4px; padding: 2px 8px; border-bottom: 1px solid rgba(128,128,128,40); }"
+            "QToolBar#quickToolsBar QToolButton { padding: 3px 7px; border-radius: 4px; }"
+        )
+
+        def _add(label: str, tip: str, icon_svg: str, handler) -> None:
+            act = QAction(t(label), self)
+            act.setProperty("origText_en", label)
+            act.setProperty("origTip_en", tip)
+            act.setToolTip(t(tip))
+            bind_themed_icon(act, icon_svg, 15)
+            act.triggered.connect(handler)
+            tb.addAction(act)
+
+        _add("New", "New Blank Canvas", ICON_PLUS, self.new_project)
+        _add("Open", "Open Project...", ICON_FOLDER, self.open_project)
+        _add("Save", "Save Project", ICON_LAYOUT, self.save_project)
+        tb.addSeparator()
+        _add("3D Cloud", "Open 3D Point Cloud Viewer (Classify / Crop / Measure)", ICON_GRID, self._open_standalone_point_cloud_3d)
+        _add("Inspector", "Inspect Point Cloud (QA/QC)", ICON_SLIDERS, self._open_standalone_cloud_inspector)
+        _add("2D Map", "Open 2D Layered Map Viewer", ICON_LAYERS, self._open_standalone_map_2d)
+        _add("Polygons", "Draw Polygons (Export GeoPackage)", ICON_LAYOUT, self._open_standalone_draw_polygons)
+        tb.addSeparator()
+        _add("Preferences", "Open Preferences", ICON_SLIDERS, self.show_preferences)
+
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
+        self._quick_toolbar = tb
+
+    def _keep_standalone_viewer(self, window) -> None:
+        viewers = getattr(self, "_standalone_viewers", None)
+        if viewers is None:
+            viewers = []
+            self._standalone_viewers = viewers
+        self._standalone_viewers = [w for w in viewers if w.isVisible()] + [window]
+
+    def _open_standalone_map_2d(self) -> None:
+        from lynceus.ui.outputs_panel import OutputProduct
+        from lynceus.ui.preview_window import show_preview
+        from lynceus.ui.viewers.map_2d import Map2DViewer
+
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            t("Open 2D Layers (optional)"),
+            "",
+            "Geospatial (*.tif *.tiff *.vrt *.gpkg);;All files (*)",
+        )
+        viewer = Map2DViewer()
+        for idx, path in enumerate(files):
+            ext = Path(path).suffix.lower()
+            kind = "vector" if ext == ".gpkg" else "raster"
+            viewer.add_product(
+                OutputProduct(
+                    iid=f"standalone:{idx}",
+                    node_name=Path(path).stem,
+                    name=Path(path).name,
+                    viewer=kind,
+                    path=path,
+                )
+            )
+        if files:
+            viewer.fit_all()
+        window = show_preview(viewer)
+        self._keep_standalone_viewer(window)
+
+    def _open_standalone_cloud_inspector(self) -> None:
+        from lynceus.ui.cloud_inspector_dialog import run_cloud_inspector_dialog
+        from lynceus.ui.preview_window import show_preview
+        from lynceus.ui.viewers.point_cloud_3d import PointCloud3DViewer
+
+        path = run_cloud_inspector_dialog(self)
+        if not path:
+            return
+        viewer = PointCloud3DViewer("point_cloud", edit_mode=True)
+        viewer.set_product_title(t("Point Cloud 3D"), Path(path).name)
+        viewer.set_payload({"file": path})
+        window = show_preview(viewer)
+        self._keep_standalone_viewer(window)
+
+    def _open_standalone_point_cloud_3d(self) -> None:
+        from lynceus.ui.preview_window import show_preview
+        from lynceus.ui.viewers.point_cloud_3d import PointCloud3DViewer
+
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            t("Open Point Cloud"),
+            "",
+            "LAS/LAZ (*.las *.laz);;All files (*)",
+        )
+        if not path:
+            return
+        viewer = PointCloud3DViewer("point_cloud", edit_mode=True)
+        viewer.set_product_title(t("Point Cloud 3D"), Path(path).name)
+        viewer.set_payload({"file": path})
+        window = show_preview(viewer)
+        self._keep_standalone_viewer(window)
+
+    def _open_standalone_draw_polygons(self) -> None:
+        from PySide6.QtWidgets import QDialog
+
+        from lynceus.nodes.vector.draw_polygons import (
+            empty_feature_collection,
+            feature_area_m2,
+            normalize_feature_collection,
+            resolve_target_crs,
+        )
+        from lynceus.ui.nodes.widgets.polygon_map_dialog import PolygonMapDialog
+
+        dlg = PolygonMapDialog(
+            features_geojson=empty_feature_collection(),
+            basemap="satellite",
+            basemap_date="",
+            target_crs="auto",
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        fc = normalize_feature_collection(dlg.result_geojson())
+        features = fc.get("features") or []
+        if not features:
+            return
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            t("Export Polygons as GeoPackage"),
+            "polygons.gpkg",
+            "GeoPackage (*.gpkg)",
+        )
+        if not dest:
+            return
+        if not dest.lower().endswith(".gpkg"):
+            dest += ".gpkg"
+        try:
+            import geopandas as gpd
+            from shapely.geometry import shape
+
+            rows = []
+            for idx, feat in enumerate(features, start=1):
+                geom = shape(feat["geometry"])
+                if geom.is_empty:
+                    continue
+                area_m2 = feature_area_m2(feat)
+                props = feat.get("properties") or {}
+                rows.append(
+                    {
+                        "label": str(props.get("label") or f"polygon_{idx}"),
+                        "area_m2": round(area_m2, 2),
+                        "area_ha": round(area_m2 / 10_000.0, 4),
+                        "geometry": geom,
+                    }
+                )
+            if not rows:
+                show_critical(
+                    self,
+                    t("Export Polygons"),
+                    t("All drawn polygons were empty."),
+                )
+                return
+            gdf = gpd.GeoDataFrame(rows, crs="EPSG:4326")
+            target_crs = resolve_target_crs(fc, dlg.selected_crs())
+            if target_crs.upper() != "EPSG:4326":
+                gdf = gdf.to_crs(target_crs)
+            gdf.to_file(dest, driver="GPKG", layer="drawn_polygons")
+            self._on_status_message(
+                t("Polygons exported: ") + Path(dest).name, "info"
+            )
+        except Exception as exc:
+            show_critical(
+                self,
+                t("Export Polygons"),
+                t("Could not export polygons: {exc}").format(exc=exc),
+            )
 
     def _install_ai_tab(self) -> None:
         """Mount Inspector + optional AI Assistant as tabs in the top-right dock."""
@@ -847,13 +1167,142 @@ class MainWindow(QMainWindow):
             apply_theme()
             baseline["font_size"] = current_size
 
-    def show_extensions_dialog(self) -> None:
+    def show_extensions_dialog(self, initial_tab: int = 0) -> None:
         ExtensionsDialog(
             self._store,
             parent=self,
             on_extensions_changed=self._on_extensions_changed,
             active_check=lambda: self.canvasView.is_run_active(),
+            initial_tab=initial_tab,
+            preloaded_catalog=self._last_catalog_entries,
         ).show()
+
+    def _maybe_check_extension_updates(self) -> None:
+        """Silent background update check at startup when extensions exist."""
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return
+        from lynceus.plugins.catalog import installed_extension_versions
+
+        if not installed_extension_versions(manager.extensions_dir):
+            return
+        self.check_extension_updates(manual=False)
+
+    def check_extension_updates(self, manual: bool = False) -> None:
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        if manual:
+            self._on_status_message(
+                t("Checking for extension updates..."), "info"
+            )
+        worker = _UpdateCheckWorker(manual=manual, parent=self)
+        self._update_worker = worker
+        worker.check_done.connect(
+            self._on_update_check_done, Qt.ConnectionType.QueuedConnection
+        )
+        worker.check_failed.connect(
+            self._on_update_check_failed, Qt.ConnectionType.QueuedConnection
+        )
+        worker.finished.connect(
+            self._on_update_worker_finished, Qt.ConnectionType.QueuedConnection
+        )
+        worker.start()
+
+    @Slot(bool, object)
+    def _on_update_check_done(self, manual: bool, entries: object) -> None:
+        from lynceus.plugins.catalog import (
+            find_available_updates,
+            installed_extension_versions,
+        )
+
+        catalog_list = list(entries) if isinstance(entries, list) else []
+        self._last_catalog_entries = catalog_list
+        installed = installed_extension_versions(manager.extensions_dir)
+        updates = find_available_updates(catalog_list, installed)
+        self._apply_available_updates(updates)
+        if manual:
+            if updates:
+                self._on_status_message(
+                    t("{n} extension update(s) available").format(
+                        n=len(updates)
+                    ),
+                    "info",
+                )
+            else:
+                self._on_status_message(
+                    t("All extensions are up to date"), "info"
+                )
+
+    @Slot(bool, str)
+    def _on_update_check_failed(self, manual: bool, message: str) -> None:
+        _logger.debug("Extension update check failed: %s", message)
+        if manual:
+            self._on_status_message(
+                f"{t('Could not check for updates')}: {message}", "warning"
+            )
+
+    @Slot()
+    def _on_update_worker_finished(self) -> None:
+        sender = self.sender()
+        if self._update_worker is sender:
+            self._update_worker = None
+        if sender is not None:
+            sender.deleteLater()
+
+    def _recompute_available_updates(self) -> None:
+        if self._last_catalog_entries is None:
+            return
+        from lynceus.plugins.catalog import (
+            find_available_updates,
+            installed_extension_versions,
+        )
+
+        installed = installed_extension_versions(manager.extensions_dir)
+        updates = find_available_updates(self._last_catalog_entries, installed)
+        self._apply_available_updates(updates)
+
+    def _apply_available_updates(self, updates: list) -> None:
+        self._available_updates = list(updates)
+        count = len(self._available_updates)
+
+        badge = getattr(self, "_updates_badge", None)
+        if badge is not None:
+            if count > 0:
+                badge.setText(f"{t('Updates')} ({count})")
+                lines = [
+                    f"{e.name} \u2192 v{e.version}"
+                    for e in self._available_updates
+                ]
+                badge.setToolTip("\n".join(lines))
+                badge.setVisible(True)
+            else:
+                badge.setVisible(False)
+                badge.setText("")
+                badge.setToolTip("")
+            badge.adjustSize()
+            container = badge.parentWidget()
+            if container is not None:
+                container.adjustSize()
+                container.updateGeometry()
+                menubar = getattr(self, "menubar", None)
+                if menubar is not None:
+                    menubar.setCornerWidget(
+                        container, Qt.Corner.TopRightCorner
+                    )
+                    menubar.updateGeometry()
+
+        ext_menu = getattr(self, "_extensions_menu", None)
+        if ext_menu is not None:
+            ext_menu.setTitle(
+                f"{t('Extensions')} ({count})" if count else t("Extensions")
+            )
+
+        catalog_act = getattr(self, "_catalog_action", None)
+        if catalog_act is not None:
+            catalog_act.setText(
+                f"{t('Online Catalog...')} ({count})"
+                if count
+                else t("Online Catalog...")
+            )
 
     def _on_graph_changed(self) -> None:
         self._set_dirty(True)
@@ -877,12 +1326,55 @@ class MainWindow(QMainWindow):
     def _update_title(self) -> None:
         title = "LynceusScan"
         if self._project_path:
-            title += f" - {Path(self._project_path).stem}"
+            stem = Path(self._project_path).stem
+            title += f" - {stem}"
+            badge_text = Path(self._project_path).name
+            badge_tip = self._project_path
+            untitled = False
         elif self._template_name:
             title += f" - {self._template_name} ({t('template')})"
+            badge_text = f"{self._template_name} ({t('template')})"
+            badge_tip = t("Unsaved project created from a template")
+            untitled = True
+        else:
+            badge_text = t("Untitled")
+            badge_tip = t("Unsaved project — use File → Save to name it")
+            untitled = True
         if self._dirty:
             title += "*"
+        if hasattr(self, "canvasView") and self.canvasView is not None:
+            self.canvasView.project_path = self._project_path or ""
+            self.canvasView.project_name = (
+                Path(self._project_path).stem
+                if self._project_path
+                else (self._template_name or "")
+            )
+            badge_text += "  •"
         self.setWindowTitle(title)
+
+        badge = getattr(self, "_project_badge", None)
+        if badge is not None:
+            elided = QFontMetrics(badge.font()).elidedText(
+                badge_text, Qt.TextElideMode.ElideMiddle, 420
+            )
+            badge.setText(elided)
+            badge.setToolTip(badge_tip)
+            if badge.property("untitled") != untitled or badge.property("unsaved") != self._dirty:
+                badge.setProperty("untitled", untitled)
+                badge.setProperty("unsaved", self._dirty)
+                badge.style().unpolish(badge)
+                badge.style().polish(badge)
+            badge.adjustSize()
+            container = badge.parentWidget()
+            if container is not None:
+                container.adjustSize()
+                container.updateGeometry()
+                menubar = getattr(self, "menubar", None)
+                if menubar is not None:
+                    menubar.setCornerWidget(
+                        container, Qt.Corner.TopRightCorner
+                    )
+                    menubar.updateGeometry()
 
     def new_project(self) -> None:
         if self.canvasView.is_run_active():
@@ -1094,6 +1586,9 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard():
             event.ignore()
             return
+        bridge = getattr(self, "_live_bridge", None)
+        if bridge is not None:
+            bridge.stop()
         pipeline = getattr(getattr(self, "canvasView", None), "_pipeline", None)
         if pipeline is not None and hasattr(pipeline, "shutdown"):
             pipeline.shutdown(timeout=5.0)
@@ -1106,6 +1601,9 @@ class MainWindow(QMainWindow):
             if terminal.isVisible():
                 self._save_terminal_height()
             terminal.shutdown()
+        worker = getattr(self, "_update_worker", None)
+        if worker is not None and worker.isRunning():
+            worker.wait(500)
         self._save_splitter_states()
         super().closeEvent(event)
 
@@ -1235,6 +1733,21 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
 
+        self._updates_badge = QToolButton(container)
+        self._updates_badge.setObjectName("updatesBadge")
+        self._updates_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._updates_badge.setVisible(False)
+        self._updates_badge.clicked.connect(
+            lambda: self.show_extensions_dialog(1)
+        )
+
+        self._project_badge = QLabel(container)
+        self._project_badge.setObjectName("projectTitleBadge")
+        self._project_badge.setMaximumWidth(460)
+        self._project_badge.setAlignment(
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter
+        )
+
         self.btn_minimize = QToolButton(container)
         self.btn_minimize.setObjectName("btnMinimize")
         self.btn_minimize.setText("\u2013")
@@ -1255,12 +1768,15 @@ class MainWindow(QMainWindow):
         self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_close.clicked.connect(self.close)
 
+        layout.addWidget(self._updates_badge)
+        layout.addWidget(self._project_badge)
         layout.addWidget(self.btn_minimize)
         layout.addWidget(self.btn_maximize)
         layout.addWidget(self.btn_close)
 
         self.menubar.setCornerWidget(container, Qt.Corner.TopRightCorner)
         self._update_maximize_glyph()
+        self._update_title()
 
     def _toggle_maximize(self) -> None:
         if self._window_maximized:
@@ -1700,6 +2216,8 @@ class MainWindow(QMainWindow):
             style.unpolish(btn)
             style.polish(btn)
         self._refresh_terminal_badge_text()
+        self._update_title()
+        self._apply_available_updates(self._available_updates)
 
     def _on_terminal_unread_errors(self, count: int) -> None:
         if not self.terminalPanel.isVisible():

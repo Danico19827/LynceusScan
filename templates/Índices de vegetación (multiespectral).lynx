@@ -6,16 +6,20 @@
     {
       "iid": "0a1b2c3d",
       "id": "lynceus.nodes.raster.input_raster",
-      "x": -240.0,
-      "y": -40.0,
+      "x": 0.0,
+      "y": 0.0,
       "label": "",
-      "config": {}
+      "config": {
+        "pipeline": {
+          "strategy": "multispectral"
+        }
+      }
     },
     {
       "iid": "1b2c3d4e",
       "id": "lynceus.nodes.raster.ops.vegetation_index",
-      "x": 120.0,
-      "y": -40.0,
+      "x": 400.0,
+      "y": 40.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -30,14 +34,14 @@
       "src_out": 0,
       "dst": "1b2c3d4e",
       "dst_in": 0,
-      "out_type": "raster",
-      "in_type": "raster"
+      "out_type": "imagery",
+      "in_type": "imagery"
     }
   ],
   "view": {
-    "scale": 1.0,
-    "cx": -60.0,
-    "cy": -40.0
+    "scale": 0.7171945701357466,
+    "cx": 394.5930599369085,
+    "cy": 64.13880126182966
   },
   "name": "Vegetation Indices (Multispectral)",
   "template": {

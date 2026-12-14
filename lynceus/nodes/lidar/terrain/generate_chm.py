@@ -89,12 +89,27 @@ PROCESSING_SPECS = {
             "type": "float",
             "default": 0.0,
             "minimum": -5.0,
-            "maximum": 5.0,
+            "maximum": 50.0,
             "label": "Minimum height floor (m)",
-            "description": "Lowest height kept; smaller differences clamp up to this value.",
-            "impact": "Default 0.0 turns tiny negative subtraction residuals into 0 m bare ground. Set slightly negative only to inspect DTM/DSM alignment errors.",
+            "description": "Lowest height kept; smaller values are clamped or discarded depending on Below minimum height.",
+            "impact": "Default 0.0 keeps bare ground at 0 m. Raise (e.g. 1.5 m) with Discard as NoData to isolate shrubs/trees.",
             "group": "Height Range",
-            "advanced": True,
+        },
+        "below_min_policy": {
+            "type": "str",
+            "default": "clamp",
+            "label": "Below minimum height",
+            "options": [
+                ("Clamp to minimum floor (keep ground at min)", "clamp"),
+                ("Discard as NoData (hide below minimum)", "nodata"),
+            ],
+            "option_hints": {
+                "clamp": "Clamps smaller values up to Minimum height floor (default 0 m ground).",
+                "nodata": "Masks all pixels below Minimum height floor to NoData, hiding ground and low grass cleanly.",
+            },
+            "description": "How pixels below the Minimum height floor are handled.",
+            "impact": "Choose Discard as NoData to remove low grass/ground below your threshold.",
+            "group": "Height Range",
         },
         "output_resolution": {
             "type": "float",
@@ -221,6 +236,7 @@ def barrier_generate_chm(ctx: dict) -> dict:
     fill_gap = bool(ctx.get("fill_gaps", False))
     max_h = float(ctx.get("max_height_m", 60.0))
     min_h = float(ctx.get("min_height_m", 0.0))
+    below_min = str(ctx.get("below_min_policy", "clamp") or "clamp").strip().lower()
 
     def _all_nodata_grid():
         # Nothing to subtract: an all-NODATA CHM is faithful to the
@@ -263,7 +279,7 @@ def barrier_generate_chm(ctx: dict) -> dict:
                 smooth_enabled=smooth_on,
                 smooth_sigma=sigma,
                 max_height_m=max_h,
-                min_height_m=min_h,
+                min_height_m=(-1e6 if below_min == "nodata" else min_h),
                 metadata=prov_doc,
                 dtm_arr=dtm_arr, dtm_transform=dtm_transform,
                 dsm_arr=dsm_arr, dsm_transform=dsm_transform,
@@ -278,7 +294,7 @@ def barrier_generate_chm(ctx: dict) -> dict:
                 smooth_enabled=smooth_on,
                 smooth_sigma=sigma,
                 max_height_m=max_h,
-                min_height_m=min_h,
+                min_height_m=(-1e6 if below_min == "nodata" else min_h),
                 metadata=prov_doc,
                 memory_budget_bytes=budget,
                 _overlap_plan=plan,
@@ -317,6 +333,18 @@ def barrier_generate_chm(ctx: dict) -> dict:
                         source=rasterio.band(src, 1),
                         destination=rasterio.band(dst, 1),
                     )
+        if below_min == "nodata":
+            import rasterio
+            from lynceus.processing.qml_style import generate_qml
+
+            with rasterio.open(out_path, "r+") as ds:
+                for _ji, win in ds.block_windows(1):
+                    blk = ds.read(1, window=win)
+                    mask = (blk != nodata) & np.isfinite(blk) & (blk < min_h)
+                    if mask.any():
+                        blk[mask] = nodata
+                        ds.write(blk, 1, window=win)
+            generate_qml(str(out_path), ramp_key="chm")
         payload = {"file": out_path, "kind": "CHM", "node": NODE_ID}
         warn = _inversion_warning(
             inv_stats.get("valid", 0),
@@ -379,11 +407,17 @@ def barrier_generate_chm(ctx: dict) -> dict:
             stream_stats["valid"] += valid_n
             stream_stats["neg"] += neg_n
             stream_stats["sum_diff"] += sum_d
-        chm[both] = np.clip(vals, min_h, max_h)
+        chm[both] = np.clip(
+            vals,
+            (-1e6 if below_min == "nodata" else min_h),
+            max_h,
+        )
         if sigma > 0:
             chm = smooth_nodata(chm, sigma, nd)
         if fill_gap:
             chm = fill_holes(chm, res, res, nd)
+        if below_min == "nodata":
+            chm[(chm != nd) & (chm < min_h)] = nd
         return chm
 
     occ_dtm = plan.get("dtm_occ")

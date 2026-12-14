@@ -1093,6 +1093,36 @@ class Raster2DViewer(BaseViewer):
             ox + ix1 * sx, oy + iy1 * sy,
         )
 
+    def sample_value_at_image(self, ix: float, iy: float) -> float | None:
+        """Return the raster value at overview image pixel ``(ix, iy)``, or None."""
+        import numpy as np
+
+        source = self._render_source
+        if not source:
+            return None
+        array, nodata, _lut, _ramp = source
+        if array is None or array.ndim < 2:
+            return None
+        col = int(ix)
+        row = int(iy)
+        h, w = int(array.shape[-2]), int(array.shape[-1])
+        if not (0 <= row < h and 0 <= col < w):
+            return None
+        raw = array[0, row, col] if array.ndim == 3 else array[row, col]
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not np.isfinite(val):
+            return None
+        if nodata is not None:
+            try:
+                if val == float(nodata):
+                    return None
+            except (TypeError, ValueError):
+                pass
+        return val
+
     def _on_profile_drawn(self, x0, y0, x1, y1) -> None:
         """Sample the loaded raster along the drawn line and chart it."""
         source = self._render_source

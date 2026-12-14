@@ -86,6 +86,10 @@ def main():
     # all windows inherit the app icon.
     _setup_theme()
 
+    from lynceus.ui.preferences_dialog import apply_saved_network_config
+
+    apply_saved_network_config()
+
     splash = QSplashScreen(splash_base_pixmap())
     splash.show()
     app.processEvents()
@@ -108,6 +112,9 @@ def main():
     set_splash_progress(splash, base, 1.0, COPYRIGHT_LINE)
     # The launcher is modal and would sit on top of the splash: close the
     # splash first so it is seen on its own, then offer the launcher.
+    from lynceus.ui.wheel_guard import install_global_wheel_guard
+
+    install_global_wheel_guard(app)
     splash.close()
     if "--smoke-test" in sys.argv:
         # Frozen-build probe: blank canvas, no modal launcher, quit after
@@ -198,6 +205,29 @@ def _open_startup_selection(window: MainWindow) -> None:
         kind, path, from_template = dialog.action
         if kind == "open" and path:
             window._open_path(path, from_template=from_template)
+        elif kind == "tool" and path:
+            from pathlib import Path
+
+            from PySide6.QtCore import QTimer, QUrl
+            from PySide6.QtGui import QDesktopServices
+
+            def _open_outputs() -> None:
+                out_dir = Path("output")
+                target = out_dir if out_dir.is_dir() else Path.cwd()
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.resolve())))
+
+            dispatch = {
+                "cloud_3d": window._open_standalone_point_cloud_3d,
+                "cloud_inspector": window._open_standalone_cloud_inspector,
+                "map_2d": window._open_standalone_map_2d,
+                "draw_polygons": window._open_standalone_draw_polygons,
+                "open_outputs": _open_outputs,
+                "extensions": window.show_extensions_dialog,
+                "preferences": window.show_preferences,
+            }
+            handler = dispatch.get(path)
+            if handler is not None:
+                QTimer.singleShot(0, handler)
     # Rejected/closed without choosing: blank canvas.
     settings.setValue(SHOW_START_KEY, dialog.show_on_startup)
 

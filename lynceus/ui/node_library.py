@@ -19,7 +19,8 @@ import logging
 import re
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QTreeWidget, QTreeWidgetItem
 
 from lynceus.nodes.ports import get_spec, port_metadata
@@ -181,6 +182,28 @@ def _format_port_labels(ports_raw, *, is_input: bool) -> list[str]:
     return labels
 
 
+_ONLINE_ICON_CACHE: QIcon | None = None
+
+
+def _network_icon() -> QIcon:
+    """Crisp sky-blue globe icon for nodes requiring internet/API access."""
+    global _ONLINE_ICON_CACHE
+    if _ONLINE_ICON_CACHE is not None:
+        return _ONLINE_ICON_CACHE
+    pm = QPixmap(16, 16)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor("#67c8f7"), 1.35)
+    p.setPen(pen)
+    p.drawEllipse(QRectF(2.0, 2.0, 12.0, 12.0))
+    p.drawEllipse(QRectF(5.2, 2.0, 5.6, 12.0))
+    p.drawLine(2, 8, 14, 8)
+    p.end()
+    _ONLINE_ICON_CACHE = QIcon(pm)
+    return _ONLINE_ICON_CACHE
+
+
 def _node_item(
     display: str, node_id: str, english: str, description: str = ""
 ) -> QTreeWidgetItem:
@@ -189,14 +212,22 @@ def _node_item(
     # English name alongside the translated label: the search matches the
     # translated label, the English name and the id alike.
     item.setData(0, Qt.ItemDataRole.UserRole + 1, english)
+    info = manager.node_info(node_id)
+    requires_network = bool(
+        getattr(info, "requires_network", False) if info is not None else False
+    )
+    item.setData(0, Qt.ItemDataRole.UserRole + 2, requires_network)
+    if requires_network:
+        item.setIcon(0, _network_icon())
     if not description:
-        info = manager.node_info(node_id)
         description = getattr(info, "description", "") if info is not None else ""
     summary = extract_summary_text(t(description) if description else "")
     in_raw, out_raw = manager.load_ports(node_id)
     in_ports = _format_port_labels(in_raw, is_input=True)
     out_ports = _format_port_labels(out_raw, is_input=False)
     tip_lines = [display]
+    if requires_network:
+        tip_lines.append(f"[{t('Requires internet connection')}]")
     if summary:
         tip_lines.append(summary)
     if in_ports:
@@ -207,11 +238,19 @@ def _node_item(
     return item
 
 
-def node_matches(query: str, translated: str, english: str,
-                 node_id: str) -> bool:
-    """Pure search predicate (Qt-free): substring over the three spellings."""
+def node_matches(
+    query: str,
+    translated: str,
+    english: str,
+    node_id: str,
+    *,
+    requires_network: bool = False,
+) -> bool:
+    """Pure search predicate (Qt-free): substring over names, id, or online tag."""
     needle = (query or "").strip().lower()
     if not needle:
+        return True
+    if requires_network and needle in ("online", "internet", "web", "api"):
         return True
     return (
         needle in (translated or "").lower()
@@ -229,6 +268,7 @@ def _filter_tree_item(item: QTreeWidgetItem, text: str) -> tuple[bool, int]:
             item.text(0),
             str(item.data(0, Qt.ItemDataRole.UserRole + 1) or ""),
             str(node_id),
+            requires_network=bool(item.data(0, Qt.ItemDataRole.UserRole + 2)),
         )
         item.setHidden(not match)
         return match, (1 if match else 0)

@@ -14,29 +14,42 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QSize, Qt, Signal
+from PySide6.QtCore import QSettings, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QTextEdit,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from lynceus import links
 from lynceus import project as project_io
 from lynceus import templates as templates_io
 from lynceus.plugins.locale import t
 from lynceus.ui.dialogs import localize_buttons
+from lynceus.ui.icons import (
+    ICON_FOLDER,
+    ICON_GRID,
+    ICON_LAYERS,
+    ICON_LAYOUT,
+    ICON_SLIDERS,
+    bind_themed_icon,
+)
 from lynceus.ui.settings_keys import SETTINGS_APP, SETTINGS_ORG
 
 
@@ -97,7 +110,7 @@ class TemplateListWidget(QWidget):
 
         self.list = QListWidget(self)
         self.list.setObjectName("templateList")
-        self.list.setMinimumHeight(200)
+        self.list.setMinimumHeight(176)
         for info in self._templates:
             label = info.name
             if info.source == "bundled":
@@ -124,14 +137,22 @@ class TemplateListWidget(QWidget):
         self.details = QTextEdit(self)
         self.details.setObjectName("templateDetails")
         self.details.setReadOnly(True)
-        self.details.setMinimumHeight(135)
-        self.details.setMaximumHeight(175)
+        self.details.setMinimumHeight(78)
+        self.details.setMaximumHeight(96)
         layout.addWidget(self.details)
         for row in range(self.list.count()):
             if self.list.item(row).flags() & Qt.ItemFlag.ItemIsEnabled:
                 self.list.setCurrentRow(row)
                 break
         self._on_selected()
+
+    def set_filter(self, query: str) -> None:
+        q = str(query or "").strip().lower()
+        for row in range(self.list.count()):
+            item = self.list.item(row)
+            info = self._templates[row]
+            hay = f"{info.name} {info.description or ''} {' '.join(getattr(info, 'tags', ()) or ())}".lower()
+            item.setHidden(bool(q) and q not in hay)
 
     def _on_selected(self) -> None:
         info = self.selected()
@@ -181,7 +202,7 @@ class StartDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("LynceusScan")
         self.setModal(True)
-        self.resize(880, 560)
+        self.resize(940, 640)
 
         self._action: tuple[str, str | None, bool] = ("blank", None, False)
 
@@ -200,6 +221,7 @@ class StartDialog(QDialog):
             root.addWidget(title)
         subtitle = QLabel(t("Where do you want to start?"))
         subtitle.setObjectName("startSubtitle")
+        subtitle.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         root.addWidget(subtitle)
 
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
@@ -214,6 +236,31 @@ class StartDialog(QDialog):
         self._show_box.setChecked(show_on_startup)
         bottom.addWidget(self._show_box)
         bottom.addStretch(1)
+
+        from lynceus import __version__
+
+        ver_lbl = QLabel(f"v{__version__}", self)
+        ver_lbl.setStyleSheet("color: rgba(255,255,255,130); font-size: 11px;")
+        bottom.addWidget(ver_lbl)
+
+        link_qss = (
+            "QPushButton { background: transparent; border: none; padding: 2px 6px;"
+            " color: rgba(255,255,255,175); font-size: 12px; }"
+            "QPushButton:hover { color: #ffffff; text-decoration: underline; }"
+            "QPushButton:focus { outline: none; }"
+        )
+        for text, url in (
+            (t("Documentation"), links.DOCS_URL),
+            ("GitHub", links.CORE_REPO_URL),
+        ):
+            lnk = QPushButton(text, self)
+            lnk.setFlat(True)
+            lnk.setStyleSheet(link_qss)
+            lnk.setCursor(Qt.CursorShape.PointingHandCursor)
+            lnk.clicked.connect(lambda _c=False, u=url: QDesktopServices.openUrl(QUrl(u)))
+            bottom.addWidget(lnk)
+
+        bottom.addStretch(1)
         close = QPushButton(t("Close"), self)
         close.clicked.connect(self.reject)
         bottom.addWidget(close)
@@ -224,7 +271,8 @@ class StartDialog(QDialog):
     def _build_left(self, recent_paths: list[str]) -> QWidget:
         panel = QWidget(self)
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(0, 0, 8, 8)
+        layout.setSpacing(6)
 
         new_btn = QPushButton(t("New Blank Canvas"), panel)
         new_btn.setObjectName("startPrimary")
@@ -258,20 +306,103 @@ class StartDialog(QDialog):
             self._recent_list.addItem(empty)
         self._recent_list.itemActivated.connect(self._open_recent_item)
         layout.addWidget(self._recent_list, 1)
+
+        shortcuts_header = QLabel(t("Shortcuts"), panel)
+        shortcuts_header.setObjectName("startSection")
+        layout.addWidget(shortcuts_header)
+        shortcut_qss = (
+            "QToolButton#startShortcut { text-align: left; padding: 4px 8px;"
+            " border: none; border-radius: 5px; background: transparent; }"
+            "QToolButton#startShortcut:hover { background-color: rgba(255,255,255,16); }"
+        )
+        for icon_svg, label, key in (
+            (ICON_FOLDER, t("Open Output Folder"), "open_outputs"),
+            (ICON_LAYERS, t("Extensions"), "extensions"),
+            (ICON_SLIDERS, t("Preferences"), "preferences"),
+        ):
+            sb = QToolButton(panel)
+            sb.setObjectName("startShortcut")
+            sb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            sb.setText(f"  {label}")
+            sb.setIconSize(QSize(15, 15))
+            sb.setFixedHeight(30)
+            sb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            sb.setStyleSheet(shortcut_qss)
+            sb.setCursor(Qt.CursorShape.PointingHandCursor)
+            bind_themed_icon(sb, icon_svg, 15)
+            sb.clicked.connect(lambda _c=False, k=key: self._accept("tool", k, False))
+            layout.addWidget(sb)
         return panel
 
-    # -- right: templates ---------------------------------------------------
+    # -- right: quick tools + templates -------------------------------------
+
+    def _build_quick_tools(self, parent: QWidget) -> QWidget:
+        box = QWidget(parent)
+        grid = QGridLayout(box)
+        grid.setContentsMargins(0, 0, 0, 8)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(8)
+        items = (
+            ("cloud_3d", ICON_GRID, t("3D Point Cloud"), t("Classify · Crop · Measure")),
+            ("cloud_inspector", ICON_SLIDERS, t("Cloud Inspector"), t("Header, CRS & classes")),
+            ("map_2d", ICON_LAYERS, t("2D Layered Map"), t("Rasters & vectors")),
+            ("draw_polygons", ICON_LAYOUT, t("Draw Polygons"), t("Export GeoPackage")),
+        )
+        for idx, (tool_key, icon_svg, title, subtitle) in enumerate(items):
+            btn = QToolButton(box)
+            btn.setObjectName("startQuickTool")
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            btn.setText(f"{title}\n{subtitle}")
+            btn.setIconSize(QSize(20, 20))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setMinimumHeight(54)
+            btn.setMaximumHeight(54)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.setStyleSheet(
+                "QToolButton#startQuickTool {"
+                "  text-align: left;"
+                "  padding: 6px 12px;"
+                "  border: 1px solid rgba(255,255,255,28);"
+                "  border-radius: 6px;"
+                "}"
+                "QToolButton#startQuickTool:hover {"
+                "  background-color: rgba(255,255,255,14);"
+                "  border-color: rgba(255,255,255,70);"
+                "}"
+            )
+            bind_themed_icon(btn, icon_svg, 20)
+            btn.clicked.connect(lambda _c=False, k=tool_key: self._accept("tool", k, False))
+            grid.addWidget(btn, idx // 2, idx % 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        return box
 
     def _build_right(self, templates: list) -> QWidget:
         panel = QWidget(self)
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(8, 0, 0, 0)
+        layout.setContentsMargins(8, 0, 0, 8)
+        layout.setSpacing(6)
+        quick_header = QLabel(t("Quick Tools"), panel)
+        quick_header.setObjectName("startSection")
+        layout.addWidget(quick_header)
+        layout.addWidget(self._build_quick_tools(panel))
+
+        tpl_row = QHBoxLayout()
         templates_header = QLabel(t("Templates"), panel)
         templates_header.setObjectName("startSection")
-        layout.addWidget(templates_header)
+        tpl_row.addWidget(templates_header)
+        tpl_row.addStretch(1)
+        self._template_search = QLineEdit(panel)
+        self._template_search.setPlaceholderText(t("Search templates..."))
+        self._template_search.setClearButtonEnabled(True)
+        self._template_search.setFixedWidth(180)
+        tpl_row.addWidget(self._template_search)
+        layout.addLayout(tpl_row)
+
         if templates:
             self._template_list = TemplateListWidget(templates, panel)
             self._template_list.template_activated.connect(self._use_template)
+            self._template_search.textChanged.connect(self._template_list.set_filter)
             layout.addWidget(self._template_list, 1)
             use_btn = QPushButton(t("Use Template"), panel)
             use_btn.setObjectName("startPrimary")

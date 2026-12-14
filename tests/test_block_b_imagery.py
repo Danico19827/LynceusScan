@@ -109,6 +109,8 @@ class BandMetadataTests(unittest.TestCase):
             [
                 ("true_color", (3, 2, 1)),
                 ("false_color", (4, 3, 2)),
+                ("agriculture", (5, 4, 1)),
+                ("land_water", (4, 5, 3)),
                 ("swir", (5, 4, 3)),
                 ("single_band", None),
             ],
@@ -345,17 +347,10 @@ class FetchSatelliteAndCloudMaskTests(unittest.TestCase):
             "collection": "sentinel-2-l2a",
             "compositing": "median_composite",
             "band_preset": "rgb_nir",
-            "max_megapixels": 5.0,
             "_stac_cache_dir": str(cache_dir),
         }
 
-        # 1. Megapixel guard blocks oversized request BEFORE any HTTP call.
-        with mock.patch("urllib.request.urlopen") as m_open:
-            with self.assertRaises(RuntimeError):
-                barrier_fetch_satellite({**base_ctx, "max_megapixels": 0.000001})
-            m_open.assert_not_called()
-
-        # 2. Planetary Computer fetch (SAS endpoint + STAC search) & median composite.
+        # 1. Planetary Computer fetch (SAS endpoint + STAC search) & median composite.
         def fake_urlopen(req, timeout=60):
             url = req.full_url if hasattr(req, "full_url") else str(req)
             if "/api/sas/v1/token/" in url:
@@ -1082,9 +1077,13 @@ class FetchSatelliteAndCloudMaskTests(unittest.TestCase):
         from lynceus.nodes.imagery.fetch_satellite import PROCESSING_SPECS
         from lynceus.processing.imagery import _S2_BAND_TABLE, _select_mosaic_features
 
-        max_mp_spec = PROCESSING_SPECS["config_schema"]["max_megapixels"]
-        self.assertGreaterEqual(float(max_mp_spec["default"]), 2000.0)
-        self.assertGreaterEqual(float(max_mp_spec["maximum"]), 1_000_000.0)
+        self.assertNotIn("max_megapixels", PROCESSING_SPECS["config_schema"])
+        self.assertFalse(
+            any(
+                spec.get("group") == "Safety"
+                for spec in PROCESSING_SPECS["config_schema"].values()
+            )
+        )
 
         # Build 80 non-overlapping 1x0.1 deg tiles spanning [-70..-62, -25..-24]; layer 0 must keep all 80 (>64).
         aoi = box(-70.0, -25.0, -62.0, -24.0)
@@ -1108,6 +1107,142 @@ class FetchSatelliteAndCloudMaskTests(unittest.TestCase):
             band_table=_S2_BAND_TABLE,
         )
         self.assertEqual(len(chosen), 80)
+
+    def test_fetch_satellite_defaults_most_recent_and_auto_lookback(self) -> None:
+        from datetime import date
+        import geopandas as gpd
+        import pyogrio
+        from shapely.geometry import box
+
+        from lynceus.nodes.imagery.fetch_satellite import (
+            PROCESSING_SPECS,
+            barrier_fetch_satellite,
+        )
+        from lynceus.processing.imagery import _resolve_stac_date_range
+
+        schema = PROCESSING_SPECS["config_schema"]
+        self.assertEqual(schema["date_start"]["default"], "")
+        self.assertEqual(schema["date_end"]["default"], "")
+        self.assertEqual(schema["compositing"]["default"], "most_recent")
+
+        ref_day = date(2026, 12, 8)
+        self.assertEqual(
+            _resolve_stac_date_range("", "", today=ref_day, lookback_days=90),
+            ("2026-09-09", "2026-12-08", True),
+        )
+        self.assertEqual(
+            _resolve_stac_date_range("2026-01-01", "", today=ref_day, lookback_days=90),
+            ("2026-01-01", "2026-12-08", False),
+        )
+        self.assertEqual(
+            _resolve_stac_date_range("", "2026-10-15", today=ref_day, lookback_days=90),
+            ("2026-07-17", "2026-10-15", True),
+        )
+        self.assertEqual(
+            _resolve_stac_date_range("2026-01-01", "2026-02-01", today=ref_day),
+            ("2026-01-01", "2026-02-01", False),
+        )
+
+        aoi_path = self.root / "recent_aoi.gpkg"
+        pyogrio.write_dataframe(
+            gpd.GeoDataFrame(
+                [{"geometry": box(500000.0, 4900060.0, 500040.0, 4900100.0)}],
+                geometry="geometry",
+                crs="EPSG:32619",
+            ),
+            str(aoi_path),
+            driver="GPKG",
+        )
+
+        old_dir = self.root / "old_clear"
+        new_dir = self.root / "new_scene"
+        for d, dn in ((old_dir, 1500), (new_dir, 4500)):
+            _write_band_tif(d / "red.tif", np.full((4, 4), 1000, dtype=np.uint16), res=10.0)
+            _write_band_tif(d / "green.tif", np.full((4, 4), 1000, dtype=np.uint16), res=10.0)
+            _write_band_tif(d / "blue.tif", np.full((4, 4), 1000, dtype=np.uint16), res=10.0)
+            _write_band_tif(d / "nir.tif", np.full((4, 4), dn, dtype=np.uint16), res=10.0)
+            _write_band_tif(d / "scl.tif", np.full((4, 4), 4, dtype=np.uint8), res=10.0, dtype="uint8")
+
+        def _make_feat(fid: str, dt: str, cc: float, d: Path) -> dict:
+            return {
+                "id": fid,
+                "properties": {"datetime": dt, "eo:cloud_cover": cc},
+                "assets": {
+                    b: {"href": str(d / f"{b}.tif"), "raster:bands": [{"scale": 0.0001, "offset": 0.0}]}
+                    for b in ("red", "green", "blue", "nir")
+                }
+                | {"scl": {"href": str(d / "scl.tif")}},
+            }
+
+        seen_bodies: list[dict] = []
+
+        def fake_recent_search(req, timeout=60):
+            body = json.loads(req.data.decode("utf-8")) if getattr(req, "data", None) else {}
+            seen_bodies.append(body)
+            return self._mock_http_response(
+                {
+                    "type": "FeatureCollection",
+                    "features": [
+                        _make_feat("OLD_CLEAR", "2026-09-15T14:00:00Z", 1.0, old_dir),
+                        _make_feat("NEW_SCENE", "2026-12-01T14:00:00Z", 12.0, new_dir),
+                    ],
+                }
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_recent_search):
+            res = barrier_fetch_satellite({
+                "session_dir": str(self.root / "sess_recent"),
+                "vector_path": str(aoi_path),
+                "provider": "earth_search",
+                "collection": "sentinel-2-l2a",
+                "band_preset": "rgb_nir",
+                "use_cache": False,
+            })
+
+        self.assertEqual(
+            seen_bodies[0].get("sortby"),
+            [{"field": "properties.datetime", "direction": "desc"}],
+        )
+        items_doc = json.loads(
+            (Path(res["file"]).parent / "stac_items.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual([it["id"] for it in items_doc["items"]], ["NEW_SCENE"])
+        meta_doc = json.loads(
+            Path(res["file"]).with_suffix(".meta.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(meta_doc["acquired_date"], "2026-12-01")
+
+        # Verify automatic 90 -> 365 day fallback when blank dates return 0 features first.
+        fallback_bodies: list[dict] = []
+
+        def fake_widening_search(req, timeout=60):
+            body = json.loads(req.data.decode("utf-8")) if getattr(req, "data", None) else {}
+            fallback_bodies.append(body)
+            if len(fallback_bodies) == 1:
+                return self._mock_http_response({"type": "FeatureCollection", "features": []})
+            return self._mock_http_response(
+                {
+                    "type": "FeatureCollection",
+                    "features": [_make_feat("OLDER_OK", "2026-05-20T14:00:00Z", 5.0, old_dir)],
+                }
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_widening_search):
+            res_w = barrier_fetch_satellite({
+                "session_dir": str(self.root / "sess_recent_wide"),
+                "vector_path": str(aoi_path),
+                "provider": "earth_search",
+                "collection": "sentinel-2-l2a",
+                "band_preset": "rgb_nir",
+                "use_cache": False,
+            })
+
+        self.assertEqual(len(fallback_bodies), 2)
+        self.assertNotEqual(fallback_bodies[0]["datetime"], fallback_bodies[1]["datetime"])
+        meta_w = json.loads(
+            Path(res_w["file"]).with_suffix(".meta.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(meta_w["acquired_date"], "2026-05-20")
 
     def test_cloud_mask_sentinel2_and_landsat(self) -> None:
         import rasterio

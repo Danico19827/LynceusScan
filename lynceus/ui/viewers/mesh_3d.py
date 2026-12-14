@@ -57,9 +57,11 @@ from OpenGL.GL import (
     glEnable,
     glGenTextures,
     glGenerateMipmap,
+    glGetFloatv,
     glLineWidth,
     glPolygonMode,
     glTexImage2D,
+    glTexParameterf,
     glTexParameteri,
     glUniform1f,
     glUniform1i,
@@ -617,6 +619,12 @@ class _MeshGLCanvas(QOpenGLWidget):
                 ov_c.tobytes(),
             )
             glGenerateMipmap(GL_TEXTURE_2D)
+            try:
+                max_aniso = float(np.asarray(glGetFloatv(0x84FF)).flat[0])
+                if max_aniso >= 2.0:
+                    glTexParameterf(GL_TEXTURE_2D, 0x84FE, min(16.0, max_aniso))
+            except Exception:
+                pass
             glBindTexture(GL_TEXTURE_2D, 0)
             self._t_tex = tex_id
             self._has_overlay_tex = True

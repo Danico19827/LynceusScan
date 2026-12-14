@@ -55,15 +55,19 @@ class _TableModel(QAbstractTableModel):
         return len(self._headers)
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
-        if role != Qt.ItemDataRole.DisplayRole:
+        if role != Qt.ItemDataRole.DisplayRole or not index.isValid():
             return None
-        return self._rows[index.row()][index.column()]
+        r, c = index.row(), index.column()
+        if r < 0 or r >= len(self._rows):
+            return None
+        row = self._rows[r]
+        return row[c] if 0 <= c < len(row) else ""
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if role != Qt.ItemDataRole.DisplayRole:
             return None
         if orientation == Qt.Orientation.Horizontal:
-            return self._headers[section]
+            return self._headers[section] if 0 <= section < len(self._headers) else ""
         return str(section + 1)
 
 
@@ -185,16 +189,26 @@ class TableCsvViewer(BaseViewer):
 
     @staticmethod
     def _read_csv(path: str, limit: int, cancelled) -> tuple[list[str], list[list[str]]]:
-        with Path(path).open(newline="", encoding="utf-8") as f:
+        with Path(path).open(newline="", encoding="utf-8-sig", errors="replace") as f:
             reader = csv.reader(f)
-            rows = []
-            for _, row in zip(range(limit + 1), reader, strict=False):
+            headers: list[str] = []
+            rows: list[list[str]] = []
+            for raw in reader:
                 if cancelled.is_set():
                     return [], []
-                rows.append(row)
-        if not rows:
+                if not headers:
+                    if not raw:
+                        continue
+                    headers = raw
+                    continue
+                if not raw:
+                    continue
+                rows.append(raw)
+                if len(rows) >= limit:
+                    break
+        if not headers:
             return [], []
-        return rows[0], rows[1 : limit + 1]
+        return headers, rows
 
     @staticmethod
     def _read_gpkg(path: str, limit: int) -> tuple[list[str], list[list[str]]]:

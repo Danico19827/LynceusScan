@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QSettings, QSize, Qt
+from PySide6.QtCore import QSettings, QSize, QThread, Qt, Signal, Slot
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -37,6 +38,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from lynceus.ai.secrets import get_proxy_password, set_proxy_password
+from lynceus.network import (
+    ProxyConfig,
+    apply_network_config,
+    test_proxy_connection,
+)
 from lynceus.plugins.locale import locale_manager, t
 from lynceus.ui.dialogs import localize_buttons
 from lynceus.ui.fonts import available_families
@@ -65,6 +72,7 @@ from lynceus.ui.settings_keys import (
     FONT_FAMILY_KEY,
     FONT_SIZE_DEFAULT,
     FONT_SIZE_KEY,
+    KEEP_INTERMEDIATES_DEFAULT,
     KEEP_INTERMEDIATES_KEY,
     MEMORY_PERCENT_DEFAULT,
     MEMORY_PERCENT_KEY,
@@ -72,6 +80,16 @@ from lynceus.ui.settings_keys import (
     OPERATOR_ORG_KEY,
     OUTPUT_ROOT_KEY,
     PREFLIGHT_QUIET_KEY,
+    PROXY_CA_BUNDLE_KEY,
+    PROXY_HTTP_KEY,
+    PROXY_HTTPS_KEY,
+    PROXY_MODE_DEFAULT,
+    PROXY_MODE_KEY,
+    PROXY_NO_PROXY_DEFAULT,
+    PROXY_NO_PROXY_KEY,
+    PROXY_USER_KEY,
+    PROXY_USE_SYSTEM_CA_DEFAULT,
+    PROXY_USE_SYSTEM_CA_KEY,
     QGIS_EXECUTABLE_KEY,
     RECENT_LIMIT_DEFAULT,
     RECENT_LIMIT_KEY,
@@ -452,8 +470,9 @@ class _PerformancePage(QWidget):
         layout.addWidget(self.keep_intermediates)
         layout.addWidget(_desc(
             "Keep per-tile intermediates and the shared tile cache so "
-            "identical re-runs reuse previous sessions. Off (default): "
-            "runs keep only final products and always recompute.",
+            "identical re-runs reuse previous sessions. On (default): "
+            "re-runs reuse cached tiles and intermediates; Off: runs keep "
+            "only final products and always recompute.",
             self,
         ))
 
@@ -549,7 +568,7 @@ class _PerformancePage(QWidget):
         device = str(settings.value(ACCEL_DEVICE_KEY, "") or "")
         index = self.accel_device.findData(device)
         self.accel_device.setCurrentIndex(index if index >= 0 else 0)
-        keep = settings.value(KEEP_INTERMEDIATES_KEY, False)
+        keep = settings.value(KEEP_INTERMEDIATES_KEY, KEEP_INTERMEDIATES_DEFAULT)
         self.keep_intermediates.setChecked(
             str(keep).lower() not in ("false", "0", "")
         )
@@ -573,7 +592,7 @@ class _PerformancePage(QWidget):
         self.accel_backend.setCurrentIndex(0)
         self._reload_devices()
         self.accel_device.setCurrentIndex(0)
-        self.keep_intermediates.setChecked(False)
+        self.keep_intermediates.setChecked(KEEP_INTERMEDIATES_DEFAULT)
 
 
 BUDGET_PRESETS = (
@@ -691,6 +710,255 @@ class _DisplayPage(QWidget):
         )
 
 
+def load_network_config() -> ProxyConfig:
+    """Read saved proxy/TLS configuration from QSettings + secrets.json."""
+    settings = _settings()
+    mode = str(settings.value(PROXY_MODE_KEY, PROXY_MODE_DEFAULT) or PROXY_MODE_DEFAULT).lower()
+    if mode not in ("system", "manual", "none"):
+        mode = PROXY_MODE_DEFAULT
+    raw_sys_ca = settings.value(PROXY_USE_SYSTEM_CA_KEY, PROXY_USE_SYSTEM_CA_DEFAULT)
+    if isinstance(raw_sys_ca, bool):
+        use_sys_ca = raw_sys_ca
+    else:
+        use_sys_ca = str(raw_sys_ca).strip().lower() not in ("false", "0", "no")
+    return ProxyConfig(
+        mode=mode,
+        http_proxy=str(settings.value(PROXY_HTTP_KEY, "") or "").strip(),
+        https_proxy=str(settings.value(PROXY_HTTPS_KEY, "") or "").strip(),
+        no_proxy=str(
+            settings.value(PROXY_NO_PROXY_KEY, PROXY_NO_PROXY_DEFAULT) or ""
+        ).strip(),
+        username=str(settings.value(PROXY_USER_KEY, "") or "").strip(),
+        password=get_proxy_password(),
+        use_system_ca=use_sys_ca,
+        ca_bundle=str(settings.value(PROXY_CA_BUNDLE_KEY, "") or "").strip(),
+    )
+
+
+def apply_saved_network_config() -> ProxyConfig:
+    """Load saved proxy/TLS settings and apply them process-wide."""
+    cfg = load_network_config()
+    apply_network_config(cfg)
+    return cfg
+
+
+class _ProxyTestWorker(QThread):
+    test_done = Signal(bool, str)
+
+    def __init__(self, cfg: ProxyConfig, parent=None):
+        super().__init__(parent)
+        self._cfg = cfg
+
+    def run(self) -> None:
+        ok, msg = test_proxy_connection(self._cfg)
+        self.test_done.emit(ok, msg)
+
+
+class _NetworkPage(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._test_worker: _ProxyTestWorker | None = None
+        form = QFormLayout(self)
+
+        self.mode = QComboBox(self)
+        self._reload_mode()
+        self.mode.currentIndexChanged.connect(self._update_field_states)
+        form.addRow(_T("Proxy mode"), self.mode)
+        form.addRow(_desc(
+            "Controls how satellite downloads, the online extensions catalog, "
+            "and AI providers connect on corporate or restricted networks.",
+            self,
+        ))
+
+        self.http_proxy = QLineEdit(self)
+        self.http_proxy.setPlaceholderText("http://proxy.company.com:8080")
+        form.addRow(_T("HTTP proxy"), self.http_proxy)
+
+        self.https_proxy = QLineEdit(self)
+        self.https_proxy.setPlaceholderText(t("Leave blank to use HTTP proxy"))
+        self.https_proxy.setProperty("origPh_en", "Leave blank to use HTTP proxy")
+        form.addRow(_T("HTTPS proxy"), self.https_proxy)
+
+        self.no_proxy = QLineEdit(self)
+        self.no_proxy.setPlaceholderText("localhost,127.0.0.1")
+        form.addRow(_T("Bypass proxy for"), self.no_proxy)
+
+        self.username = QLineEdit(self)
+        self.username.setPlaceholderText(t("Optional"))
+        self.username.setProperty("origPh_en", "Optional")
+        form.addRow(_T("Proxy username"), self.username)
+
+        self.password = QLineEdit(self)
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password.setPlaceholderText(t("Stored securely outside projects"))
+        self.password.setProperty("origPh_en", "Stored securely outside projects")
+        form.addRow(_T("Proxy password"), self.password)
+
+        self.use_system_ca = QCheckBox(
+            t("Use Windows system certificate store"), self
+        )
+        self.use_system_ca.setProperty(
+            "origText_en", "Use Windows system certificate store"
+        )
+        form.addRow(self.use_system_ca)
+        form.addRow(_desc(
+            "Recommended on corporate networks with SSL inspection so GDAL "
+            "and Python trust company root certificates automatically.",
+            self,
+        ))
+
+        ca_row = QHBoxLayout()
+        ca_row.setContentsMargins(0, 0, 0, 0)
+        self.ca_bundle = QLineEdit(self)
+        self.ca_bundle.setPlaceholderText(t("Optional custom .pem / .crt bundle"))
+        self.ca_bundle.setProperty("origPh_en", "Optional custom .pem / .crt bundle")
+        self.ca_browse = QPushButton(t("Browse..."), self)
+        self.ca_browse.setProperty("origText_en", "Browse...")
+        self.ca_browse.clicked.connect(self._browse_ca)
+        ca_row.addWidget(self.ca_bundle, 1)
+        ca_row.addWidget(self.ca_browse)
+        form.addRow(_T("Custom CA bundle"), ca_row)
+
+        test_row = QHBoxLayout()
+        test_row.setContentsMargins(0, 0, 0, 0)
+        self.test_btn = QPushButton(t("Test connection"), self)
+        self.test_btn.setProperty("origText_en", "Test connection")
+        self.test_btn.clicked.connect(self._on_test_connection)
+        self.test_status = QLabel("", self)
+        self.test_status.setObjectName("panelHint")
+        self.test_status.setWordWrap(True)
+        test_row.addWidget(self.test_btn)
+        test_row.addWidget(self.test_status, 1)
+        form.addRow(_T("Connectivity"), test_row)
+
+        self.load()
+
+    def _reload_mode(self) -> None:
+        set_combo_items(
+            self.mode,
+            [
+                ("System proxy (Windows / environment)", "system"),
+                ("Manual proxy", "manual"),
+                ("Direct (no proxy)", "none"),
+            ],
+        )
+
+    def _retranslate_combos(self) -> None:
+        current = self.mode.currentData()
+        self._reload_mode()
+        idx = self.mode.findData(current)
+        if idx >= 0:
+            self.mode.setCurrentIndex(idx)
+
+    def _update_field_states(self) -> None:
+        manual = (self.mode.currentData() or "system") == "manual"
+        for widget in (
+            self.http_proxy,
+            self.https_proxy,
+            self.no_proxy,
+            self.username,
+            self.password,
+        ):
+            widget.setEnabled(manual)
+
+    def _browse_ca(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            t("Select CA certificate bundle"),
+            self.ca_bundle.text(),
+            "Certificates (*.pem *.crt *.cer);;All files (*)",
+        )
+        if path:
+            self.ca_bundle.setText(path)
+
+    def current_config(self) -> ProxyConfig:
+        return ProxyConfig(
+            mode=str(self.mode.currentData() or "system"),
+            http_proxy=self.http_proxy.text().strip(),
+            https_proxy=self.https_proxy.text().strip(),
+            no_proxy=self.no_proxy.text().strip(),
+            username=self.username.text().strip(),
+            password=self.password.text(),
+            use_system_ca=self.use_system_ca.isChecked(),
+            ca_bundle=self.ca_bundle.text().strip(),
+        )
+
+    def _on_test_connection(self) -> None:
+        if self._test_worker is not None and self._test_worker.isRunning():
+            return
+        self.test_btn.setEnabled(False)
+        self.test_status.setText(t("Testing satellite catalog connection..."))
+        worker = _ProxyTestWorker(self.current_config(), parent=self)
+        self._test_worker = worker
+        worker.test_done.connect(
+            self._on_test_done, Qt.ConnectionType.QueuedConnection
+        )
+        worker.finished.connect(
+            self._on_test_finished, Qt.ConnectionType.QueuedConnection
+        )
+        worker.start()
+
+    @Slot(bool, str)
+    def _on_test_done(self, ok: bool, message: str) -> None:
+        self.test_btn.setEnabled(True)
+        prefix = t("OK") if ok else t("Failed")
+        self.test_status.setText(f"{prefix}: {message}")
+
+    @Slot()
+    def _on_test_finished(self) -> None:
+        sender = self.sender()
+        if self._test_worker is sender:
+            self._test_worker = None
+        if sender is not None:
+            sender.deleteLater()
+
+    def shutdown(self) -> None:
+        worker = self._test_worker
+        if worker is not None and worker.isRunning():
+            worker.wait(500)
+
+    def load(self) -> None:
+        cfg = load_network_config()
+        idx = self.mode.findData(cfg.mode)
+        if idx >= 0:
+            self.mode.setCurrentIndex(idx)
+        self.http_proxy.setText(cfg.http_proxy)
+        self.https_proxy.setText(cfg.https_proxy)
+        self.no_proxy.setText(cfg.no_proxy)
+        self.username.setText(cfg.username)
+        self.password.setText(cfg.password)
+        self.use_system_ca.setChecked(cfg.use_system_ca)
+        self.ca_bundle.setText(cfg.ca_bundle)
+        self._update_field_states()
+
+    def save(self) -> None:
+        cfg = self.current_config()
+        settings = _settings()
+        settings.setValue(PROXY_MODE_KEY, cfg.mode)
+        settings.setValue(PROXY_HTTP_KEY, cfg.http_proxy)
+        settings.setValue(PROXY_HTTPS_KEY, cfg.https_proxy)
+        settings.setValue(PROXY_NO_PROXY_KEY, cfg.no_proxy)
+        settings.setValue(PROXY_USER_KEY, cfg.username)
+        settings.setValue(PROXY_USE_SYSTEM_CA_KEY, cfg.use_system_ca)
+        settings.setValue(PROXY_CA_BUNDLE_KEY, cfg.ca_bundle)
+        set_proxy_password(cfg.password)
+        apply_network_config(cfg)
+
+    def restore_defaults(self) -> None:
+        idx = self.mode.findData(PROXY_MODE_DEFAULT)
+        if idx >= 0:
+            self.mode.setCurrentIndex(idx)
+        self.http_proxy.clear()
+        self.https_proxy.clear()
+        self.no_proxy.setText(PROXY_NO_PROXY_DEFAULT)
+        self.username.clear()
+        self.password.clear()
+        self.use_system_ca.setChecked(PROXY_USE_SYSTEM_CA_DEFAULT)
+        self.ca_bundle.clear()
+        self.test_status.clear()
+        self._update_field_states()
+
+
 class _OperatorPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -800,12 +1068,13 @@ class PreferencesDialog(QDialog):
         # English section names: QListWidgetItem is outside the translate
         # pass, so they are re-applied manually on language changes.
         self._nav_en = [
-            "General", "Performance", "Display", "Operator", "About",
+            "General", "Performance", "Display", "Network", "Operator", "About",
         ]
         self._pages = [
             (t("General"), _GeneralPage(self)),
             (t("Performance"), _PerformancePage(self)),
             (t("Display"), _DisplayPage(self)),
+            (t("Network"), _NetworkPage(self)),
             (t("Operator"), _OperatorPage(self)),
             (t("About"), _AboutPage(self)),
         ]
@@ -924,6 +1193,13 @@ class PreferencesDialog(QDialog):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._center_on_screen()
+
+    def closeEvent(self, event) -> None:
+        for _label, page in self._pages:
+            shutdown = getattr(page, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
+        super().closeEvent(event)
 
     def _on_accept(self) -> None:
         for _label, page in self._pages:

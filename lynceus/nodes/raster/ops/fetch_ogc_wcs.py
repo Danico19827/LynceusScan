@@ -39,6 +39,7 @@ OUTPUTS = (PortType.RASTER,)
 
 PROCESSING_SPECS = {
     "barrier_task": "barrier_fetch_ogc_wcs",
+    "requires_network": True,
     "input_ports": ("data",),
     "output_files": {"raster": "wcs_coverage.tif"},
     "output_port": "raster",

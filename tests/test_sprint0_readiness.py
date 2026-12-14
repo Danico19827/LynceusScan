@@ -150,19 +150,13 @@ class LegacyMigrationAndTemplatesTests(unittest.TestCase):
 
     def test_all_bundled_templates_validate_clean_in_cli(self) -> None:
         templates = sorted((ROOT / "templates").glob("*.lynx"))
-        self.assertGreaterEqual(len(templates), 9)
+        self.assertEqual(len(templates), 8)
         legacy_ports = {"chm_mosaic", "dtm_mosaic", "dsm_mosaic", "grid_metrics"}
         for tpl in templates:
             doc = json.loads(tpl.read_text(encoding="utf-8"))
             for edge in doc.get("edges", []):
                 self.assertNotIn(edge.get("out_type"), legacy_ports, tpl.name)
                 self.assertNotIn(edge.get("in_type"), legacy_ports, tpl.name)
-            has_ext_nodes = any(
-                not str(n.get("type", "")).startswith("lynceus.")
-                for n in doc.get("nodes", [])
-            )
-            if has_ext_nodes and not (ROOT / "extensions" / "nodes").is_dir():
-                continue
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 code = cli.main(["validate", str(tpl)])

@@ -20,11 +20,10 @@ NODE_DESCRIPTION = (
     "through your area of interest.<br><br>"
     "<b>How it works:</b> Reads your study area from an optional connected "
     "<b>AOI</b> layer (such as a LiDAR <i>Scan Area &amp; Perimeter</i>) or manual "
-    "coordinates below, picks the clearest date or builds a cloud-free median "
-    "composite, caches it locally, and outputs calibrated bands.<br><br>"
+    "coordinates below, picks the most recent clear scene by default (or clearest "
+    "single date / cloud-free median composite), caches it locally, and outputs calibrated bands.<br><br>"
     "<b>Tips:</b> Leave <b>Target pixel size</b> at <code>0</code> for native "
-    "resolution (10 m Sentinel-2, 30 m Landsat/DEM). Raise <b>Max download size "
-    "(megapixels)</b> if downloading a very large area."
+    "resolution (10 m Sentinel-2, 30 m Landsat/DEM)."
 )
 
 INPUTS = (
@@ -39,6 +38,7 @@ OUTPUTS = (PortType.IMAGERY,)
 
 PROCESSING_SPECS = {
     "barrier_task": "barrier_fetch_satellite",
+    "requires_network": True,
     "input_ports": ("data",),
     "output_files": {"imagery": "satellite_imagery.tif"},
     "output_port": "imagery",
@@ -47,7 +47,7 @@ PROCESSING_SPECS = {
         "satellite_imagery.bands.json",
         "stac_items.json",
     ),
-    "qml": {"satellite_imagery.tif": "rgb"},
+    "qml": {"satellite_imagery.tif": {"self_styled": True}},
     "memory_factor": 2.0,
     "merge_copies": 2.0,
     "merge_cell_bytes": 4,
@@ -105,18 +105,18 @@ PROCESSING_SPECS = {
         },
         "date_start": {
             "type": "str",
-            "default": "2025-01-01",
-            "label": "Start date (YYYY-MM-DD)",
-            "description": "Earliest satellite acquisition date (UTC) included in the search.",
+            "default": "",
+            "label": "Start date (YYYY-MM-DD, blank = recent)",
+            "description": "Earliest satellite acquisition date (UTC). Leave both dates blank to automatically fetch the most recent available imagery.",
             "impact": "Tight seasonal dates give more consistent vegetation growth comparisons.",
             "group": "Query",
             "visible_when": {"collection": ["sentinel-2-l2a", "sentinel-1-rtc", "hls2-s30", "hls2-l30", "landsat-c2-l2"]},
         },
         "date_end": {
             "type": "str",
-            "default": "2025-12-31",
-            "label": "End date (YYYY-MM-DD)",
-            "description": "Latest satellite acquisition date (UTC) included in the search.",
+            "default": "",
+            "label": "End date (YYYY-MM-DD, blank = today)",
+            "description": "Latest satellite acquisition date (UTC). Leave blank for today.",
             "impact": "Widen the date range if cloudy weather leaves too few clear images.",
             "group": "Query",
             "visible_when": {"collection": ["sentinel-2-l2a", "sentinel-1-rtc", "hls2-s30", "hls2-l30", "landsat-c2-l2"]},
@@ -134,13 +134,15 @@ PROCESSING_SPECS = {
         },
         "compositing": {
             "type": "str",
-            "default": "least_cloudy",
+            "default": "most_recent",
             "label": "Multi-scene selection",
             "options": [
+                ("Most recent clear scene", "most_recent"),
                 ("Least cloudy single scene", "least_cloudy"),
                 ("Cloud-free median composite", "median_composite"),
             ],
             "option_hints": {
+                "most_recent": "Picks the newest available scene(s) within your cloud-cover limit -- fastest download and always up to date.",
                 "least_cloudy": "Picks the clearest single date in your range -- fastest download and preserves an exact capture date.",
                 "median_composite": "Combines multiple dates after removing clouds and shadows, taking the median per pixel to fill cloudy patches.",
             },
@@ -220,10 +222,21 @@ PROCESSING_SPECS = {
         "clip_to_aoi": {
             "type": "bool",
             "default": True,
-            "label": "Clip strictly to polygon outline",
-            "description": "Clear pixels outside the connected AOI polygon border rather than keeping the full enclosing rectangle.",
-            "impact": "Produces clean parcel-shaped imagery when an AOI polygon is connected.",
+            "label": "Clip strictly to AOI outline",
+            "description": "Clear pixels outside the connected AOI polygon or valid (non-NoData) raster footprint rather than keeping the full enclosing rectangle.",
+            "impact": "Produces clean parcel- or canopy-shaped imagery when an AOI polygon or masked raster (e.g. filtered CHM) is connected.",
             "group": "Area",
+        },
+        "min_aoi_coverage_pct": {
+            "type": "float",
+            "default": 0.0,
+            "minimum": 0.0,
+            "maximum": 100.0,
+            "label": "Minimum raster AOI coverage (%)",
+            "description": "When clipping with a fine masked raster (such as a 0.3 m CHM), require at least this percentage of valid AOI pixels inside each coarser output pixel (0 = keep center-valid pixels).",
+            "impact": "Set to 50% to exclude coarse 10 m / 30 m satellite cells that only touch tiny canopy edges or narrow roads.",
+            "group": "Area",
+            "advanced": True,
         },
         "calibrate_reflectance": {
             "type": "bool",
@@ -234,23 +247,13 @@ PROCESSING_SPECS = {
             "group": "Calibration",
             "advanced": True,
         },
-        "max_megapixels": {
-            "type": "float",
-            "default": 2000.0,
-            "minimum": 0.1,
-            "maximum": 1000000.0,
-            "label": "Max download size (megapixels)",
-            "description": "Safety cap limiting the maximum raster pixel count downloaded per request (0.1 to 1,000,000 MP).",
-            "impact": "Prevents accidentally downloading huge multi-gigabyte extents; raise when intentionally fetching very wide areas.",
-            "group": "Safety",
-        },
         "use_cache": {
             "type": "bool",
             "default": True,
             "label": "Reuse local download cache",
             "description": "Stores fetched imagery locally so re-running identical parameters finishes offline without re-downloading.",
             "impact": "Saves bandwidth and makes experimentation instant; disable only if forcing a fresh catalog download.",
-            "group": "Safety",
+            "group": "Advanced",
             "advanced": True,
         },
     },
@@ -262,16 +265,23 @@ def barrier_fetch_satellite(ctx: dict) -> dict:
     from lynceus.nodes._paths import scoped_file
     from lynceus.processing import provenance
     from lynceus.processing.imagery import fetch_stac_imagery
+    from lynceus.processing.qml_style import generate_qml
 
+    collection = str(ctx.get("collection", "sentinel-2-l2a") or "sentinel-2-l2a").strip()
     out_path = Path(scoped_file(ctx, "satellite_imagery.tif"))
     prov_doc = provenance.build_provenance(ctx, "satellite_imagery.tif")
     res = fetch_stac_imagery(ctx, out_path=out_path, metadata=prov_doc)
+    generate_qml(
+        str(out_path),
+        ramp_key="dtm" if collection == "cop-dem-glo-30" else "rgb",
+    )
     provenance.write_sidecar(
         out_path,
         prov_doc,
         {
             "provider": str(ctx.get("provider", "earth_search")),
-            "collection": str(ctx.get("collection", "sentinel-2-l2a")),
+            "collection": collection,
+            "acquired_date": res.get("acquired_date") or "",
             "cache_hit": bool(res.get("cache_hit")),
             "scenes_used": res.get("scenes_used"),
             "clipped_to_aoi": bool(res.get("clipped_to_aoi")),
@@ -281,6 +291,6 @@ def barrier_fetch_satellite(ctx: dict) -> dict:
     )
     return {
         "file": str(out_path),
-        "kind": "Satellite Imagery",
+        "kind": "Elevation DEM" if collection == "cop-dem-glo-30" else "Satellite Imagery",
         "node": NODE_ID,
     }

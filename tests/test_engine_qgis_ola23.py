@@ -448,10 +448,6 @@ class QgisPointCloudAndContourStyleTests(unittest.TestCase):
             self.assertEqual(root.find(".//labeling").get("type"), "simple")
 
 
-@unittest.skipUnless(
-    (Path(__file__).resolve().parent.parent / "tools" / "perf" / "public_benchmark.py").is_file(),
-    "tools/perf/public_benchmark.py not present in core-only checkout",
-)
 class PublicBenchmarkSmokeTests(unittest.TestCase):
     """Smoke-test tools/perf/public_benchmark.py on a small synthetic cloud."""
 

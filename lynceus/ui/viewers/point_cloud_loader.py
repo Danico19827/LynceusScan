@@ -50,30 +50,46 @@ CLASS_NAMES = (
 
 CLASS_COLORS = np.array(
     [
-        (0.60, 0.60, 0.62),  # 0 created / never classified
-        (0.82, 0.82, 0.85),  # 1 unclassified
-        (0.76, 0.60, 0.42),  # 2 ground
-        (0.66, 0.85, 0.31),  # 3 low vegetation
-        (0.31, 0.77, 0.42),  # 4 medium vegetation
-        (0.09, 0.61, 0.35),  # 5 high vegetation
-        (0.89, 0.36, 0.36),  # 6 building
-        (0.98, 0.55, 0.12),  # 7 low noise
-        (0.95, 0.82, 0.20),  # 8 model key point
-        (0.25, 0.61, 0.94),  # 9 water
-        (0.55, 0.35, 0.20),  # 10 rail
-        (0.70, 0.25, 0.75),  # 11 road surface
-        (0.80, 0.45, 0.15),  # 12 overlap
-        (0.85, 0.15, 0.55),  # 13 wire guard
-        (0.75, 0.75, 0.20),  # 14 wire conductor
-        (0.95, 0.20, 0.65),  # 15 transmission tower
-        (0.45, 0.45, 0.50),  # 16 wire connector
-        (0.85, 0.15, 0.15),  # 17 bridge deck
-        (0.98, 0.05, 0.05),  # 18 high noise
+        (0.58, 0.64, 0.72),  # 0 created / never classified (#94A3B8)
+        (0.80, 0.84, 0.88),  # 1 unclassified (#CBD5E1)
+        (0.83, 0.64, 0.45),  # 2 ground (#D4A373)
+        (0.64, 0.90, 0.21),  # 3 low vegetation (#A3E635)
+        (0.13, 0.77, 0.37),  # 4 medium vegetation (#22C55E)
+        (0.02, 0.47, 0.34),  # 5 high vegetation (#047857)
+        (0.98, 0.45, 0.09),  # 6 building (#F97316)
+        (0.98, 0.75, 0.14),  # 7 low noise (#FBBF24)
+        (0.99, 0.88, 0.28),  # 8 model key point (#FDE047)
+        (0.22, 0.74, 0.97),  # 9 water (#38BDF8)
+        (0.66, 0.33, 0.97),  # 10 rail (#A855F7)
+        (0.39, 0.45, 0.55),  # 11 road surface (#64748B)
+        (0.98, 0.57, 0.24),  # 12 overlap (#FB923C)
+        (0.96, 0.45, 0.71),  # 13 wire guard (#F472B6)
+        (0.91, 0.47, 0.98),  # 14 wire conductor (#E879F9)
+        (0.93, 0.28, 0.60),  # 15 transmission tower (#EC4899)
+        (0.18, 0.83, 0.75),  # 16 wire connector (#2DD4BF)
+        (0.94, 0.27, 0.27),  # 17 bridge deck (#EF4444)
+        (1.00, 0.18, 0.39),  # 18 high noise (#FF2E63)
     ],
     dtype=np.float32,
 )
-_CLASS_COLOR_LUT = np.full((256, 3), (0.65, 0.65, 0.65), dtype=np.float32)
-_CLASS_COLOR_LUT[: len(CLASS_COLORS)] = CLASS_COLORS
+
+
+def _build_class_color_lut() -> np.ndarray:
+    """Build 256-entry RGB LUT: curated ASPRS 0-18 + distinct golden-angle 19-255."""
+    import colorsys
+
+    lut = np.empty((256, 3), dtype=np.float32)
+    lut[: len(CLASS_COLORS)] = CLASS_COLORS
+    golden = 0.6180339887498949
+    for code in range(len(CLASS_COLORS), 256):
+        hue = (code * golden) % 1.0
+        sat = 0.72 + 0.16 * (code % 2)
+        val = 0.86 + 0.10 * ((code // 2) % 2)
+        lut[code] = colorsys.hsv_to_rgb(hue, sat, val)
+    return lut
+
+
+_CLASS_COLOR_LUT = _build_class_color_lut()
 
 
 def _pc3d_attr(name: str, default):
@@ -508,13 +524,14 @@ def _localize_coordinates(
 
 
 def _bounded_sample_merge(
-    current: tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None] | None,
+    current: tuple | None,
     scores: np.ndarray,
     positions: np.ndarray,
     rgb: np.ndarray | None,
     classes: np.ndarray | None,
     limit: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    scalars: np.ndarray | None = None,
+) -> tuple:
     """Keep only the lowest deterministic random priorities seen so far."""
     if current is not None and current[0].size >= limit:
         candidate_mask = scores < current[0].max()
@@ -526,17 +543,28 @@ def _bounded_sample_merge(
             rgb = rgb[candidate_mask]
         if classes is not None:
             classes = classes[candidate_mask]
+        if scalars is not None:
+            scalars = scalars[candidate_mask]
 
     if current is None:
-        merged = (scores, positions, rgb, classes)
-    else:
-        old_scores, old_positions, old_rgb, old_classes = current
         merged = (
+            (scores, positions, rgb, classes)
+            if scalars is None
+            else (scores, positions, rgb, classes, scalars)
+        )
+    else:
+        old_scores, old_positions, old_rgb, old_classes = current[:4]
+        old_scalars = current[4] if len(current) > 4 else None
+        base = (
             np.concatenate((old_scores, scores)),
             np.concatenate((old_positions, positions)),
             np.concatenate((old_rgb, rgb)) if old_rgb is not None else None,
             np.concatenate((old_classes, classes)) if old_classes is not None else None,
         )
+        if old_scalars is not None and scalars is not None:
+            merged = (*base, np.concatenate((old_scalars, scalars)))
+        else:
+            merged = base
 
     if merged[0].size <= limit:
         return merged
@@ -544,11 +572,106 @@ def _bounded_sample_merge(
     return tuple(values[selected] if values is not None else None for values in merged)
 
 
+_SCALAR_RAMP_ALIASES = {
+    "evi": "ndvi",
+    "savi": "ndvi",
+    "gndvi": "ndvi",
+    "vari": "ndvi",
+    "gli": "ndvi",
+    "msavi": "ndvi",
+    "osavi": "ndvi",
+    "tgi": "ndvi",
+    "cire": "ndre",
+    "dnbr": "nbr",
+    "rbr": "nbr",
+    "mndwi": "ndwi",
+    "ndwi_mcfeeters": "ndwi",
+    "cig": "ndvi",
+    "sipi": "ndvi",
+    "ari": "ndre",
+    "cri": "ndre",
+    "psri": "ndre",
+    "ndvi_re": "ndre",
+    "bi": "bsi",
+    "ferrous": "iron_oxide",
+    "clay_minerals": "clay",
+    "pattern_prob": "probability",
+    "class_prob": "probability",
+}
+
+
+def resolve_scalar_ramp_key(name: str) -> str:
+    """Resolve a scalar attribute name to the closest QML ramp key."""
+    from lynceus.processing.qml_style import DEFAULT_RAMP, RAMPS
+
+    clean = str(name or "").strip().lower()
+    if not clean:
+        return DEFAULT_RAMP
+    # Strip trailing deduplication suffixes like _2, _3
+    parts = clean.rsplit("_", 1)
+    base = parts[0] if len(parts) == 2 and parts[1].isdigit() else clean
+    for cand in (clean, base):
+        if cand in RAMPS:
+            return cand
+        if cand in _SCALAR_RAMP_ALIASES:
+            return _SCALAR_RAMP_ALIASES[cand]
+    for key in RAMPS:
+        if key != "generic" and (key in base or base in key):
+            return key
+    return DEFAULT_RAMP
+
+
+def ramp_stops_for_scalar(name: str) -> list[tuple[float, str]]:
+    """Return `[(pos_0_to_1, '#rrggbb'), ...]` from the matching QML ramp."""
+    from lynceus.processing.qml_style import RAMPS
+
+    key = resolve_scalar_ramp_key(name)
+    stops = RAMPS.get(key, RAMPS["generic"])["stops"]
+    return [(float(pos), str(hx)) for pos, hx, _lbl in stops]
+
+
+def scalar_colors(values: np.ndarray, scalar_name: str = "") -> np.ndarray:
+    """Map float32 scalar attributes to QML ramp RGB, rendering -9999/NaN in grey."""
+    count = values.shape[0]
+    out = np.full((count, 3), (0.28, 0.30, 0.34), dtype=np.float32)
+    valid = np.isfinite(values) & (values != np.float32(-9999.0))
+    if not np.any(valid):
+        return out
+
+    v = values[valid].astype(np.float64)
+    vmin = float(v.min())
+    vmax = float(v.max())
+    if vmax <= vmin:
+        norm = np.full(v.shape, 0.5, dtype=np.float64)
+    else:
+        norm = np.clip((v - vmin) / (vmax - vmin), 0.0, 1.0)
+
+    stops = ramp_stops_for_scalar(scalar_name)
+    xp = np.array([s[0] for s in stops], dtype=np.float64)
+    rgbs = np.array(
+        [
+            (
+                int(hx.lstrip("#")[0:2], 16) / 255.0,
+                int(hx.lstrip("#")[2:4], 16) / 255.0,
+                int(hx.lstrip("#")[4:6], 16) / 255.0,
+            )
+            for _pos, hx in stops
+        ],
+        dtype=np.float64,
+    )
+    mapped = np.empty((v.shape[0], 3), dtype=np.float32)
+    for ch in range(3):
+        mapped[:, ch] = np.interp(norm, xp, rgbs[:, ch]).astype(np.float32)
+    out[valid] = mapped
+    return out
+
+
 def _interleaved_points(
     positions: np.ndarray,
     rgb: np.ndarray | None,
     classes: np.ndarray | None,
     color_mode: str,
+    scalar_values: np.ndarray | None = None,
 ) -> np.ndarray:
     """Pack positions + colors for one VBO upload (single allocation).
 
@@ -565,8 +688,47 @@ def _interleaved_points(
         out[:, 3:] = classification_colors(classes)
     elif color_mode == "elevation":
         out[:, 3:] = elevation_colors(positions[:, 2])
+    elif color_mode.startswith("scalar:") and scalar_values is not None:
+        out[:, 3:] = scalar_colors(scalar_values, color_mode[len("scalar:") :])
     else:
         out[:, 3:] = np.asarray(SINGLE_COLOR, dtype=np.float32)
+    return out
+
+
+VERTEX_RGBA8_DTYPE = np.dtype([("pos", "<f4", 3), ("color", "u1", 4)])
+
+
+def _pack_vertices_rgba8(
+    positions: np.ndarray,
+    rgb: np.ndarray | None,
+    classes: np.ndarray | None,
+    color_mode: str,
+    scalar_values: np.ndarray | None = None,
+) -> np.ndarray:
+    """Pack positions (float32×3) + RGB (uint8×3) + class code (uint8) = 16 B/pt.
+
+    33% smaller than the legacy 24 B/pt float32×6 format, and carries the LAS
+    class code inside the alpha byte so the vertex shader can filter classes
+    in 0 ms without re-uploading VBOs.
+    """
+    count = positions.shape[0]
+    out = np.empty(count, dtype=VERTEX_RGBA8_DTYPE)
+    out["pos"] = positions
+    if color_mode == "rgb" and rgb is not None:
+        colors_f = rgb
+    elif color_mode == "classification" and classes is not None:
+        colors_f = classification_colors(classes)
+    elif color_mode == "elevation":
+        colors_f = elevation_colors(positions[:, 2])
+    elif color_mode.startswith("scalar:") and scalar_values is not None:
+        colors_f = scalar_colors(scalar_values, color_mode[len("scalar:") :])
+    else:
+        colors_f = np.asarray(SINGLE_COLOR, dtype=np.float32)
+    out["color"][:, :3] = np.clip(colors_f * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+    if classes is not None:
+        out["color"][:, 3] = np.asarray(classes, dtype=np.uint8)
+    else:
+        out["color"][:, 3] = 0
     return out
 
 
@@ -613,6 +775,8 @@ class _PointCloudLoader:
         self._on_progress = on_progress
         self._progress_done = 0
         self._progress_total = 0
+        self.extra_scalars: dict[str, np.ndarray] = {}
+        self._scalar_parts: list[tuple[list[str], np.ndarray] | None] = []
 
     def _account(self, count: int) -> None:
         """Determinate progress: decoded points vs header total."""
@@ -640,7 +804,8 @@ class _PointCloudLoader:
             ]
             bounds = []
             totals = []
-            for tile in normalized_tiles:
+            has_extra_dims = False
+            for idx, tile in enumerate(normalized_tiles):
                 if cancelled.is_set():
                     return None
                 path = tile.get("file")
@@ -655,6 +820,10 @@ class _PointCloudLoader:
                     )
                     totals.append(
                         int(getattr(reader.header, "point_count", 0) or 0))
+                    if idx == 0:
+                        has_extra_dims = bool(
+                            list(reader.header.point_format.extra_dimensions)
+                        )
             if not bounds:
                 return None
             self._progress_total = sum(totals)
@@ -663,8 +832,14 @@ class _PointCloudLoader:
                 np.min([item[0] for item in bounds], axis=0)
                 + np.max([item[1] for item in bounds], axis=0)
             ) / 2.0
+            self.origin = origin
             cached = self._try_preview_cache(
-                normalized_tiles, point_budget, origin, cancelled)
+                normalized_tiles,
+                point_budget,
+                origin,
+                cancelled,
+                expect_scalars=has_extra_dims,
+            )
             if cached is not None:
                 return cached
 
@@ -673,23 +848,60 @@ class _PointCloudLoader:
             class_parts: list[np.ndarray | None] = []
             has_rgb = False
             has_classes = False
-            for tile in normalized_tiles:
-                if cancelled.is_set():
-                    return None
-                tile_pos, tile_rgb, tile_classes, tile_has_rgb, tile_has_classes = (
-                    self._load_tile(tile, tile_cap, origin, cancelled)
-                )
-                if tile_pos is not None:
-                    pos_parts.append(tile_pos)
-                    rgb_parts.append(tile_rgb)
-                    class_parts.append(tile_classes)
-                    has_rgb |= tile_has_rgb
-                    has_classes |= tile_has_classes
+            if len(normalized_tiles) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+
+                scalar_slots: list[object] = [None] * len(normalized_tiles)
+                results: list[tuple] = [None] * len(normalized_tiles)  # type: ignore[list-item]
+
+                def _read_one(idx: int, tile_obj: dict):
+                    local_scalars: list = []
+                    res = self._load_tile(
+                        tile_obj, tile_cap, origin, cancelled, scalar_out=local_scalars
+                    )
+                    return idx, res, (local_scalars[0] if local_scalars else None)
+
+                import os
+
+                with ThreadPoolExecutor(
+                    max_workers=min(8, os.cpu_count() or 4, len(normalized_tiles))
+                ) as pool:
+                    for idx, res, sc in pool.map(
+                        lambda pair: _read_one(pair[0], pair[1]),
+                        enumerate(normalized_tiles),
+                    ):
+                        results[idx] = res
+                        scalar_slots[idx] = sc
+
+                self._scalar_parts = []
+                for idx, (tile_pos, tile_rgb, tile_classes, tile_has_rgb, tile_has_classes) in enumerate(results):
+                    if tile_pos is not None:
+                        pos_parts.append(tile_pos)
+                        rgb_parts.append(tile_rgb)
+                        class_parts.append(tile_classes)
+                        self._scalar_parts.append(scalar_slots[idx])
+                        has_rgb |= tile_has_rgb
+                        has_classes |= tile_has_classes
+            else:
+                self._scalar_parts = []
+                for tile in normalized_tiles:
+                    if cancelled.is_set():
+                        return None
+                    tile_pos, tile_rgb, tile_classes, tile_has_rgb, tile_has_classes = (
+                        self._load_tile(tile, tile_cap, origin, cancelled)
+                    )
+                    if tile_pos is not None:
+                        pos_parts.append(tile_pos)
+                        rgb_parts.append(tile_rgb)
+                        class_parts.append(tile_classes)
+                        has_rgb |= tile_has_rgb
+                        has_classes |= tile_has_classes
 
             if not pos_parts:
                 return None
 
             positions = np.concatenate(pos_parts)
+            self._finalize_extra_scalars(pos_parts)
             rgb = (
                 np.concatenate(
                     [
@@ -727,6 +939,50 @@ class _PointCloudLoader:
             raise RuntimeError(f"Error loading point cloud: {exc}") from exc
 
     @staticmethod
+    def _has_extra_dimensions(tiles: list[dict]) -> bool:
+        """True if the first tile carries ExtraBytes scalar dimensions."""
+        if not tiles:
+            return False
+        path = tiles[0].get("file")
+        if not path or not Path(path).is_file():
+            return False
+        try:
+            laspy_mod = _pc3d_attr("laspy", laspy)
+            with laspy_mod.open(path) as reader:
+                return bool(list(reader.header.point_format.extra_dimensions))
+        except Exception:
+            return False
+
+    def _finalize_extra_scalars(self, pos_parts: list[np.ndarray]) -> None:
+        """Assemble `self.extra_scalars` aligned with concatenated `pos_parts`."""
+        self.extra_scalars = {}
+        if len(self._scalar_parts) != len(pos_parts):
+            return
+        names_order: list[str] = []
+        seen: set[str] = set()
+        for entry in self._scalar_parts:
+            if entry is None:
+                continue
+            for name in entry[0]:
+                if name not in seen:
+                    seen.add(name)
+                    names_order.append(name)
+        if not names_order:
+            return
+        total = sum(p.shape[0] for p in pos_parts)
+        for name in names_order:
+            out_col = np.full(total, -9999.0, dtype=np.float32)
+            cursor = 0
+            for idx, part_pos in enumerate(pos_parts):
+                n = part_pos.shape[0]
+                entry = self._scalar_parts[idx]
+                if entry is not None and name in entry[0]:
+                    col_idx = entry[0].index(name)
+                    out_col[cursor : cursor + n] = entry[1][:, col_idx]
+                cursor += n
+            self.extra_scalars[name] = out_col
+
+    @staticmethod
     def _cacheable_single_file(tiles) -> str | None:
         """Source path when the payload is one plain file (else None)."""
         if len(tiles) != 1:
@@ -740,11 +996,11 @@ class _PointCloudLoader:
         return path if path else None
 
     def _try_preview_cache(self, tiles, budget: int, origin,
-                           cancelled):
+                           cancelled, *, expect_scalars: bool = False):
         """Instant uniform sample: exact hit, or downsample of a larger one.
 
-        Misses (and multi-file payloads) fall through to the full decode;
-        the winner is persisted afterwards by ``_save_preview_cache``.
+        Supports ExtraBytes scalars via a sibling ``.scalars.npz`` file so
+        enriched clouds (and SegmentedForests plots) reopen instantaneously.
         """
         path = self._cacheable_single_file(tiles)
         if path is None or cancelled.is_set():
@@ -766,15 +1022,33 @@ class _PointCloudLoader:
         if found is None:
             return None
         cached_path, _stored_budget = found
+        scalars_path = Path(str(cached_path) + ".scalars.npz")
+        loaded_scalars: dict[str, np.ndarray] = {}
+        if expect_scalars:
+            if not scalars_path.is_file():
+                return None
+            try:
+                with np.load(scalars_path, allow_pickle=False) as sdata:
+                    names = [str(n) for n in sdata["__names__"].tolist()]
+                    for i, name in enumerate(names):
+                        loaded_scalars[name] = np.asarray(
+                            sdata[f"s_{i}"], dtype=np.float32
+                        )
+            except Exception:
+                return None
         stored = load_fn(cached_path)
         if stored is None:
             return None
         positions, rgb, classes, _origin, _stored = stored
         if positions.shape[0] > budget:
+            if expect_scalars and loaded_scalars:
+                # Re-read only when a larger scalar cache would need aligned downsampling.
+                return None
             seed = int.from_bytes(
                 bytes.fromhex(fingerprint), "little") % (2 ** 31)
             positions, rgb, classes = downsample_fn(
                 positions, rgb, classes, budget, seed)
+        self.extra_scalars = loaded_scalars
         self._progress_done = self._progress_total
         if self._on_progress is not None and self._progress_total > 0:
             try:
@@ -785,7 +1059,7 @@ class _PointCloudLoader:
 
     def _save_preview_cache(self, tiles, budget: int, origin,
                             cancelled, positions, rgb, classes) -> None:
-        """Persist this uniform sample for instant future loads."""
+        """Persist this uniform sample (+ optional ExtraBytes scalars) for instant future loads."""
         if cancelled.is_set():
             return
         path = self._cacheable_single_file(tiles)
@@ -802,11 +1076,31 @@ class _PointCloudLoader:
             directory = dir_fn()
         except (OSError, RuntimeError, TypeError, ValueError):
             return
-        save_fn(directory, fingerprint, budget, positions, rgb,
-                classes, origin)
+        saved = save_fn(directory, fingerprint, budget, positions, rgb,
+                        classes, origin)
+        if saved is not None and getattr(self, "extra_scalars", None):
+            try:
+                names = list(self.extra_scalars.keys())
+                payload = {"__names__": np.asarray(names, dtype=str)}
+                for i, name in enumerate(names):
+                    payload[f"s_{i}"] = np.ascontiguousarray(
+                        self.extra_scalars[name], dtype=np.float32
+                    )
+                scalars_path = Path(str(saved) + ".scalars.npz")
+                tmp_path = scalars_path.with_name(scalars_path.name + ".tmp.npz")
+                np.savez(tmp_path, **payload)
+                tmp_path.replace(scalars_path)
+            except Exception:
+                pass
 
     def _load_tile(
-        self, tile: dict, tile_cap: int, origin: np.ndarray, cancelled
+        self,
+        tile: dict,
+        tile_cap: int,
+        origin: np.ndarray,
+        cancelled,
+        *,
+        scalar_out: list | None = None,
     ):
         path = tile.get("file")
         if not path:
@@ -838,7 +1132,7 @@ class _PointCloudLoader:
                 )
             return self._load_plain_tile(
                 reader, tile, tile_cap, total, origin, cancelled,
-                has_rgb, has_classes, has_core,
+                has_rgb, has_classes, has_core, scalar_out=scalar_out,
             )
 
     def _load_copc_tile(
@@ -949,7 +1243,7 @@ class _PointCloudLoader:
 
     def _load_plain_tile(
         self, reader, tile, tile_cap, total, origin, cancelled,
-        has_rgb, has_classes, has_core,
+        has_rgb, has_classes, has_core, *, scalar_out=None,
     ):
         """Single-open chunk scan with a uniform reservoir past the cap."""
         seed = int.from_bytes(
@@ -965,15 +1259,44 @@ class _PointCloudLoader:
         pos_list: list[np.ndarray] = []
         rgb_list: list[np.ndarray] = []
         cls_list: list[np.ndarray] = []
+        extra_names = [
+            e.name
+            for e in reader.header.point_format.extra_dimensions
+            if getattr(e, "num_elements", 1) == 1
+        ]
+        scalar_list: list[np.ndarray] = []
+
+        use_stride = (
+            not exact and not has_core and total > tile_cap * 3
+        )
+        stride_step = max(1, int(total // max(1, int(tile_cap * 1.25)))) if use_stride else 1
+        stride_cursor = 0
+        keep_prob = (
+            min(1.0, (tile_cap * 1.25) / float(total))
+            if (not exact and not has_core and not use_stride and total > tile_cap * 1.2)
+            else 1.0
+        )
 
         def consume(points) -> None:
-            nonlocal sample
+            nonlocal sample, stride_cursor
             if cancelled.is_set():
                 return
+            n_raw = len(points)
+            self._account(int(n_raw))
+            if stride_step > 1:
+                offset = (-stride_cursor) % stride_step
+                stride_cursor += n_raw
+                if offset >= n_raw:
+                    return
+                points = points[offset::stride_step]
+            elif keep_prob < 1.0:
+                pre_keep = rng.random(n_raw) < keep_prob
+                if not np.any(pre_keep):
+                    return
+                points = points[pre_keep]
             x = np.asarray(points.x)
             y = np.asarray(points.y)
             z = np.asarray(points.z)
-            self._account(int(x.size))
             if has_core:
                 mask = (
                     (x >= tile["core_x_min"])
@@ -1006,25 +1329,41 @@ class _PointCloudLoader:
             )
             if has_core and classes is not None:
                 classes = classes[mask]
+            scalars = None
+            if extra_names:
+                s_cols = [
+                    np.asarray(points[name], dtype=np.float32)
+                    for name in extra_names
+                ]
+                if has_core:
+                    s_cols = [col[mask] for col in s_cols]
+                scalars = np.column_stack(s_cols).astype(np.float32, copy=False)
             if exact:
                 pos_list.append(positions)
                 if rgb is not None:
                     rgb_list.append(rgb)
                 if classes is not None:
                     cls_list.append(classes)
+                if scalars is not None:
+                    scalar_list.append(scalars)
                 return
             scores = rng.random(positions.shape[0])
             sample = _bounded_sample_merge(
-                sample, scores, positions, rgb, classes, tile_cap
+                sample, scores, positions, rgb, classes, tile_cap, scalars=scalars
             )
 
         self._consume_chunks(
             reader, tile, tile_cap, total, origin, cancelled, has_rgb,
             has_classes, has_core, consume,
         )
+        target_scalars = scalar_out if scalar_out is not None else self._scalar_parts
         if exact:
             if not pos_list:
                 return None, None, None, has_rgb, has_classes
+            if extra_names and scalar_list:
+                target_scalars.append((extra_names, np.concatenate(scalar_list)))
+            else:
+                target_scalars.append(None)
             return (
                 np.concatenate(pos_list),
                 np.concatenate(rgb_list) if has_rgb else None,
@@ -1034,7 +1373,11 @@ class _PointCloudLoader:
             )
         if sample is None:
             return None, None, None, has_rgb, has_classes
-        _, positions, rgb, classes = sample
+        if extra_names and len(sample) > 4 and sample[4] is not None:
+            target_scalars.append((extra_names, sample[4]))
+        else:
+            target_scalars.append(None)
+        _, positions, rgb, classes = sample[:4]
         return positions, rgb, classes, has_rgb, has_classes
 
     @staticmethod

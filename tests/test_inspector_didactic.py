@@ -7,7 +7,6 @@ from __future__ import annotations
 import math
 import os
 import unittest
-from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -327,9 +326,6 @@ class TranslationAndTooltipTests(unittest.TestCase):
         adv_btn = self.panel.findChild(QToolButton, "inspectorAdvancedToggle")
         assert adv_btn is not None
         self.assertEqual(adv_btn.text(), "Advanced options")
-
-        if not (Path(__file__).resolve().parent.parent / "extensions" / "locales" / "es" / "es.json").is_file():
-            self.skipTest("Spanish locale pack not installed in core-only checkout")
 
         locale_manager.set_language("es")
         self.panel.refresh()
@@ -708,9 +704,6 @@ class InspectorClippingAndStrategyI18nTests(unittest.TestCase):
 
         from lynceus.plugins.locale import locale_manager
         from lynceus.ui.inspector import InspectorPanel
-
-        if not (Path(__file__).resolve().parent.parent / "extensions" / "locales" / "es" / "es.json").is_file():
-            self.skipTest("Spanish locale pack not installed in core-only checkout")
 
         orig_lang = locale_manager.language
         locale_manager.set_language("es")

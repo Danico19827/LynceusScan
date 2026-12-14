@@ -130,6 +130,7 @@ class NodeInfo:
     documentation: str = ""
     donate: str = ""
     changelog: str = ""
+    requires_network: bool = False
     copyright: str = ""
 
 
@@ -358,6 +359,7 @@ _SPECS_STR_KEYS = (
     "kind_label",
 )
 _SPECS_DICT_KEYS = ("output_files",)
+_SPECS_BOOL_KEYS = ("requires_network",)
 
 
 def _ast_specs(path: Path) -> dict:
@@ -396,6 +398,11 @@ def _ast_specs(path: Path) -> dict:
                 value_node, ast.Constant
             ):
                 if isinstance(value_node.value, str):
+                    specs[key] = value_node.value
+            elif key in _SPECS_BOOL_KEYS and isinstance(
+                value_node, ast.Constant
+            ):
+                if isinstance(value_node.value, bool):
                     specs[key] = value_node.value
             elif key in _SPECS_DICT_KEYS and isinstance(
                 value_node, ast.Dict
@@ -533,6 +540,7 @@ class PluginManager:
                 outputs=meta.get("OUTPUTS"),
                 extension_id=SYSTEM_EXTENSION_ID,
                 source="builtin",
+                requires_network=bool(_ast_specs(origin).get("requires_network", False)),
             )
 
     def _register_extensions(self) -> None:
@@ -643,6 +651,7 @@ class PluginManager:
             issues=meta.get("NODE_ISSUES", ""),
             documentation=meta.get("NODE_DOCUMENTATION", ""),
             donate=meta.get("NODE_DONATE", ""),
+            requires_network=bool(_ast_specs(path).get("requires_network", False)),
             changelog=meta.get("NODE_CHANGELOG", ""),
             copyright=meta.get("NODE_COPYRIGHT", ""),
         )
@@ -728,6 +737,7 @@ class PluginManager:
                 documentation=manifest.info.documentation,
                 donate=manifest.info.donate,
                 changelog=manifest.info.changelog,
+                requires_network=bool(_ast_specs(file_path).get("requires_network", False)),
                 copyright=manifest.info.copyright,
             )
         self._extensions[manifest.id] = manifest

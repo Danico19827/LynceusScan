@@ -262,6 +262,7 @@ def _raster_to_image(
             norm = np.zeros_like(array, dtype=float)
         else:
             norm = np.clip((array - vmin) / (vmax - vmin), 0.0, 1.0)
+        norm = np.nan_to_num(norm, nan=0.0, posinf=1.0, neginf=0.0)
         rgb = (elevation_colors(norm) * 255.0).astype(np.uint8)
 
     if transparent_nodata:

@@ -377,6 +377,12 @@ def _provenance_node_entry(
     }
     if iid in node_failures:
         entry["error"] = node_failures[iid]
+    elif (
+        iid not in reused_iids
+        and entry["output"] is None
+        and not entry["files"]
+    ):
+        entry["incomplete"] = True
     if (
         entry["output"] is not None
         and not entry["files"]

@@ -6,8 +6,8 @@
     {
       "iid": "dtm00001",
       "id": "lynceus.nodes.raster.input_raster",
-      "x": -380.0,
-      "y": -60.0,
+      "x": 0.0,
+      "y": 80.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -18,8 +18,8 @@
     {
       "iid": "hyd00001",
       "id": "lynceus.nodes.raster.ops.hydrology",
-      "x": -60.0,
-      "y": -180.0,
+      "x": 400.0,
+      "y": 40.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -30,8 +30,8 @@
     {
       "iid": "str00001",
       "id": "lynceus.nodes.raster.ops.stream_network",
-      "x": -60.0,
-      "y": 0.0,
+      "x": 400.0,
+      "y": 160.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -43,8 +43,8 @@
     {
       "iid": "msh00001",
       "id": "lynceus.nodes.raster.ops.terrain_mesh",
-      "x": 280.0,
-      "y": -180.0,
+      "x": 900.0,
+      "y": 0.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -57,8 +57,8 @@
     {
       "iid": "fld00001",
       "id": "lynceus.nodes.raster.ops.flood_simulation",
-      "x": 280.0,
-      "y": 20.0,
+      "x": 900.0,
+      "y": 160.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -130,9 +130,9 @@
     }
   ],
   "view": {
-    "scale": 0.85,
-    "cx": 20.0,
-    "cy": -60.0
+    "scale": 0.45809248554913296,
+    "cx": 643.97476340694,
+    "cy": 154.9905362776025
   },
   "name": "3D Terrain Mesh & Hydrological Flood Simulation",
   "template": {

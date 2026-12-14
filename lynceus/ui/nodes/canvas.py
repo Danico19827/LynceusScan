@@ -545,6 +545,7 @@ class NodeCanvasView(QGraphicsView):
         self._had_segments = False
         self._segment_products: dict = {}
         self._flat_products: list = []
+        self._latest_node_outputs: dict[str, str] = {}
         # Provisional-styling FYI: shown once per run at the first
         # pre-finish publish, removed when the run ends.
         self._live_notice_shown = False
@@ -915,6 +916,9 @@ class NodeCanvasView(QGraphicsView):
                 file_overrides=_queue.queue_override(self),
             ))
             return
+        for iid, payload in (outputs or {}).items():
+            if isinstance(payload, dict) and payload.get("file"):
+                self._latest_node_outputs[str(iid)] = str(payload["file"])
         self._flat_products = self._flatten_products(outputs)
         self._emit_gallery()
 
@@ -944,6 +948,8 @@ class NodeCanvasView(QGraphicsView):
             flattened = self._flatten_products({iid: payload})
         if not flattened:
             return
+        if isinstance(payload, dict) and payload.get("file"):
+            self._latest_node_outputs[str(iid)] = str(payload["file"])
         self._maybe_show_live_notice()
         self._live_products[iid] = flattened
         if self._file_queue is None:
@@ -973,11 +979,21 @@ class NodeCanvasView(QGraphicsView):
     def _emit_gallery(self) -> None:
         """Rebuild the gallery from accumulated segment + consolidated products."""
         products = []
+        seen: set[tuple] = set()
+
+        def _append_unique(items) -> None:
+            for p in items:
+                key = (p.iid, p.payload_key, p.path or "", p.segment or "")
+                if key in seen:
+                    continue
+                seen.add(key)
+                products.append(p)
+
         for k in sorted(self._segment_products):
-            products.extend(self._segment_products[k])
+            _append_unique(self._segment_products[k])
         for _iid, live in self._live_products.items():
-            products.extend(live)
-        products.extend(self._flat_products)
+            _append_unique(live)
+        _append_unique(self._flat_products)
         self.outputs_updated.emit(products)
 
     def _clear_node_statuses(self, only_processing: bool = False) -> None:
@@ -1023,6 +1039,9 @@ class NodeCanvasView(QGraphicsView):
         # whose "done" never reached the GUI) return to the base outline.
         self._clear_node_statuses(only_processing=True)
         if not self._had_segments:
+            for iid, payload in (outputs or {}).items():
+                if isinstance(payload, dict) and payload.get("file"):
+                    self._latest_node_outputs[str(iid)] = str(payload["file"])
             self._flat_products = self._flatten_products(outputs)
             self._live_products = {}
             self._emit_gallery()
@@ -1174,25 +1193,71 @@ class NodeCanvasView(QGraphicsView):
         canvas_groups.ungroup_item(self, group_item)
 
     def _on_port_context_requested(self, port: Port, screen_pos) -> None:
-        if not self._group_stack:
-            return
         from lynceus.ui.nodes import canvas_groups
         from lynceus.ui.nodes.widgets.group import _GroupBoundaryItem
 
-        if isinstance(port.node, _GroupBoundaryItem):
+        if self._group_stack and isinstance(port.node, _GroupBoundaryItem):
             canvas_groups.show_boundary_port_menu(self, port.node, port, screen_pos)
             return
-        if port.kind == "input" and port.is_full():
-            return
+
         menu = QMenu(self)
-        label = (
-            t("Expose as Group Input")
-            if port.kind == "input"
-            else t("Expose as Group Output")
-        )
-        act = menu.addAction(label)
-        if menu.exec(screen_pos) is act:
-            canvas_groups.expose_inner_port(self, port)
+        if port.kind == "output":
+            eligible = [
+                n
+                for n in self.selected_nodes()
+                if n is not port.node and self._find_free_compatible_input(port, n) is not None
+            ]
+            if eligible:
+                connect_act = menu.addAction(
+                    t("Connect to {n} selected node(s)").format(n=len(eligible))
+                )
+                connect_act.triggered.connect(
+                    lambda _checked=False, p=port: self._connect_port_to_selected_with_notice(p)
+                )
+        elif port.kind == "input" and not port.is_full():
+            eligible = [
+                n
+                for n in self.selected_nodes()
+                if n is not port.node and self._find_compatible_output(n, port) is not None
+            ]
+            if eligible:
+                connect_act = menu.addAction(
+                    t("Connect {n} selected node(s) here").format(n=len(eligible))
+                )
+                connect_act.triggered.connect(
+                    lambda _checked=False, p=port: self._connect_selected_to_input_with_notice(p)
+                )
+
+        if self._group_stack and not (port.kind == "input" and port.is_full()):
+            if menu.actions():
+                menu.addSeparator()
+            label = (
+                t("Expose as Group Input")
+                if port.kind == "input"
+                else t("Expose as Group Output")
+            )
+            expose_act = menu.addAction(label)
+            expose_act.triggered.connect(
+                lambda _checked=False, p=port: canvas_groups.expose_inner_port(self, p)
+            )
+            if port.kind == "output":
+                batch_out = [
+                    n
+                    for n in self.selected_nodes()
+                    if not isinstance(n, _GroupBoundaryItem) and n.outputs()
+                ]
+                if port.node in batch_out and len(batch_out) >= 2:
+                    batch_expose_act = menu.addAction(
+                        t("Expose {n} selected node(s) as Group Output").format(
+                            n=len(batch_out)
+                        )
+                    )
+                    batch_expose_act.triggered.connect(
+                        lambda _checked=False, p=port: self._expose_selected_outputs_with_notice(p)
+                    )
+
+        if menu.actions():
+            menu.exec(screen_pos)
 
     def _apply_pending_view(self) -> None:
         pending = self._pending_view
@@ -1246,7 +1311,7 @@ class NodeCanvasView(QGraphicsView):
         self.zoomChanged.emit(self.transform().m11())
 
     def auto_layout(self, *, fit: bool = True) -> int:
-        """Arrange canvas nodes left-to-right in topological layers without overlaps."""
+        """Arrange canvas nodes into clean, symmetrical component swimlanes."""
         items = list(self._node_items)
         if not items:
             return 0
@@ -1262,66 +1327,148 @@ class NodeCanvasView(QGraphicsView):
                 if dst not in children[src]:
                     children[src].append(dst)
 
-        depth: dict[str, int] = {}
-
-        def _calc_depth(iid: str, trail: set[str]) -> int:
-            if iid in depth:
-                return depth[iid]
-            if iid in trail:
-                return 0
-            trail.add(iid)
-            ps = parents[iid]
-            d = (1 + max(_calc_depth(p, trail) for p in ps)) if ps else 0
-            trail.remove(iid)
-            depth[iid] = d
-            return d
-
-        for it in items:
-            _calc_depth(it.iid, set())
-
-        connected = {
-            iid for iid in by_iid if parents[iid] or children[iid]
-        }
-        layers: dict[int, list[NodeItem]] = {}
+        # Group connected components so independent pipelines stay in clean rows.
+        undirected: dict[str, set[str]] = {iid: set() for iid in by_iid}
+        for iid in by_iid:
+            for p in parents[iid]:
+                undirected[iid].add(p)
+                undirected[p].add(iid)
+        seen: set[str] = set()
+        components: list[list[NodeItem]] = []
         orphans: list[NodeItem] = []
         for it in items:
-            if connected and it.iid not in connected:
-                orphans.append(it)
+            if it.iid in seen:
+                continue
+            comp: list[str] = []
+            stack = [it.iid]
+            seen.add(it.iid)
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nxt in undirected[cur]:
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            if len(comp) == 1 and not parents[comp[0]] and not children[comp[0]]:
+                orphans.append(by_iid[comp[0]])
             else:
-                layers.setdefault(depth.get(it.iid, 0), []).append(it)
+                components.append([by_iid[iid] for iid in comp])
 
-        col_gap = 90.0
-        row_gap = 40.0
-        row_index: dict[str, float] = {}
-        x_cursor = 0.0
+        # Keep component order stable (top-to-bottom by existing Y).
+        components.sort(key=lambda c: min(n.pos().y() for n in c))
+
+        col_gap = 100.0
+        row_gap = 44.0
+        comp_gap = 72.0
+        band_y = 0.0
         max_bottom = 0.0
 
-        for col_idx in sorted(layers):
-            col_items = layers[col_idx]
-            if col_idx > 0:
-                def _barycenter(node: NodeItem) -> tuple[float, float]:
-                    ps = [p for p in parents[node.iid] if p in row_index]
-                    if ps:
-                        return (sum(row_index[p] for p in ps) / len(ps), node.pos().y())
-                    return (float("inf"), node.pos().y())
+        # Compute global column widths so columns line up cleanly across swimlanes.
+        col_widths: dict[int, float] = {}
+        comp_layers: list[dict[int, list[NodeItem]]] = []
 
-                col_items.sort(key=_barycenter)
-            else:
-                col_items.sort(key=lambda n: (n.pos().y(), n.pos().x()))
+        for comp in components:
+            comp_ids = {n.iid for n in comp}
+            depth: dict[str, int] = {}
 
-            heights = [max(60.0, float(it.boundingRect().height())) for it in col_items]
-            widths = [max(180.0, float(it.boundingRect().width())) for it in col_items]
-            total_h = sum(heights) + row_gap * max(0, len(col_items) - 1)
-            y_cursor = -total_h * 0.5
+            def _calc_depth(iid: str, trail: set[str], _cids=comp_ids, _d=depth) -> int:
+                if iid in _d:
+                    return _d[iid]
+                if iid in trail:
+                    return 0
+                trail.add(iid)
+                ps = [p for p in parents[iid] if p in _cids]
+                val = (1 + max(_calc_depth(p, trail, _cids, _d) for p in ps)) if ps else 0
+                trail.remove(iid)
+                _d[iid] = val
+                return val
 
-            for idx, (it, h) in enumerate(zip(col_items, heights, strict=True)):
-                pos = self.snap_point(QPointF(x_cursor, y_cursor))
-                it.setPos(pos)
-                row_index[it.iid] = float(idx)
-                y_cursor += h + row_gap
+            for n in comp:
+                _calc_depth(n.iid, set())
+
+            # Pull source/branch nodes right so they sit immediately before their
+            # earliest consumer (prevents long wires spanning empty columns).
+            changed = True
+            while changed:
+                changed = False
+                for n in comp:
+                    cs = [c for c in children[n.iid] if c in comp_ids]
+                    if not cs:
+                        continue
+                    target_d = min(depth[c] for c in cs) - 1
+                    if target_d > depth[n.iid]:
+                        depth[n.iid] = target_d
+                        changed = True
+
+            layers: dict[int, list[NodeItem]] = {}
+            for n in comp:
+                d = depth[n.iid]
+                layers.setdefault(d, []).append(n)
+                w = max(180.0, float(n.boundingRect().width()))
+                col_widths[d] = max(col_widths.get(d, 0.0), w)
+            comp_layers.append(layers)
+
+        col_x: dict[int, float] = {}
+        x_cur = 0.0
+        for d in sorted(col_widths):
+            col_x[d] = x_cur
+            x_cur += col_widths[d] + col_gap
+
+        for layers in comp_layers:
+            center_y: dict[str, float] = {}
+            placed_tops: list[tuple[NodeItem, float, float]] = []
+
+            for d in sorted(layers):
+                col_items = layers[d]
+                heights = {
+                    n.iid: max(60.0, float(n.boundingRect().height()))
+                    for n in col_items
+                }
+                if d == 0:
+                    col_items.sort(key=lambda n: (n.pos().y(), n.pos().x()))
+                    y_cur = 0.0
+                    tops = []
+                    for n in col_items:
+                        h = heights[n.iid]
+                        tops.append((n, y_cur, h))
+                        center_y[n.iid] = y_cur + h * 0.5
+                        y_cur += h + row_gap
+                else:
+                    def _desired_cy(n: NodeItem, _cy=center_y) -> float:
+                        ps = [p for p in parents[n.iid] if p in _cy]
+                        if ps:
+                            return sum(_cy[p] for p in ps) / len(ps)
+                        return float(n.pos().y())
+
+                    col_items.sort(key=lambda n: (_desired_cy(n), n.pos().y()))
+                    desired = [(n, _desired_cy(n) - heights[n.iid] * 0.5, heights[n.iid]) for n in col_items]
+                    # Push down to preserve row_gap without shifting aligned parents upward.
+                    tops = []
+                    min_y = None
+                    for n, ty, h in desired:
+                        y_val = ty if min_y is None else max(ty, min_y)
+                        tops.append((n, y_val, h))
+                        min_y = y_val + h + row_gap
+                    # Center the column delta back around average desired center for symmetry.
+                    avg_des = sum(ty + h * 0.5 for _n, ty, h in desired) / len(desired)
+                    avg_got = sum(ty + h * 0.5 for _n, ty, h in tops) / len(tops)
+                    shift = avg_des - avg_got
+                    tops = [(n, ty + shift, h) for n, ty, h in tops]
+                    for n, ty, h in tops:
+                        center_y[n.iid] = ty + h * 0.5
+
+                for n, ty, h in tops:
+                    placed_tops.append((n, col_x[d], ty, h))
+
+            # Normalize this component's top edge cleanly to band_y.
+            comp_min_y = min(ty for _n, _tx, ty, _h in placed_tops)
+            comp_max_y = max(ty + h for _n, _tx, ty, h in placed_tops)
+            y_offset = band_y - comp_min_y
+            for n, tx, ty, h in placed_tops:
+                pos = self.snap_point(QPointF(tx, ty + y_offset))
+                n.setPos(pos)
                 max_bottom = max(max_bottom, pos.y() + h)
-
-            x_cursor += max(widths, default=240.0) + col_gap
+            band_y += (comp_max_y - comp_min_y) + comp_gap
 
         if orphans:
             orphans.sort(key=lambda n: (n.pos().x(), n.pos().y()))
@@ -1333,6 +1480,9 @@ class NodeCanvasView(QGraphicsView):
                 orphan_x += w + col_gap * 0.5
 
         for conn in self._connections:
+            if getattr(conn, "waypoints", None):
+                conn.waypoints.clear()
+                self._rebuild_wire_handles(conn)
             self._update_connection_path(conn)
 
         self._graph_mutated("layout")
@@ -1913,6 +2063,21 @@ class NodeCanvasView(QGraphicsView):
                 grp_act = menu.addAction(t("Group selected"))
                 grp_act.setShortcut(QKeySequence("Ctrl+Shift+G"))
                 grp_act.triggered.connect(self.group_selected)
+                if self._group_stack:
+                    exp_nodes = [
+                        it
+                        for it in selected
+                        if not is_boundary_node_id(it.node_id()) and it.outputs()
+                    ]
+                    if exp_nodes:
+                        exp_act = menu.addAction(
+                            t("Expose {n} selected node(s) as Group Output").format(
+                                n=len(exp_nodes)
+                            )
+                        )
+                        exp_act.triggered.connect(
+                            lambda _checked=False: self._expose_selected_outputs_with_notice()
+                        )
             if any(isinstance(it, GroupNodeItem) for it in selected):
                 ungrp_act = menu.addAction(t("Ungroup"))
                 ungrp_act.setShortcut(QKeySequence("Ctrl+Shift+U"))
@@ -2118,7 +2283,13 @@ class NodeCanvasView(QGraphicsView):
 
     @staticmethod
     def _orphan_input_empty(item) -> bool:
-        """True when an unwired file-input node has nothing usable selected."""
+        """True when an unwired input node has nothing usable selected."""
+        is_empty = getattr(item, "is_empty_source", None)
+        if callable(is_empty):
+            try:
+                return bool(is_empty())
+            except Exception:
+                return False
         file_path = getattr(item, "file_path", None)
         if not callable(file_path):
             return False
@@ -2495,6 +2666,7 @@ class NodeCanvasView(QGraphicsView):
         self._segment_products = {}
         self._flat_products = []
         self._live_products = {}
+        self._latest_node_outputs.clear()
         self._batch_active = False
         self._live_notice_shown = False
         self._live_notice_text = ""
@@ -2528,6 +2700,8 @@ class NodeCanvasView(QGraphicsView):
             memory_budget_bytes=run_prefs["memory_budget_bytes"],
             operator=run_prefs["operator"],
             keep_intermediates=run_prefs["keep_intermediates"],
+            project_name=getattr(self, "project_name", "") or "",
+            project_path=getattr(self, "project_path", "") or "",
         )
 
     def cancel_pipeline(self) -> None:
@@ -3848,7 +4022,145 @@ class NodeCanvasView(QGraphicsView):
             self.message_requested.emit(t("Input already connected"), "error")
             return
 
+        selected = self.selected_nodes()
+        other_selected = [n for n in selected if n is not out_port.node]
+        if in_port.node in selected and len(other_selected) >= 2:
+            count = self.connect_output_to_selected(out_port, preferred_in_port=in_port)
+            if count > 1:
+                self.message_requested.emit(
+                    t("Connected {n} selected node(s)").format(n=count), "info"
+                )
+            return
+        other_sources = [n for n in selected if n is not in_port.node]
+        if out_port.node in selected and in_port.node not in selected and len(other_sources) >= 2:
+            from lynceus.nodes._subgraph import GROUP_OUTPUT_ID
+
+            if in_port.node.node_id() == GROUP_OUTPUT_ID and self._group_stack:
+                from lynceus.ui.nodes import canvas_groups
+
+                count = canvas_groups.expose_selected_as_group_outputs(
+                    self, preferred_port=out_port
+                )
+                if count > 0:
+                    self.message_requested.emit(
+                        t("Exposed {n} port(s) as Group Output").format(n=count), "info"
+                    )
+                return
+            count = self.connect_selected_to_input(in_port)
+            if count > 1:
+                self.message_requested.emit(
+                    t("Connected {n} selected node(s)").format(n=count), "info"
+                )
+            return
+
         self._create_connection(out_port, in_port)
+
+    def _find_free_compatible_input(
+        self,
+        out_port: Port,
+        node: NodeItem,
+        *,
+        preferred: Port | None = None,
+    ) -> Port | None:
+        """Return the best free compatible input port on *node* for *out_port*."""
+        if preferred is not None:
+            for p in node.inputs():
+                if (
+                    not p.is_full()
+                    and p.name == preferred.name
+                    and p.port_type_id == preferred.port_type_id
+                    and self._can_wire_pair(out_port, p)
+                    and p.group_conflict() is None
+                ):
+                    return p
+        for p in node.inputs():
+            if (
+                not p.is_full()
+                and self._can_wire_pair(out_port, p)
+                and p.group_conflict() is None
+            ):
+                return p
+        return None
+
+    def connect_output_to_selected(
+        self,
+        out_port: Port,
+        preferred_in_port: Port | None = None,
+    ) -> int:
+        """Connect *out_port* to a free compatible input on every selected node."""
+        connected = 0
+        for node in self.selected_nodes():
+            if node is out_port.node:
+                continue
+            if preferred_in_port is not None and node is preferred_in_port.node:
+                target_in = (
+                    preferred_in_port
+                    if not preferred_in_port.is_full()
+                    and preferred_in_port.group_conflict() is None
+                    else None
+                )
+            else:
+                target_in = self._find_free_compatible_input(
+                    out_port, node, preferred=preferred_in_port
+                )
+            if target_in is None:
+                continue
+            self._create_connection(out_port, target_in)
+            connected += 1
+        return connected
+
+    def _connect_port_to_selected_with_notice(self, out_port: Port) -> None:
+        count = self.connect_output_to_selected(out_port)
+        if count > 0:
+            self.message_requested.emit(
+                t("Connected {n} selected node(s)").format(n=count), "info"
+            )
+
+    def _find_compatible_output(self, node: NodeItem, in_port: Port) -> Port | None:
+        """Return the first output port on *node* whose type can feed *in_port*."""
+        for p in node.outputs():
+            if p.can_connect_to(in_port):
+                return p
+        return None
+
+    def connect_selected_to_input(self, in_port: Port) -> int:
+        """Connect all selected source nodes into *in_port* (growing dynamic slots)."""
+        target_node = in_port.node
+        sources = sorted(
+            (n for n in self.selected_nodes() if n is not target_node),
+            key=lambda n: (n.pos().y(), n.pos().x()),
+        )
+        connected = 0
+        for src_node in sources:
+            out_port = self._find_compatible_output(src_node, in_port)
+            if out_port is None:
+                continue
+            target_in = self._find_free_compatible_input(
+                out_port, target_node, preferred=in_port
+            )
+            if target_in is None:
+                continue
+            self._create_connection(out_port, target_in)
+            connected += 1
+        return connected
+
+    def _connect_selected_to_input_with_notice(self, in_port: Port) -> None:
+        count = self.connect_selected_to_input(in_port)
+        if count > 0:
+            self.message_requested.emit(
+                t("Connected {n} selected node(s)").format(n=count), "info"
+            )
+
+    def _expose_selected_outputs_with_notice(self, preferred_port: Port | None = None) -> None:
+        from lynceus.ui.nodes import canvas_groups
+
+        count = canvas_groups.expose_selected_as_group_outputs(
+            self, preferred_port=preferred_port
+        )
+        if count > 0:
+            self.message_requested.emit(
+                t("Exposed {n} port(s) as Group Output").format(n=count), "info"
+            )
 
     def _exec_quick_add_menu(
         self,
@@ -4064,6 +4376,8 @@ class NodeCanvasView(QGraphicsView):
         self._propagate_generic_types(target.node)
         source.node.on_connection_changed()
         target.node.on_connection_changed()
+        if not self._restoring and self._selected_item in (source.node, target.node):
+            self.inspector_refresh_requested.emit()
         if (
             not self._restoring
             and target.node.node_id() == "lynceus.nodes.lidar.terrain.generate_chm"
@@ -4100,6 +4414,11 @@ class NodeCanvasView(QGraphicsView):
             self._propagate_generic_types(connection.target.node)
             connection.source.node.on_connection_changed()
             connection.target.node.on_connection_changed()
+            if not self._restoring and self._selected_item in (
+                connection.source.node,
+                connection.target.node,
+            ):
+                self.inspector_refresh_requested.emit()
             from lynceus.ui.nodes import canvas_groups
 
             canvas_groups.on_connection_removed(self, connection)
@@ -4145,10 +4464,18 @@ class NodeCanvasView(QGraphicsView):
     def _update_connection_path(self, connection: Connection) -> None:
         start = self._port_scene_pos(connection.source)
         end = self._port_scene_pos(connection.target)
+        # Exclude currently dragged nodes so wires stay still underneath when
+        # dropping a node onto a wire to insert it.
+        grabber = self._scene.mouseGrabberItem()
+        dragging = set(self._scene.selectedItems()) if isinstance(grabber, NodeItem) else set()
+        if isinstance(grabber, NodeItem):
+            dragging.add(grabber)
         obstacles = [
             item.mapRectToScene(item.boundingRect())
             for item in self._node_items
-            if item is not connection.source.node and item is not connection.target.node
+            if item is not connection.source.node
+            and item is not connection.target.node
+            and item not in dragging
         ]
         connection.path_item.setPath(
             route_wire_path(
@@ -4403,6 +4730,10 @@ class NodeCanvasView(QGraphicsView):
 
     def _node_inputs(self, node_id: str) -> tuple:
         return manager.load_ports(node_id)[0]
+
+    def latest_output_file(self, iid: str) -> str | None:
+        """Latest output file path emitted by node *iid* in this canvas session."""
+        return self._latest_node_outputs.get(str(iid))
 
     def _node_outputs(self, node_id: str) -> tuple:
         return manager.load_ports(node_id)[1]

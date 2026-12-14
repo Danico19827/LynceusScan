@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 Taritolay, Nicolás Daniel <lynceusscan@gmail.com>
 from lynceus.ui.nodes.node_item import NodeItem
+from lynceus.ui.nodes.widgets.draw_polygons import DrawPolygonsNodeItem
+from lynceus.ui.nodes.widgets.edit_vector import EditVectorNodeItem
 from lynceus.ui.nodes.widgets.group import GroupNodeItem
 from lynceus.ui.nodes.widgets.input_file import InputFileNodeItem
 from lynceus.ui.nodes.widgets.load_las_laz import LoadLasLazNodeItem
@@ -18,6 +20,8 @@ _ITEM_FACTORIES = {
     "lynceus.nodes.lidar.terrain.classify_ground": MethodNodeItem,
     "lynceus.nodes.raster.ops.terrain_derivatives": DerivativeNodeItem,
     "lynceus.nodes.flow.group": GroupNodeItem,
+    "lynceus.nodes.vector.draw_polygons": DrawPolygonsNodeItem,
+    "lynceus.nodes.vector.edit_vector": EditVectorNodeItem,
 }
 
 

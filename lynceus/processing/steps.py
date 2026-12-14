@@ -780,13 +780,21 @@ def _resolve_tile_domains(
         if caps.get("triggers_tiling"):
             domain_by_node[iid] = iid
             continue
+        # The point-cloud stream decides the domain: a model/raster input
+        # coming from another loader's branch must never steal it.
+        main_port = _port_id(caps.get("input_port") or "point_cloud")
+        primary: list[str] = []
         srcs = []
-        for source_iid, *_edge in input_edges_by_node.get(iid, []):
+        for source_iid, _dst, _out, in_type in input_edges_by_node.get(iid, []):
             _sid, s_caps = caps_of(source_iid)
             if s_caps.get("triggers_tiling"):
-                srcs.append(source_iid)
+                dom = source_iid
             elif source_iid in domain_by_node and domain_by_node[source_iid]:
-                srcs.append(domain_by_node[source_iid])
+                dom = domain_by_node[source_iid]
+            else:
+                continue
+            (primary if _port_id(in_type) == main_port else srcs).append(dom)
+        srcs = primary + srcs
         domain_by_node[iid] = srcs[0] if srcs else None
     return domain_by_node
 
@@ -803,12 +811,16 @@ def _tile_task_deps(
         if source_caps.get("triggers_tiling"):
             continue
         if (
-            _output_file_for_port(source_caps, out_type) is not None
+            (
+                _output_file_for_port(source_caps, out_type) is not None
+                or bool(source_caps.get("session_file"))
+                or bool(source_caps.get("table_output_file"))
+            )
             and source_caps.get("barrier_task") is not None
         ):
-            # Barrier final (mosaic/merge product): only stable
-            # after the provider merge, so the tile waits for it
-            # instead of racing the provider tiles.
+            # Barrier final (mosaic/merge product or imported file): only stable
+            # after the provider barrier finishes, so the tile waits for it
+            # instead of racing the provider.
             deps.add(f"{source_iid}|merge")
         elif source_caps.get("tile_task") is not None:
             deps.add(f"{source_iid}|{tile_id}")
@@ -965,14 +977,20 @@ def _build_barrier_tasks(
         task_id = f"{iid}|merge"
         deps: set[str] = set()
         if caps.get("tile_task") is not None:
-            same_mod = mosaic_deps.get(module_id)
-            deps = set(same_mod) if same_mod else {
-                f"{iid}|{tile['tile_id']}" for tile in domain_tiles_fn(iid)
-            }
-            for sib in mosaic_siblings.get(module_id, []):
-                if sib == iid:
-                    break
-                deps.add(f"{sib}|merge")
+            if iid in scope_map:
+                deps = {
+                    f"{iid}|{tile['tile_id']}" for tile in domain_tiles_fn(iid)
+                }
+            else:
+                same_mod = mosaic_deps.get(module_id)
+                deps = set(same_mod) if same_mod else {
+                    f"{iid}|{tile['tile_id']}" for tile in domain_tiles_fn(iid)
+                }
+                for sib in mosaic_siblings.get(module_id, []):
+                    if sib == iid:
+                        break
+                    if sib not in scope_map:
+                        deps.add(f"{sib}|merge")
         for source_iid, _dst, _out, _in in input_edges:
             _src_mod, source_caps = caps_of(source_iid)
             if source_caps.get("triggers_tiling"):
@@ -1147,7 +1165,6 @@ def _branch_scope_map(order, edges, tiles, modules, configs, tiles_of) -> dict:
         caps = _caps(iid)
         if (
             (caps.get("barrier_task") or caps.get("consolidate_task"))
-            and not caps.get("tile_task")
             and not _safe(iid)
         ):
             cousins.setdefault(modules.get(iid, iid), []).append(iid)

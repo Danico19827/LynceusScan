@@ -35,6 +35,7 @@ from lynceus.nodes.ports import port_metadata
 from lynceus.plugins.registry import manager
 from lynceus.processing.graph_scope import instance_ports
 from lynceus.processing.steps import effective_node_caps
+from lynceus.mcp_tools import EXTENDED_DISPATCH, EXTENDED_TOOLS
 from lynceus.templates import list_templates
 
 logger = logging.getLogger(__name__)
@@ -469,7 +470,9 @@ _TOOL_DISPATCH = {
     "read_terminal_output": tool_read_terminal_output,
     "list_products": tool_list_products,
     "read_product": tool_read_product,
+    **EXTENDED_DISPATCH,
 }
+_TOOLS.extend(EXTENDED_TOOLS)
 
 
 def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
@@ -596,6 +599,11 @@ def serve_stdio(stdin=None, stdout=None) -> int:
     """Run the blocking JSON-RPC 2.0 stdio loop."""
     in_stream = stdin or sys.stdin
     out_stream = stdout or sys.stdout
+    # Windows stdio defaults to the ANSI code page; MCP frames are UTF-8.
+    for stream in (in_stream, out_stream):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8")
     logging.basicConfig(stream=sys.stderr, level=logging.INFO)
     for raw in in_stream:
         line = raw.strip()

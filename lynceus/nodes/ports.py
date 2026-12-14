@@ -60,7 +60,7 @@ class PortDef:
       ``"T"``) so generic pass-through nodes automatically specialize to the wired
       upstream subtype without requiring per-type Strategy variants.
     - ``dynamic`` allows an optional trailing input slot to clone automatically as
-      more connections are wired (capped by the canvas at ``MAX_DYNAMIC_PORTS``).
+      more connections are wired.
     """
 
     port_type: PortType | str
@@ -116,6 +116,7 @@ def _seed_core_etl_ports() -> None:
     specs = (
         PortSpec("data", "Data", "#8a93a6"),
         PortSpec("table", "Table", "#b98c6b", parent="data"),
+        PortSpec("ml_model", "ML Model", "#d946ef", parent="data", viewer_kind="json_tree"),
         PortSpec(ANY_PORT_ID, "Add port", "#8a93a6"),
     )
     for spec in specs:

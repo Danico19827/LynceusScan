@@ -384,16 +384,146 @@ def _parse_execution_mode(session: Path) -> str | None:
     return None
 
 
-def _session_badge(session: Path) -> str:
-    """One-line session summary: status · time · source · N products."""
-    verdict, products = _parse_quality_summary(session)
-    status, source, cancelled = _parse_meta_summary(session, verdict)
-    lead = (
-        "CANCELLED"
-        if cancelled
-        else (verdict if verdict is not None else status)
+def _session_project_label(session: Path, unsaved_label: str = "Unsaved project") -> str:
+    """Project name recorded in ``session_meta.json`` (or fallback label)."""
+    meta = _read_json_dict(session / "session_meta.json")
+    if meta:
+        name = str(meta.get("project_name") or "").strip()
+        if name:
+            return name
+        ppath = str(meta.get("project_path") or "").strip()
+        if ppath:
+            return Path(ppath).stem or ppath
+    return unsaved_label
+
+
+def _session_workflow_tags(session: Path) -> list[str]:
+    """Workflow domain tags from ``session_meta.json`` (inferred for legacy runs)."""
+    meta = _read_json_dict(session / "session_meta.json")
+    if not meta:
+        return []
+    raw_tags = meta.get("workflow_tags")
+    if isinstance(raw_tags, list) and raw_tags:
+        return [str(x) for x in raw_tags if str(x).strip()]
+    mods = meta.get("nodes") or []
+    tags: set[str] = set()
+    for mod in mods:
+        m = str(mod or "").lower()
+        if ".lidar." in m:
+            tags.add("LiDAR")
+        elif ".raster." in m or "forestry" in m:
+            tags.add("Raster")
+        elif ".vector." in m:
+            tags.add("Vector")
+        elif ".table." in m or "open_meteo" in m:
+            tags.add("Table")
+        elif ".ml." in m:
+            tags.add("ML")
+        elif ".flow." in m:
+            tags.add("Flow")
+    return sorted(tags)
+
+
+def _session_date_label(session: Path) -> str:
+    """ISO date ``YYYY-MM-DD`` derived from session folder name or mtime."""
+    name = session.name
+    if len(name) >= 8 and name[:8].isdigit():
+        return f"{name[:4]}-{name[4:6]}-{name[6:8]}"
+    try:
+        import datetime
+
+        return datetime.date.fromtimestamp(session.stat().st_mtime).isoformat()
+    except OSError:
+        return "Unknown"
+
+
+def _session_time_label(session: Path) -> str:
+    """Compact ``HH:MM (dd/mm)`` timestamp when session name is ``YYYYMMDD_HHMMSS``."""
+    name = session.name
+    if len(name) >= 15 and name[:8].isdigit() and name[8] == "_" and name[9:15].isdigit():
+        return f"{name[9:11]}:{name[11:13]} ({name[6:8]}/{name[4:6]})"
+    return name
+
+
+def _session_status_label(session: Path) -> tuple[str | None, bool]:
+    """Return ``(label, is_failed)`` separating task failures from mixed-CRS notices."""
+    report = _read_json_dict(session / "quality_report.json")
+    verdict, _products = _parse_quality_summary(session)
+    status, _source, cancelled = _parse_meta_summary(session, verdict)
+    if cancelled:
+        return "CANCELLED", False
+    if verdict == "FAIL" and report is not None:
+        perf = report.get("performance") or {}
+        evaluation = report.get("evaluation") or {}
+        failed_criteria = [
+            k
+            for k, v in evaluation.items()
+            if isinstance(v, dict) and v.get("result") == "fail"
+        ]
+        if (
+            int(perf.get("tasks_failed") or 0) == 0
+            and failed_criteria == ["crs_single"]
+        ):
+            return "OK (mixed CRS)", False
+        return "FAIL", True
+    if verdict == "PASS":
+        return "PASS", False
+    if status == "FAILED":
+        return "FAIL", True
+    return status, False
+
+
+def _session_matches_category(session: Path, category: str) -> bool:
+    """Quick category/status filter predicate for RunsPanel."""
+    cat = (category or "all").strip().lower()
+    if cat in ("", "all"):
+        return True
+    if cat == "failed":
+        _label, is_failed = _session_status_label(session)
+        return is_failed
+    tags = {tag.lower() for tag in _session_workflow_tags(session)}
+    return cat in tags
+
+
+def _group_sessions_by(
+    sessions: list[Path],
+    mode: str = "project",
+    *,
+    unsaved_label: str = "Unsaved project",
+    no_source_label: str = "No LiDAR source",
+) -> list[tuple[str, list[Path]]]:
+    """Group flat session paths by ``project`` (default), ``source``, or ``date``."""
+    buckets: dict[str, list[Path]] = {}
+    for session in sessions:
+        if mode == "date":
+            key = _session_date_label(session)
+        elif mode == "source":
+            meta = _read_json_dict(session / "session_meta.json") or {}
+            src = _format_source_summary(_extract_source_names(meta))
+            key = src or no_source_label
+        else:
+            key = _session_project_label(session, unsaved_label=unsaved_label)
+        buckets.setdefault(key, []).append(session)
+    for items in buckets.values():
+        items.sort(key=lambda p: p.name, reverse=True)
+    if mode == "date":
+        return sorted(buckets.items(), key=lambda kv: kv[0], reverse=True)
+    return sorted(
+        buckets.items(),
+        key=lambda kv: (kv[0] in (unsaved_label, no_source_label), kv[0].lower()),
     )
-    parts = [lead, session.name]
+
+
+def _session_badge(session: Path) -> str:
+    """One-line session summary: status · time · workflow/source · N products."""
+    _verdict, products = _parse_quality_summary(session)
+    lead, _is_failed = _session_status_label(session)
+    meta = _read_json_dict(session / "session_meta.json") or {}
+    source = _format_source_summary(_extract_source_names(meta))
+    tags = _session_workflow_tags(session)
+    parts = [lead, _session_time_label(session)]
+    if tags:
+        parts.append("/".join(tags[:2]))
     if source:
         parts.append(source)
     if products is not None:

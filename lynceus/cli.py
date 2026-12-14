@@ -562,8 +562,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Pool workers (default: engine choice).")
     run.add_argument("--memory-gb", type=float, default=None,
                      help="Memory budget in GiB (default: engine choice).")
-    run.add_argument("--keep-intermediates", action="store_true",
-                     help="Keep per-tile intermediates and the tile cache.")
+    run.add_argument("--keep-intermediates", action=argparse.BooleanOptionalAction,
+                     default=True,
+                     help="Keep per-tile intermediates and the tile cache (default: on).")
     run.add_argument("--operator-name", default="",
                      help="Operator name for provenance.")
     run.add_argument("--operator-org", default="",

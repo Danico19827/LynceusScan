@@ -23,6 +23,7 @@ permissive texts are referenced by SPDX with their canonical sources).
 | contourpy | 1.3.3 | BSD-3-Clause | contour line generation |
 | openpyxl | 3.1.5 | MIT | Excel (.xlsx) table I/O |
 | ezdxf | 1.4.5 | MIT | AutoCAD DXF vector import |
+| cryptography | 50.0.1 | Apache-2.0 OR BSD-3-Clause | Ed25519 signature verification for online extensions catalog |
 
 Prominent notice per LGPL-3.0 §4a lives in the app itself:
 Tools → Preferences → About → "Built with: Qt for Python (PySide6) · LGPL-3.0".

@@ -40,6 +40,7 @@ OUTPUTS = (PortType.VECTOR,)
 
 PROCESSING_SPECS = {
     "barrier_task": "barrier_fetch_ogc_features",
+    "requires_network": True,
     "input_ports": ("data",),
     "output_files": {"vector": "ogc_features.gpkg"},
     "output_port": "vector",

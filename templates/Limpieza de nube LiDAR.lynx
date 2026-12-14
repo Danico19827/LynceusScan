@@ -6,24 +6,24 @@
     {
       "iid": "1a2b3c4d",
       "id": "lynceus.nodes.lidar.source.load_las_laz",
-      "x": -560.0,
-      "y": -120.0,
+      "x": 0.0,
+      "y": 0.0,
       "label": "",
       "config": {}
     },
     {
       "iid": "2b3c4d5e",
       "id": "lynceus.nodes.lidar.clean.elevation_range",
-      "x": -280.0,
-      "y": -120.0,
+      "x": 380.0,
+      "y": 40.0,
       "label": "",
       "config": {}
     },
     {
       "iid": "3c4d5e6f",
       "id": "lynceus.nodes.lidar.clean.class_noise",
-      "x": 0.0,
-      "y": -120.0,
+      "x": 840.0,
+      "y": 40.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -34,8 +34,8 @@
     {
       "iid": "4d5e6f70",
       "id": "lynceus.nodes.lidar.clean.class_noise",
-      "x": 280.0,
-      "y": -120.0,
+      "x": 1280.0,
+      "y": 40.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -47,8 +47,8 @@
     {
       "iid": "5e6f7081",
       "id": "lynceus.nodes.lidar.clean.filter_classification",
-      "x": 560.0,
-      "y": -120.0,
+      "x": 1720.0,
+      "y": 40.0,
       "label": "",
       "config": {
         "pipeline": {
@@ -60,8 +60,8 @@
     {
       "iid": "6f708192",
       "id": "lynceus.nodes.lidar.output.export_point_cloud",
-      "x": 840.0,
-      "y": -120.0,
+      "x": 2240.0,
+      "y": 40.0,
       "label": "",
       "config": {}
     }
@@ -109,9 +109,9 @@
     }
   ],
   "view": {
-    "scale": 0.8,
-    "cx": 140.0,
-    "cy": -120.0
+    "scale": 0.23603871928518244,
+    "cx": 1292.160883280757,
+    "cy": 67.78548895899053
   },
   "name": "LiDAR Cloud Cleaning",
   "template": {

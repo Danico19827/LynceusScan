@@ -21,7 +21,7 @@ PROCESSING_SPECS = {
     "provides": {"classified": True},
     "output_globs": ("classified/**/*.laz",),
     # Full-cloud decode retained as x/y/z (~24 B/pt) plus mask; TIN grid billed separately.
-    "tile_weight_factor": 0.75,
+    "tile_weight_factor": 3.0,
     # Point-grid working set (POINT_GRID_BYTES_PER_CELL): the seed grid
     # scales with tile AREA at atin_cell_size, not with points.
     "grid_bytes_per_cell": 96,

@@ -597,6 +597,66 @@ class Mesh3DAndFloodTests(unittest.TestCase):
             self.assertTrue(np.array_equal(loaded.overlay_rgba, scene_ov.overlay_rgba))
             self.assertTrue(np.allclose(loaded.terrain_uv, scene_ov.terrain_uv, atol=1e-5))
 
+    def test_coarse_dem_with_highres_orthomosaic_upsamples_smoothly_and_preserves_edges(self) -> None:
+        import rasterio
+        from rasterio.transform import from_origin
+        from lynceus.processing.raster.mesh_3d import build_terrain_mesh_scene
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dem_path = root / "coarse_dem_30m.tif"
+            ortho_path = root / "ortho_1m.tif"
+
+            # 20x20 coarse 30m DEM (600x600 m extent) clipped to a slanted diamond AOI
+            # so corners are NoData (-9999.0), mimicking Copernicus DEM GLO-30 clipped to AOI.
+            yy, xx = np.mgrid[0:20, 0:20]
+            cx_c, cy_c = (xx + 0.5) * 30.0, (yy + 0.5) * 30.0
+            inside_dem = (np.abs(cx_c - 300.0) + np.abs(cy_c - 300.0)) <= 270.0
+            dem = np.where(
+                inside_dem,
+                500.0 + 0.08 * cx_c + 0.05 * cy_c,
+                -9999.0,
+            ).astype(np.float32)
+            with rasterio.open(
+                dem_path, "w", driver="GTiff", height=20, width=20, count=1,
+                dtype="float32", nodata=-9999.0, crs="EPSG:32720",
+                transform=from_origin(500000.0, 7500600.0, 30.0, 30.0),
+            ) as dst:
+                dst.write(dem, 1)
+
+            # 600x600 1m RGB uint8 orthomosaic covering exact AOI (nodata=0)
+            oy, ox = np.mgrid[0:600, 0:600]
+            inside_ov = (np.abs((ox + 0.5) - 300.0) + np.abs((oy + 0.5) - 300.0)) <= 270.0
+            ortho = np.zeros((3, 600, 600), dtype=np.uint8)
+            ortho[0, inside_ov] = 60
+            ortho[1, inside_ov] = 170
+            ortho[2, inside_ov] = 85
+            with rasterio.open(
+                ortho_path, "w", driver="GTiff", height=600, width=600, count=3,
+                dtype="uint8", nodata=0, crs="EPSG:32720",
+                transform=from_origin(500000.0, 7500600.0, 1.0, 1.0),
+            ) as dst:
+                dst.write(ortho)
+
+            scene = build_terrain_mesh_scene(
+                dem_path,
+                overlay_path=ortho_path,
+                max_grid_dim=256,
+                color_mode="elevation",
+            )
+            # Coarse 20x20 elevation mesh must upsample smoothly to 256x256
+            self.assertEqual(scene.grid_shape, (256, 256))
+            self.assertIsNotNone(scene.overlay_rgba)
+            assert scene.overlay_rgba is not None
+            self.assertEqual(scene.overlay_rgba.shape, (600, 600, 4))
+            # Inside diamond must have crisp RGB overlay with alpha=255; far corner alpha=0
+            self.assertEqual(int(scene.overlay_rgba[300, 300, 1]), 170)
+            self.assertEqual(int(scene.overlay_rgba[300, 300, 3]), 255)
+            self.assertEqual(int(scene.overlay_rgba[5, 5, 3]), 0)
+            # Upsampled elevations stay bounded without bicubic overshoot spikes
+            self.assertGreaterEqual(scene.z_min, 510.0)
+            self.assertLessEqual(scene.z_max, 580.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -146,13 +146,15 @@ def _header_copy(header):
     return result
 
 
-def _output_record(chunk, reader_header, output_header, mask):
+def _output_record(chunk, reader_header, output_header, mask, *, same_transform: bool):
     import laspy
     import numpy as np
 
+    if mask is None and same_transform:
+        return chunk
     # Boolean indexing already copies: one masked slice feeds both records.
     # Non-XYZ dims travel as raw integers (identical encoding); X/Y/Z are
-    # renormalized through physical coordinates (per-header scale/offset).
+    # renormalized only when reader and output scale/offset differ.
     if mask is not None:
         sub = np.asanyarray(chunk.array)[mask]
     else:
@@ -163,16 +165,33 @@ def _output_record(chunk, reader_header, output_header, mask):
         scales=output_header.scales,
         offsets=output_header.offsets,
     )
-    source_view = laspy.ScaleAwarePointRecord(
-        sub,
-        reader_header.point_format,
-        scales=reader_header.scales,
-        offsets=reader_header.offsets,
-    )
-    result.x = np.asarray(source_view.x)
-    result.y = np.asarray(source_view.y)
-    result.z = np.asarray(source_view.z)
+    if not same_transform:
+        source_view = laspy.ScaleAwarePointRecord(
+            sub,
+            reader_header.point_format,
+            scales=reader_header.scales,
+            offsets=reader_header.offsets,
+        )
+        result.x = np.asarray(source_view.x)
+        result.y = np.asarray(source_view.y)
+        result.z = np.asarray(source_view.z)
     return result
+
+
+def _tile_crop_state(header, tile: dict, crop_buffer: bool) -> tuple[bool, bool]:
+    """Return ``(skip_tile, need_crop)`` from tile header bounds."""
+    if header.point_count == 0:
+        return True, False
+    if not crop_buffer:
+        return False, False
+    hmin, hmax = header.mins, header.maxs
+    cx0, cx1 = tile["core_x_min"], tile["core_x_max"]
+    cy0, cy1 = tile["core_y_min"], tile["core_y_max"]
+    if hmax[0] < cx0 or hmin[0] >= cx1 or hmax[1] < cy0 or hmin[1] >= cy1:
+        return True, False
+    if hmin[0] >= cx0 and hmax[0] < cx1 and hmin[1] >= cy0 and hmax[1] < cy1:
+        return False, False
+    return False, True
 
 
 def _count_xyz_points(path: Path, include_header: bool) -> int:
@@ -263,10 +282,16 @@ def _export_xyz(
                     if crs_key not in crs_seen:
                         crs_seen.append(crs_key)
 
+                    skip_tile, need_crop = _tile_crop_state(
+                        reader.header, tile, crop_buffer
+                    )
+                    if skip_tile:
+                        continue
+
                     for chunk in reader.chunk_iterator(500_000):
                         x = np.asarray(chunk.x, dtype=np.float64)
                         y = np.asarray(chunk.y, dtype=np.float64)
-                        if crop_buffer:
+                        if need_crop:
                             mask = (
                                 (x >= tile["core_x_min"])
                                 & (x < tile["core_x_max"])
@@ -455,10 +480,19 @@ def barrier_export_point_cloud(ctx: dict) -> dict:
                     crs_key = str(crs) if crs else ""
                     if crs_key not in crs_seen:
                         crs_seen.append(crs_key)
+                    skip_tile, need_crop = _tile_crop_state(
+                        reader.header, tile, crop_buffer
+                    )
+                    if skip_tile:
+                        continue
+                    same_transform = (
+                        np.array_equal(reader.header.scales, output_header.scales)
+                        and np.array_equal(reader.header.offsets, output_header.offsets)
+                    )
                     for chunk in reader.chunk_iterator(2_000_000):
-                        x = np.asarray(chunk.x)
-                        y = np.asarray(chunk.y)
-                        if crop_buffer:
+                        if need_crop:
+                            x = np.asarray(chunk.x)
+                            y = np.asarray(chunk.y)
                             mask = (
                                 (x >= tile["core_x_min"])
                                 & (x < tile["core_x_max"])
@@ -470,10 +504,16 @@ def barrier_export_point_cloud(ctx: dict) -> dict:
                                 continue
                             chunk_mask: np.ndarray | None = mask
                         else:
-                            n = int(x.size)
+                            n = len(chunk)
+                            if n == 0:
+                                continue
                             chunk_mask = None
                         record = _output_record(
-                            chunk, reader.header, output_header, chunk_mask
+                            chunk,
+                            reader.header,
+                            output_header,
+                            chunk_mask,
+                            same_transform=same_transform,
                         )
                         writer.write_points(record)
                         count += n

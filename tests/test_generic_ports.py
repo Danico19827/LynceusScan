@@ -428,6 +428,106 @@ class CanvasPortUXAndGenericPropagationTests(unittest.TestCase):
         self.canvas._create_connection(dsm.outputs()[0], chm.inputs()[1])
         self.assertEqual([w for w in seen if w[1] == "warning"], [])
 
+    def test_polymorphic_port_cycles_colors_and_inspector_lists_compatible_inputs(self) -> None:
+        from PySide6.QtWidgets import QLabel
+
+        from lynceus.nodes.ports import get_port_color
+        from lynceus.ui.inspector import InspectorPanel
+
+        self.canvas.clear_graph()
+        draw = self.canvas.add_node("lynceus.nodes.vector.draw_polygons", QPointF(0, 0))
+        fetch = self.canvas.add_node("lynceus.nodes.imagery.fetch_satellite", QPointF(300, 0))
+        band_c = self.canvas.add_node("lynceus.nodes.imagery.band_composite", QPointF(600, 0))
+
+        aoi_port = fetch.inputs()[0]
+        bc_in = band_c.inputs()[0]
+
+        # Unwired polymorphic ports report >= 2 cycle colors and vary per 2 s tick.
+        aoi_cycle = aoi_port.cycle_colors()
+        self.assertGreaterEqual(len(aoi_cycle), 2)
+        self.assertIn(get_port_color("vector"), aoi_cycle)
+        self.assertIn(get_port_color("raster"), aoi_cycle)
+        self.assertNotEqual(
+            aoi_port.active_display_color(0),
+            aoi_port.active_display_color(1),
+        )
+        self.assertTrue(fetch.has_cycling_ports())
+
+        bc_cycle = bc_in.cycle_colors()
+        self.assertEqual(
+            set(bc_cycle),
+            {get_port_color("imagery"), get_port_color("raster")},
+        )
+
+        # Normal circle input ports that accept subtypes/traits (e.g. Raster = Raster+Imagery,
+        # Table = Table+Vector) also cycle colors when unwired and lock when wired; strict
+        # single-format inputs (e.g. Imagery only) never cycle.
+        td = self.canvas.add_node("lynceus.nodes.raster.ops.terrain_derivatives", QPointF(0, 260))
+        exp_tbl = self.canvas.add_node("lynceus.nodes.table.export_table", QPointF(300, 260))
+        cm = self.canvas.add_node("lynceus.nodes.imagery.cloud_mask", QPointF(600, 260))
+        self.assertFalse(td.inputs()[0].is_polymorphic())
+        self.assertEqual(
+            set(td.inputs()[0].cycle_colors()),
+            {get_port_color("raster"), get_port_color("imagery")},
+        )
+        self.assertFalse(exp_tbl.inputs()[0].is_polymorphic())
+        self.assertEqual(
+            set(exp_tbl.inputs()[0].cycle_colors()),
+            {get_port_color("table"), get_port_color("vector")},
+        )
+        self.assertEqual(cm.inputs()[0].cycle_colors(), ())
+        self.canvas._create_connection(fetch.outputs()[0], td.inputs()[0])
+        self.assertEqual(td.inputs()[0].cycle_colors(), ())
+        self.assertEqual(td.inputs()[0].active_display_color(0), get_port_color("imagery"))
+        self.assertEqual(td.inputs()[0].active_display_color(1), get_port_color("imagery"))
+        self.canvas._disconnect(td.inputs()[0].connections[0])
+        self.assertEqual(
+            set(td.inputs()[0].cycle_colors()),
+            {get_port_color("raster"), get_port_color("imagery")},
+        )
+
+        # Inspector lists compatible input ports and accepted formats for selected node.
+        inspector = InspectorPanel()
+        try:
+            inspector.set_node(draw)  # Source node (0 inputs) has no Input ports summary.
+            self.assertIsNone(
+                inspector.findChild(QLabel, "inspectorPortsSummary")
+            )
+
+            inspector.set_node(fetch)
+            ports_lbl = inspector.findChild(QLabel, "inspectorPortsSummary")
+            self.assertIsNotNone(ports_lbl)
+            assert ports_lbl is not None
+            txt = ports_lbl.text()
+            self.assertIn("AOI", txt)
+            self.assertIn("Vector", txt)
+            self.assertIn("Raster", txt)
+            self.assertNotIn("Connected", txt)
+
+            # Wiring Vector locks the polymorphic socket color to Vector blue and updates Inspector.
+            self.canvas._create_connection(draw.outputs()[0], aoi_port)
+            self.assertEqual(aoi_port.cycle_colors(), ())
+            self.assertEqual(
+                aoi_port.active_display_color(0), get_port_color("vector")
+            )
+            self.assertEqual(
+                aoi_port.active_display_color(1), get_port_color("vector")
+            )
+            self.assertFalse(fetch.has_cycling_ports())
+
+            inspector.refresh()
+            ports_lbl_wired = inspector.findChild(QLabel, "inspectorPortsSummary")
+            self.assertIsNotNone(ports_lbl_wired)
+            assert ports_lbl_wired is not None
+            self.assertIn("Connected", ports_lbl_wired.text())
+
+            # Disconnecting resumes cycling cleanly.
+            self.canvas._disconnect(aoi_port.connections[0])
+            self.assertGreaterEqual(len(aoi_port.cycle_colors()), 2)
+            self.assertTrue(fetch.has_cycling_ports())
+        finally:
+            inspector.deleteLater()
+
 
 if __name__ == "__main__":
     unittest.main()

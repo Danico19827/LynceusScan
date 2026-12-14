@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -66,3 +67,23 @@ def format_enabled() -> str:
             value,
         )
     return ""
+
+
+def provider_tile_file(
+    session_dir, provider_dir: str, tile_id: str, ext: str | None = None
+) -> Path | None:
+    """Resolve a provider stream's tile file, honouring the run's format.
+
+    Without ``provider_dir`` the caller owns the path (single file input).
+    Bundles reused from an earlier session keep the extension they were
+    written with, so the other format is tried when the run's one is absent.
+    """
+    if not provider_dir:
+        return None
+    run_ext = (ext or INTERMEDIATE_LAZ).lstrip(".").lower()
+    other_ext = INTERMEDIATE_LAZ if run_ext == INTERMEDIATE_LAS else INTERMEDIATE_LAS
+    base = Path(session_dir) / provider_dir / str(tile_id)
+    for candidate in (base.with_suffix(f".{run_ext}"), base.with_suffix(f".{other_ext}")):
+        if candidate.is_file():
+            return candidate
+    return None

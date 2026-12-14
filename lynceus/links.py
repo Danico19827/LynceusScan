@@ -14,4 +14,5 @@ DOCS_URL = WEBSITE_URL + "docs/"
 CORE_REPO_URL = "https://github.com/Danico19827/LynceusScan"
 EXTENSIONS_REPO_URL = "https://github.com/Danico19827/LynceusScan-Extensions"
 EXTENSIONS_CATALOG_URL = EXTENSIONS_REPO_URL
+EXTENSIONS_CATALOG_BASE_URL = "https://extensiones-lynceus.lynceusscan.workers.dev"
 ISSUES_URL = CORE_REPO_URL + "/issues"

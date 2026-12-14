@@ -146,3 +146,25 @@ def set_ai_settings(provider: str, model: str = "", base_url: str = "") -> None:
         urls[provider] = base_url.strip().rstrip("/")
         store["base_urls"] = urls
     _write_store(store)
+
+
+def get_proxy_password() -> str:
+    """Return stored corporate proxy password from secrets.json (never logged)."""
+    store = _read_store()
+    net = store.get("network") or {}
+    return str(net.get("proxy_password") or "")
+
+
+def set_proxy_password(password: str) -> None:
+    """Persist or clear the corporate proxy password inside user secrets.json."""
+    store = _read_store()
+    net = dict(store.get("network") or {})
+    if password:
+        net["proxy_password"] = password
+    else:
+        net.pop("proxy_password", None)
+    if net:
+        store["network"] = net
+    else:
+        store.pop("network", None)
+    _write_store(store)

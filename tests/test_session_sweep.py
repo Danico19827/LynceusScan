@@ -844,5 +844,112 @@ class FailureRecordTests(unittest.TestCase):
         self.assertLessEqual(len(long), 401)
 
 
+class TwinInstanceBundleTests(unittest.TestCase):
+    """A reused bundle only carries the files its own tile domain produced.
+
+    Two instances of the same module on disjoint sources share the legacy
+    unscoped stream directory, so their bundle globs capture each other's
+    tiles. Restoring those for one instance used to make the other instance
+    skip its tiles (output exists) and read a stale stream.
+    """
+
+    LOAD = "lynceus.nodes.lidar.source.load_las_laz"
+    NORMALIZE = "lynceus.nodes.lidar.clean.normalize_heights"
+
+    def test_owned_bundle_files_drops_foreign_tiles(self) -> None:
+        from lynceus.processing.controller_reuse import _owned_bundle_files
+
+        rels = [
+            "normalized/aaaacccc_c0000_r0000.las",
+            "normalized/aaaacccc_C0001_R0001_x02.las",
+            "normalized/aaaacccc_c0000_r0000.las.meta.json",
+            "normalized/bbbbdddd_c0000_r0000.las",
+            "dtm_mosaic.tif",
+        ]
+        self.assertEqual(
+            _owned_bundle_files(rels, "aaaacccc"),
+            [
+                "normalized/aaaacccc_c0000_r0000.las",
+                "normalized/aaaacccc_C0001_R0001_x02.las",
+                "normalized/aaaacccc_c0000_r0000.las.meta.json",
+                "dtm_mosaic.tif",
+            ],
+        )
+        self.assertEqual(_owned_bundle_files(rels, ""), rels)
+
+    def test_reuse_materializes_only_its_own_tiles(self) -> None:
+        import hashlib
+        import shutil
+
+        from lynceus.processing.controller import PipelineCallbacks
+
+        tmp = Path(tempfile.mkdtemp(prefix="twinbundle_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        tag_a = hashlib.sha1(b"fp-a").hexdigest()[:8]
+        tag_b = hashlib.sha1(b"fp-b").hexdigest()[:8]
+        own = f"normalized/{tag_a}_c0000_r0000.las"
+        foreign = f"normalized/{tag_b}_c0000_r0000.las"
+
+        def _prior(name: str, files: list) -> Path:
+            prev = tmp / name
+            for rel in files:
+                path = prev / "artifacts" / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"cloud")
+            (prev / "session_meta.json").write_text(
+                json.dumps({"pipeline_status": "completed"}), encoding="utf-8"
+            )
+            (prev / "provenance.json").write_text(
+                json.dumps({"nodes": {
+                    "n1": {
+                        "module": self.NORMALIZE,
+                        "fp": "nfp",
+                        "files": files,
+                    },
+                }}),
+                encoding="utf-8",
+            )
+            return prev
+
+        def _reuse(fresh: Path) -> PipelineController:
+            ctrl = PipelineController()
+            ctrl._modules = {
+                "l1": self.LOAD, "l2": self.LOAD,
+                "n1": self.NORMALIZE, "n2": self.NORMALIZE,
+            }
+            ctrl._run_source_fps = {"l1": "fp-a", "l2": "fp-b"}
+            fresh.mkdir(parents=True, exist_ok=True)
+            ctrl._resolve_batch_reuse(
+                ["l1", "l2", "n1", "n2"],
+                [
+                    ("l1", "n1", "point_cloud", "point_cloud"),
+                    ("l2", "n2", "point_cloud", "point_cloud"),
+                ],
+                {},
+                {"n1": "nfp"},
+                tmp,
+                fresh.parent,
+                fresh,
+                PipelineCallbacks(),
+            )
+            return ctrl
+
+        # A ledger holding a sibling's tile was written by a run that skipped
+        # this node's tiles, so its own files may be stale: never reuse it.
+        _prior("20260101_000000", [own, foreign])
+        fresh = tmp / "fresh_polluted" / "artifacts"
+        ctrl = _reuse(fresh)
+        self.assertNotIn("n1", ctrl._reused_iids)
+        self.assertFalse((fresh / own).exists())
+        self.assertFalse((fresh / foreign).exists())
+
+        # A single-instance ledger is trusted and restored as before.
+        _prior("20260102_000000", [own])
+        fresh = tmp / "fresh_clean" / "artifacts"
+        ctrl = _reuse(fresh)
+        self.assertIn("n1", ctrl._reused_iids)
+        self.assertTrue((fresh / own).is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

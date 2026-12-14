@@ -152,7 +152,9 @@ _RGB_UPGRADE_MAP = {
     9: 10,
 }
 
-_SAMPLE_BLOCK = 524_288
+_SAMPLE_BLOCK = 262_144
+_RASTER_META_CACHE: dict[tuple[str, int, tuple[int, int, int]], dict] = {}
+_TRANSFORMER_CACHE: dict[tuple[str, str], object] = {}
 
 
 def _target_rgb_format(header) -> tuple[int, str]:
@@ -227,7 +229,112 @@ def _upgrade_record_to_rgb(old_rec, new_header, scales, offsets):
     return new_rec
 
 
-def _scale_to_uint16(vals, src_dtype: str, scale_mode: str):
+def _resolve_rgb_bands(src, ortho_path: str, bands: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Auto-resolve R/G/B band indices from sidecar or band descriptions when default (1,2,3)."""
+    if bands != (1, 2, 3) or src.count < 3:
+        return bands
+    name_to_idx: dict[str, int] = {}
+    try:
+        from lynceus.processing.imagery import read_bands_sidecar
+
+        sc = read_bands_sidecar(Path(ortho_path))
+        if isinstance(sc, dict):
+            for b in sc.get("bands") or []:
+                if isinstance(b, dict) and b.get("name") and b.get("index"):
+                    name_to_idx[str(b["name"]).strip().lower()] = int(b["index"])
+    except Exception:
+        pass
+    if not name_to_idx:
+        for i, desc in enumerate(src.descriptions or (), start=1):
+            if desc:
+                name_to_idx[str(desc).strip().lower()] = i
+    if {"red", "green", "blue"}.issubset(name_to_idx):
+        return (name_to_idx["red"], name_to_idx["green"], name_to_idx["blue"])
+    return bands
+
+
+def _parse_qml_stops(ortho_path: str) -> list[tuple[float, tuple[int, int, int]]] | None:
+    """Parse ``<item value=... color=#rrggbb/>`` ramp stops from companion ``.qml``."""
+    import xml.etree.ElementTree as ET
+
+    qml_path = Path(ortho_path).with_suffix(".qml")
+    if not qml_path.is_file():
+        return None
+    try:
+        root = ET.fromstring(qml_path.read_text(encoding="utf-8", errors="ignore"))
+        stops: list[tuple[float, tuple[int, int, int]]] = []
+        for item in root.iter("item"):
+            val_s = item.attrib.get("value")
+            col_s = item.attrib.get("color", "")
+            if val_s is None or not col_s.startswith("#") or len(col_s) < 7:
+                continue
+            v = float(val_s)
+            r = int(col_s[1:3], 16)
+            g = int(col_s[3:5], 16)
+            b = int(col_s[5:7], 16)
+            if math.isfinite(v):
+                stops.append((v, (r, g, b)))
+        if len(stops) >= 2:
+            stops.sort(key=lambda s: s[0])
+            return stops
+    except Exception:
+        pass
+    return None
+
+
+def _global_stretch_bounds(
+    src,
+    bands: tuple[int, ...],
+    nodata,
+) -> tuple[list[tuple[float, float]], bool]:
+    """Compute seamless global ``(p2, p98)`` per band and detect reflectance imagery."""
+    import numpy as np
+
+    is_reflectance = False
+    try:
+        tags = src.tags() or {}
+        sf = tags.get("scale_factor")
+        if sf is not None and 0.0 < float(sf) < 0.01:
+            is_reflectance = True
+    except Exception:
+        pass
+
+    ov_w = min(256, max(1, src.width))
+    ov_h = min(256, max(1, src.height))
+    ov = src.read(list(bands), out_shape=(len(bands), ov_h, ov_w)).astype(np.float64)
+    bounds: list[tuple[float, float]] = []
+    max_obs = 0.0
+    for i in range(len(bands)):
+        arr = ov[i]
+        m = np.isfinite(arr)
+        if nodata is not None and math.isfinite(float(nodata)):
+            m &= arr != float(nodata)
+        vals = arr[m]
+        if vals.size:
+            lo = float(np.percentile(vals, 2.0))
+            hi = float(np.percentile(vals, 98.0))
+            max_obs = max(max_obs, float(np.max(vals)))
+            if hi <= lo:
+                lo = 0.0
+                hi = max(1.0, float(np.max(vals)) * 1.25)
+            bounds.append((lo, hi))
+        else:
+            bounds.append((0.0, 1.0))
+
+    src_dtype = str(src.dtypes[bands[0] - 1]).lower()
+    if src_dtype == "uint16" and 0.0 < max_obs <= 12000.0:
+        is_reflectance = True
+    return bounds, is_reflectance
+
+
+def _scale_to_uint16(
+    vals,
+    src_dtype: str,
+    scale_mode: str,
+    *,
+    stretch_bounds: list[tuple[float, float]] | None = None,
+    is_reflectance: bool = False,
+):
     """Scale sampled RGB array of shape ``(3, N)`` into LAS uint16 [0..65535]."""
     import numpy as np
 
@@ -236,6 +343,8 @@ def _scale_to_uint16(vals, src_dtype: str, scale_mode: str):
         dt = str(src_dtype).lower()
         if dt == "uint8":
             mode = "uint8"
+        elif is_reflectance:
+            mode = "stretch"
         elif dt == "uint16":
             mode = "uint16"
         else:
@@ -248,6 +357,13 @@ def _scale_to_uint16(vals, src_dtype: str, scale_mode: str):
             else:
                 mode = "uint16"
 
+    if mode == "stretch" and stretch_bounds and len(stretch_bounds) == 3:
+        out = np.empty_like(vals, dtype=np.float32)
+        for c in range(3):
+            lo, hi = stretch_bounds[c]
+            span = max(1e-6, hi - lo)
+            out[c] = np.clip((vals[c] - lo) / span, 0.0, 1.0) * 65535.0
+        return np.rint(out).astype(np.uint16)
     if mode == "uint8":
         scaled = np.rint(np.clip(vals, 0.0, 255.0) * 257.0)
     elif mode == "float01":
@@ -255,6 +371,134 @@ def _scale_to_uint16(vals, src_dtype: str, scale_mode: str):
     else:
         scaled = np.rint(np.clip(vals, 0.0, 65535.0))
     return scaled.astype(np.uint16)
+
+
+def _get_cached_raster_meta(src, ortho_path: str, bands: tuple[int, int, int]) -> dict:
+    """Cache per-worker raster metadata, resolved RGB bands, global stretch, and QML."""
+    try:
+        mtime_ns = Path(ortho_path).stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    key = (str(ortho_path), mtime_ns, bands)
+    cached = _RASTER_META_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    single_band = src.count == 1
+    eff_bands = bands
+    if not single_band:
+        eff_bands = _resolve_rgb_bands(src, ortho_path, bands)
+        max_band = max(eff_bands)
+        if max_band > src.count:
+            raise RuntimeError(
+                f"{NODE_ID}: orthomosaic {Path(ortho_path).name!r} has {src.count} "
+                f"band(s), cannot read RGB bands {list(eff_bands)}"
+            )
+    read_bands = (1,) if single_band else eff_bands
+    tr = src.transform
+    if tr.b != 0 or tr.d != 0:
+        raise RuntimeError(f"{NODE_ID}: rotated orthomosaic is unsupported")
+    nodata = src.nodata
+    src_dtype = str(src.dtypes[read_bands[0] - 1])
+    stretch_bounds, is_reflectance = _global_stretch_bounds(src, read_bands, nodata)
+    qml_stops = _parse_qml_stops(ortho_path) if single_band else None
+    meta = {
+        "single_band": single_band,
+        "read_bands": list(read_bands),
+        "tr": tr,
+        "width": src.width,
+        "height": src.height,
+        "nodata": nodata,
+        "src_dtype": src_dtype,
+        "stretch_bounds": stretch_bounds,
+        "is_reflectance": is_reflectance,
+        "qml_stops": qml_stops,
+        "bounds": tuple(src.bounds),
+        "crs": src.crs,
+    }
+    if len(_RASTER_META_CACHE) > 16:
+        _RASTER_META_CACHE.clear()
+    _RASTER_META_CACHE[key] = meta
+    return meta
+
+
+def _transform_xy_fast(xs, ys, cloud_crs: str, src_crs, pixel_size: float):
+    """Transform XY coordinates using a fast local affine fit when sub-pixel accurate."""
+    import numpy as np
+    import pyproj
+
+    c_key = str(cloud_crs)
+    r_key = str(src_crs)
+    tr_key = (c_key, r_key)
+    transformer = _TRANSFORMER_CACHE.get(tr_key)
+    if transformer is None:
+        c_crs = pyproj.CRS.from_user_input(cloud_crs)
+        r_crs = pyproj.CRS.from_user_input(src_crs)
+        if c_crs == r_crs:
+            _TRANSFORMER_CACHE[tr_key] = False
+            return xs, ys
+        transformer = pyproj.Transformer.from_crs(c_crs, r_crs, always_xy=True)
+        _TRANSFORMER_CACHE[tr_key] = transformer
+    elif transformer is False:
+        return xs, ys
+
+    if xs.size <= 4096:
+        rx, ry = transformer.transform(xs, ys)
+        return np.asarray(rx, dtype=np.float64), np.asarray(ry, dtype=np.float64)
+
+    x0 = float(np.min(xs))
+    x1 = float(np.max(xs))
+    y0 = float(np.min(ys))
+    y1 = float(np.max(ys))
+    if not (math.isfinite(x0) and math.isfinite(x1) and math.isfinite(y0) and math.isfinite(y1)):
+        rx, ry = transformer.transform(xs, ys)
+        return np.asarray(rx, dtype=np.float64), np.asarray(ry, dtype=np.float64)
+
+    xm = 0.5 * (x0 + x1)
+    ym = 0.5 * (y0 + y1)
+    gx = np.array([x0, x1, x0, x1, xm, xm, x0, x1, xm], dtype=np.float64)
+    gy = np.array([y0, y0, y1, y1, ym, y0, ym, ym, y1], dtype=np.float64)
+    tx, ty = transformer.transform(gx, gy)
+    tx = np.asarray(tx, dtype=np.float64)
+    ty = np.asarray(ty, dtype=np.float64)
+    if np.all(np.isfinite(tx)) and np.all(np.isfinite(ty)):
+        # Least-squares affine fit over the 9 tile sample points.
+        A = np.column_stack([np.ones_like(gx), gx - xm, gy - ym])
+        cx, *_ = np.linalg.lstsq(A, tx, rcond=None)
+        cy, *_ = np.linalg.lstsq(A, ty, rcond=None)
+        err_x = float(np.max(np.abs(A @ cx - tx)))
+        err_y = float(np.max(np.abs(A @ cy - ty)))
+        tol = max(1e-4, 0.02 * float(pixel_size))
+        if err_x <= tol and err_y <= tol:
+            dx = xs - xm
+            dy = ys - ym
+            rx = cx[0] + cx[1] * dx + cx[2] * dy
+            ry = cy[0] + cy[1] * dx + cy[2] * dy
+            return rx, ry
+
+    rx, ry = transformer.transform(xs, ys)
+    return np.asarray(rx, dtype=np.float64), np.asarray(ry, dtype=np.float64)
+
+
+def _colorize_single_band(vals_1d, qml_stops, stretch_bounds: list[tuple[float, float]]):
+    """Map a 1D array of single-band values to ``(3, N)`` uint16 RGB."""
+    import numpy as np
+
+    if qml_stops:
+        xs = np.array([s[0] for s in qml_stops], dtype=np.float64)
+        rs = np.array([s[1][0] for s in qml_stops], dtype=np.float64)
+        gs = np.array([s[1][1] for s in qml_stops], dtype=np.float64)
+        bs = np.array([s[1][2] for s in qml_stops], dtype=np.float64)
+        r = np.rint(np.clip(np.interp(vals_1d, xs, rs), 0.0, 255.0) * 257.0).astype(np.uint16)
+        g = np.rint(np.clip(np.interp(vals_1d, xs, gs), 0.0, 255.0) * 257.0).astype(np.uint16)
+        b = np.rint(np.clip(np.interp(vals_1d, xs, bs), 0.0, 255.0) * 257.0).astype(np.uint16)
+        return np.vstack((r, g, b))
+
+    lo, hi = stretch_bounds[0]
+    span = max(1e-6, hi - lo)
+    norm = np.clip((vals_1d - lo) / span, 0.0, 1.0)
+    gray = np.rint(norm * 65535.0).astype(np.uint16)
+    return np.vstack((gray, gray, gray))
 
 
 def _sample_rgb_orthomosaic(
@@ -272,7 +516,6 @@ def _sample_rgb_orthomosaic(
     dtype ``uint16`` and ``hit_mask`` is a boolean array of valid hits.
     """
     import numpy as np
-    import pyproj
     import rasterio
     from rasterio.windows import Window
 
@@ -283,32 +526,25 @@ def _sample_rgb_orthomosaic(
         return rgb_u16, hit_mask
 
     with rasterio.open(str(ortho_path)) as src:
-        max_band = max(bands)
-        if max_band > src.count:
-            raise RuntimeError(
-                f"{NODE_ID}: orthomosaic {Path(ortho_path).name!r} has {src.count} "
-                f"band(s), cannot read RGB bands {list(bands)}"
-            )
-        tr = src.transform
-        if tr.b != 0 or tr.d != 0:
-            raise RuntimeError(f"{NODE_ID}: rotated orthomosaic is unsupported")
-        width, height = src.width, src.height
-        nodata = src.nodata
-        src_dtype = str(src.dtypes[bands[0] - 1])
+        meta = _get_cached_raster_meta(src, ortho_path, bands)
+        single_band = meta["single_band"]
+        read_bands = meta["read_bands"]
+        tr = meta["tr"]
+        width = meta["width"]
+        height = meta["height"]
+        nodata = meta["nodata"]
+        src_dtype = meta["src_dtype"]
+        stretch_bounds = meta["stretch_bounds"]
+        is_reflectance = meta["is_reflectance"]
+        qml_stops = meta["qml_stops"]
+        left, bottom, right, top = meta["bounds"]
+        src_crs = meta["crs"]
 
         rx, ry = xs, ys
-        if src.crs is not None and cloud_crs:
-            c_crs = pyproj.CRS.from_user_input(cloud_crs)
-            r_crs = pyproj.CRS.from_user_input(src.crs)
-            if c_crs != r_crs:
-                transformer = pyproj.Transformer.from_crs(
-                    c_crs, r_crs, always_xy=True
-                )
-                rx, ry = transformer.transform(xs, ys)
-                rx = np.asarray(rx, dtype=np.float64)
-                ry = np.asarray(ry, dtype=np.float64)
+        if src_crs is not None and cloud_crs:
+            px_sz = min(abs(float(tr.a)), abs(float(tr.e)))
+            rx, ry = _transform_xy_fast(xs, ys, cloud_crs, src_crs, px_sz)
 
-        left, bottom, right, top = src.bounds
         in_bbox = (
             np.isfinite(rx)
             & np.isfinite(ry)
@@ -340,20 +576,39 @@ def _sample_rgb_orthomosaic(
             return rgb_u16, hit_mask
 
         win = Window(c0, r0, c1 - c0 + 1, r1 - r0 + 1)
-        data = src.read(list(bands), window=win).astype(np.float64)
-        valid = np.all(np.isfinite(data), axis=0)
-        if nodata is not None and math.isfinite(float(nodata)):
-            nd_f = float(nodata)
-            valid &= ~np.all(data == nd_f, axis=0)
+        raw_data = src.read(read_bands, window=win)
+        uint8_fast = (
+            sampling == "nearest"
+            and not single_band
+            and str(src_dtype).lower() == "uint8"
+            and scale_mode in ("auto", "uint8")
+            and nodata is None
+        )
+        if uint8_fast:
+            data_u8 = raw_data
+            valid = None
+        else:
+            data_f = raw_data.astype(np.float32, copy=False)
+            valid = np.all(np.isfinite(data_f), axis=0)
+            if nodata is not None and math.isfinite(float(nodata)):
+                nd_f = np.float32(nodata)
+                valid &= ~np.all(data_f == nd_f, axis=0)
 
-        bh, bw = valid.shape
-        sampled_f = np.zeros((3, idx_in.size), dtype=np.float64)
-        valid_pts = np.zeros(idx_in.size, dtype=bool)
+        bh = raw_data.shape[1]
+        bw = raw_data.shape[2]
 
         for lo in range(0, idx_in.size, _SAMPLE_BLOCK):
             hi = min(idx_in.size, lo + _SAMPLE_BLOCK)
             lc = cf[lo:hi] - c0
             lr = rf[lo:hi] - r0
+            if uint8_fast:
+                ci = np.clip(np.rint(lc).astype(np.int64), 0, bw - 1)
+                ri = np.clip(np.rint(lr).astype(np.int64), 0, bh - 1)
+                dst_idx = idx_in[lo:hi]
+                rgb_u16[:, dst_idx] = data_u8[:, ri, ci].astype(np.uint16) * np.uint16(257)
+                hit_mask[dst_idx] = True
+                continue
+
             if sampling == "nearest":
                 ci = np.clip(np.rint(lc).astype(np.int64), 0, bw - 1)
                 ri = np.clip(np.rint(lr).astype(np.int64), 0, bh - 1)
@@ -361,15 +616,16 @@ def _sample_rgb_orthomosaic(
                 if not ok.any():
                     continue
                 hit = np.flatnonzero(ok)
-                sampled_f[:, lo + hit] = data[:, ri[hit], ci[hit]]
-                valid_pts[lo + hit] = True
+                chunk_vals = data_f[:, ri[hit], ci[hit]]
             else:
                 x0 = np.clip(np.floor(lc).astype(np.int64), 0, bw - 1)
                 y0 = np.clip(np.floor(lr).astype(np.int64), 0, bh - 1)
                 x1 = np.minimum(x0 + 1, bw - 1)
                 y1 = np.minimum(y0 + 1, bh - 1)
-                fx = np.clip(lc - x0, 0.0, 1.0)
-                fy = np.clip(lr - y0, 0.0, 1.0)
+                fx = (lc - x0).astype(np.float32)
+                fy = (lr - y0).astype(np.float32)
+                np.clip(fx, 0.0, 1.0, out=fx)
+                np.clip(fy, 0.0, 1.0, out=fy)
                 ok = (
                     valid[y0, x0]
                     & valid[y0, x1]
@@ -382,24 +638,30 @@ def _sample_rgb_orthomosaic(
                 ax, ay = x0[hit], y0[hit]
                 bx_i, by_i = x1[hit], y1[hit]
                 fx_i, fy_i = fx[hit], fy[hit]
-                w00 = (1.0 - fx_i) * (1.0 - fy_i)
-                w10 = fx_i * (1.0 - fy_i)
-                w01 = (1.0 - fx_i) * fy_i
+                w00 = (np.float32(1.0) - fx_i) * (np.float32(1.0) - fy_i)
+                w10 = fx_i * (np.float32(1.0) - fy_i)
+                w01 = (np.float32(1.0) - fx_i) * fy_i
                 w11 = fx_i * fy_i
-                sampled_f[:, lo + hit] = (
-                    data[:, ay, ax] * w00
-                    + data[:, ay, bx_i] * w10
-                    + data[:, by_i, ax] * w01
-                    + data[:, by_i, bx_i] * w11
+                chunk_vals = (
+                    data_f[:, ay, ax] * w00
+                    + data_f[:, ay, bx_i] * w10
+                    + data_f[:, by_i, ax] * w01
+                    + data_f[:, by_i, bx_i] * w11
                 )
-                valid_pts[lo + hit] = True
 
-        if valid_pts.any():
-            hit_local = np.flatnonzero(valid_pts)
-            rgb_valid = _scale_to_uint16(
-                sampled_f[:, hit_local], src_dtype, scale_mode
-            )
-            dst_idx = idx_in[hit_local]
+            if single_band:
+                rgb_valid = _colorize_single_band(
+                    chunk_vals[0], qml_stops, stretch_bounds
+                )
+            else:
+                rgb_valid = _scale_to_uint16(
+                    chunk_vals,
+                    src_dtype,
+                    scale_mode,
+                    stretch_bounds=stretch_bounds,
+                    is_reflectance=is_reflectance,
+                )
+            dst_idx = idx_in[lo + hit]
             rgb_u16[:, dst_idx] = rgb_valid
             hit_mask[dst_idx] = True
 

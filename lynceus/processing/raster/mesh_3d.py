@@ -259,8 +259,9 @@ def sample_overlay_colors(
     contours with a transparent NoData background).
     """
     import rasterio
+    from rasterio.enums import Resampling
     from rasterio.transform import from_origin
-    from rasterio.warp import Resampling, reproject
+    from rasterio.vrt import WarpedVRT
 
     from lynceus.processing.qml_style import (
         read_multiband_stretch,
@@ -278,6 +279,7 @@ def sample_overlay_colors(
     with rasterio.open(str(path)) as src:
         src_crs = src.crs.to_string() if src.crs else target_crs
         src_count = int(src.count)
+        src_dtype = str(src.dtypes[0]).lower() if src.dtypes else ""
         scales = tuple(src.scales or ())
         offsets = tuple(src.offsets or ())
         nodata = src.nodata
@@ -293,6 +295,14 @@ def sample_overlay_colors(
                 rgb_bands = mb_stretch[0]
             else:
                 rgb_bands = (1, 2, 3)
+                try:
+                    from lynceus.processing.imagery import band_map_for_raster
+
+                    bmap = band_map_for_raster(path)
+                    if all(k in bmap for k in ("red", "green", "blue")):
+                        rgb_bands = (bmap["red"], bmap["green"], bmap["blue"])
+                except Exception:
+                    pass
             band_indices = [
                 b if 1 <= b <= src_count else i + 1
                 for i, b in enumerate(rgb_bands)
@@ -300,12 +310,43 @@ def sample_overlay_colors(
         else:
             band_indices = [1]
 
-        dst = np.full((len(band_indices), target_rows, target_cols), np.nan, dtype=np.float32)
+        sample_h = max(1, min(int(src.height), 256))
+        sample_w = max(1, min(int(src.width), 256))
+        sample_arr = src.read(
+            band_indices[0],
+            out_shape=(sample_h, sample_w),
+            resampling=Resampling.nearest,
+        ).astype(np.float32)
+        s_valid = np.isfinite(sample_arr)
+        has_nodata = nodata is not None and math.isfinite(float(nodata))
+        if has_nodata:
+            s_valid &= sample_arr != np.float32(nodata)
+        valid_frac = float(s_valid.mean()) if s_valid.size else 0.0
+
+        # Sparse overlays (e.g. rasterized contour lines) and paletted/discrete
+        # layers must use nearest resampling so NaN neighbors do not erase thin
+        # lines or blend discrete class IDs.
+        resamp = (
+            Resampling.nearest
+            if (palette is not None or valid_frac < 0.12)
+            else Resampling.bilinear
+        )
+        vrt_kwargs: dict[str, Any] = {
+            "crs": target_crs or src_crs or "EPSG:4326",
+            "transform": dst_transform,
+            "width": target_cols,
+            "height": target_rows,
+            "resampling": resamp,
+            "src_nodata": nodata if has_nodata else None,
+            "nodata": np.nan,
+            "dtype": "float32",
+        }
+        if src.crs is None:
+            vrt_kwargs["src_crs"] = target_crs or "EPSG:4326"
+        with WarpedVRT(src, **vrt_kwargs) as vrt:
+            dst = vrt.read(band_indices).astype(np.float32, copy=False)
+
         for out_i, band_idx in enumerate(band_indices):
-            band_arr = src.read(band_idx).astype(np.float32)
-            valid_px = np.isfinite(band_arr)
-            if nodata is not None:
-                valid_px &= band_arr != np.float32(nodata)
             sc = float(scales[band_idx - 1]) if 1 <= band_idx <= len(scales) else 1.0
             off = float(offsets[band_idx - 1]) if 1 <= band_idx <= len(offsets) else 0.0
             if not np.isfinite(sc) or sc == 0.0:
@@ -313,30 +354,9 @@ def sample_overlay_colors(
             if not np.isfinite(off):
                 off = 0.0
             if sc != 1.0 or off != 0.0:
-                band_arr = np.where(valid_px, band_arr * sc + off, np.nan).astype(np.float32)
-            else:
-                band_arr = np.where(valid_px, band_arr, np.nan).astype(np.float32)
-
-            # Sparse overlays (e.g. rasterized contour lines) and paletted/discrete
-            # layers must use nearest resampling so NaN neighbors do not erase thin
-            # lines or blend discrete class IDs.
-            valid_frac = float(valid_px.mean()) if valid_px.size else 0.0
-            resamp = (
-                Resampling.nearest
-                if (palette is not None or valid_frac < 0.12)
-                else Resampling.bilinear
-            )
-            reproject(
-                source=band_arr,
-                destination=dst[out_i],
-                src_transform=src.transform,
-                src_crs=src_crs or "EPSG:4326",
-                dst_transform=dst_transform,
-                dst_crs=target_crs or src_crs or "EPSG:4326",
-                resampling=resamp,
-                src_nodata=np.nan,
-                dst_nodata=np.nan,
-            )
+                fin_b = np.isfinite(dst[out_i])
+                if fin_b.any():
+                    dst[out_i, fin_b] = dst[out_i, fin_b] * sc + off
 
     if src_count >= 3:
         rgb = np.stack([dst[0], dst[1], dst[2]], axis=-1)
@@ -350,10 +370,25 @@ def sample_overlay_colors(
                 span = max(float(hi) - float(lo), 1e-6)
                 rgb[:, :, ch] = np.clip((rgb[:, :, ch] - float(lo)) / span, 0.0, 1.0)
         else:
-            mx = float(np.nanmax(rgb[fin]))
-            if mx > 1.5:
-                rgb = rgb / (65535.0 if mx > 255.5 else 255.0)
-            rgb = np.clip(rgb, 0.0, 1.0)
+            # Standard 8-bit RGB orthophotos keep exact /255 mapping; satellite
+            # reflectance (float 0..0.3 or scaled/unscaled 12-16 bit uint16)
+            # needs a robust 2%-98% per-channel stretch or it renders near-black.
+            has_scale = any(
+                (1 <= b <= len(scales) and scales[b - 1] not in (0.0, 1.0))
+                for b in band_indices
+            )
+            if src_dtype == "uint8" and not has_scale:
+                rgb = np.clip(rgb / 255.0, 0.0, 1.0)
+            else:
+                for ch in range(3):
+                    vals = rgb[:, :, ch][fin]
+                    lo = float(np.nanpercentile(vals, 2))
+                    hi = float(np.nanpercentile(vals, 98))
+                    if not np.isfinite(lo) or not np.isfinite(hi) or hi <= lo:
+                        lo = float(np.nanmin(vals))
+                        hi = float(np.nanmax(vals))
+                    span = max(hi - lo, 1e-6)
+                    rgb[:, :, ch] = np.clip((rgb[:, :, ch] - lo) / span, 0.0, 1.0)
         rgb[~fin] = np.nan
         return rgb.astype(np.float32)
 
@@ -469,6 +504,76 @@ def _overlay_texture_shape(
         return min_rows, min_cols
 
 
+def _upsample_dem_for_overlay(
+    z_grid: np.ndarray,
+    valid: np.ndarray,
+    minx: float,
+    miny: float,
+    maxx: float,
+    maxy: float,
+    target_rows: int,
+    target_cols: int,
+    ov_valid: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, float, float, float, float]:
+    """Smoothly bicubic-upsample a coarse DEM to align with a sharper overlay."""
+    from scipy.ndimage import binary_dilation, distance_transform_edt, zoom
+
+    rows, cols = z_grid.shape
+    z_fin = z_grid[valid]
+    z_min_raw = float(np.nanmin(z_fin))
+    z_max_raw = float(np.nanmax(z_fin))
+    span = max(z_max_raw - z_min_raw, 1e-3)
+
+    if not valid.all():
+        dist_coarse, indices = distance_transform_edt(~valid, return_indices=True)
+        z_filled = z_grid[tuple(indices)].astype(np.float32)
+    else:
+        dist_coarse = None
+        z_filled = z_grid.astype(np.float32)
+
+    order = 3 if (rows >= 4 and cols >= 4) else 1
+    z_up = zoom(
+        z_filled,
+        (target_rows / rows, target_cols / cols),
+        order=order,
+        mode="nearest",
+    ).astype(np.float32)
+    if z_up.shape != (target_rows, target_cols):
+        z_up = z_up[:target_rows, :target_cols]
+    np.clip(z_up, z_min_raw - 0.05 * span, z_max_raw + 0.05 * span, out=z_up)
+
+    if dist_coarse is None:
+        valid_up = np.ones((target_rows, target_cols), dtype=bool)
+    else:
+        dist_up = zoom(
+            dist_coarse.astype(np.float32),
+            (target_rows / rows, target_cols / cols),
+            order=1,
+            mode="nearest",
+        )
+        if dist_up.shape != (target_rows, target_cols):
+            dist_up = dist_up[:target_rows, :target_cols]
+        valid_up = dist_up <= 0.5
+        if ov_valid is not None and ov_valid.any():
+            ov_resamp = zoom(
+                ov_valid.astype(np.float32),
+                (target_rows / ov_valid.shape[0], target_cols / ov_valid.shape[1]),
+                order=1,
+                mode="nearest",
+            )
+            if ov_resamp.shape != (target_rows, target_cols):
+                ov_resamp = ov_resamp[:target_rows, :target_cols]
+            ov_mask_up = binary_dilation(ov_resamp > 0.05)
+            valid_up |= (dist_up <= 2.0) & ov_mask_up
+
+    z_up[~valid_up] = np.nan
+    dx_up = (maxx - minx) / max(target_cols, 1)
+    dy_up = (maxy - miny) / max(target_rows, 1)
+    x0_up = minx + 0.5 * dx_up
+    y0_up = maxy - 0.5 * dy_up
+    return z_up, valid_up, x0_up, y0_up, dx_up, dy_up
+
+
 def build_terrain_mesh_scene(
     dem_path: str | Path,
     *,
@@ -484,6 +589,58 @@ def build_terrain_mesh_scene(
     if not valid.any():
         raise ValueError("Input elevation raster contains no valid pixels.")
 
+    rows, cols = z_grid.shape
+    minx = x0 - 0.5 * dx
+    maxx = x0 + (cols - 0.5) * dx
+    maxy = y0 + 0.5 * dy
+    miny = y0 - (rows - 0.5) * dy
+
+    overlay_rgb: np.ndarray | None = None
+    tex_rows = 0
+    tex_cols = 0
+    if overlay_path:
+        tex_rows, tex_cols = _overlay_texture_shape(
+            overlay_path,
+            minx,
+            miny,
+            maxx,
+            maxy,
+            crs_str,
+            rows,
+            cols,
+            max_dim=max(int(overlay_max_dim), max(int(max_grid_dim), max(rows, cols))),
+        )
+        dx_tex = (maxx - minx) / max(tex_cols, 1)
+        dy_tex = (maxy - miny) / max(tex_rows, 1)
+        x0_tex = minx + 0.5 * dx_tex
+        y0_tex = maxy - 0.5 * dy_tex
+        overlay_rgb = sample_overlay_colors(
+            overlay_path, tex_rows, tex_cols, x0_tex, y0_tex, dx_tex, dy_tex, crs_str
+        )
+        target_max = min(int(max_grid_dim), max(tex_rows, tex_cols))
+        if max(rows, cols) < int(max_grid_dim) and target_max > max(rows, cols):
+            up_factor = target_max / max(rows, cols)
+            if up_factor > 1.25:
+                up_rows = max(rows, int(round(rows * up_factor)))
+                up_cols = max(cols, int(round(cols * up_factor)))
+                ov_valid = (
+                    np.all(np.isfinite(overlay_rgb), axis=-1)
+                    if overlay_rgb is not None
+                    else None
+                )
+                z_grid, valid, x0, y0, dx, dy = _upsample_dem_for_overlay(
+                    z_grid,
+                    valid,
+                    minx,
+                    miny,
+                    maxx,
+                    maxy,
+                    up_rows,
+                    up_cols,
+                    ov_valid=ov_valid,
+                )
+                rows, cols = z_grid.shape
+
     if smooth_passes > 0:
         from scipy.ndimage import uniform_filter
 
@@ -492,7 +649,6 @@ def build_terrain_mesh_scene(
             sm = uniform_filter(z_fill, size=3, mode="nearest")
             z_grid = np.where(valid, sm, np.nan).astype(np.float32)
 
-    rows, cols = z_grid.shape
     z_min = float(np.nanmin(z_grid[valid]))
     z_max = float(np.nanmax(z_grid[valid]))
 
@@ -502,11 +658,6 @@ def build_terrain_mesh_scene(
     z0 = z_min
     x_local_origin = x0 - cx
     y_local_origin = y0 - cy
-
-    minx = x0 - 0.5 * dx
-    maxx = x0 + (cols - 0.5) * dx
-    maxy = y0 + 0.5 * dy
-    miny = y0 - (rows - 0.5) * dy
 
     colors_grid = (
         _base_surface_colors(z_grid, dx, dy, color_mode, z_min, z_max)
@@ -527,28 +678,16 @@ def build_terrain_mesh_scene(
 
     terrain_uv: np.ndarray | None = None
     overlay_rgba: np.ndarray | None = None
-    if overlay_path and positions.shape[0] > 0:
-        tex_rows, tex_cols = _overlay_texture_shape(
-            overlay_path, minx, miny, maxx, maxy, crs_str, rows, cols,
-            max_dim=max(int(overlay_max_dim), max(rows, cols)),
-        )
-        dx_tex = (maxx - minx) / max(tex_cols, 1)
-        dy_tex = (maxy - miny) / max(tex_rows, 1)
-        x0_tex = minx + 0.5 * dx_tex
-        y0_tex = maxy - 0.5 * dy_tex
-        overlay_rgb = sample_overlay_colors(
-            overlay_path, tex_rows, tex_cols, x0_tex, y0_tex, dx_tex, dy_tex, crs_str
-        )
-        if overlay_rgb is not None:
-            ov_valid = np.all(np.isfinite(overlay_rgb), axis=-1)
-            overlay_rgba = np.zeros((tex_rows, tex_cols, 4), dtype=np.uint8)
-            overlay_rgba[ov_valid, :3] = np.clip(
-                overlay_rgb[ov_valid] * 255.0 + 0.5, 0.0, 255.0
-            ).astype(np.uint8)
-            overlay_rgba[ov_valid, 3] = 255
-            u = ((positions[:, 0] - x_local_origin) + 0.5 * dx) / max(cols * dx, 1e-6)
-            v = ((y_local_origin - positions[:, 1]) + 0.5 * dy) / max(rows * dy, 1e-6)
-            terrain_uv = np.column_stack([u, v]).astype(np.float32)
+    if overlay_rgb is not None and positions.shape[0] > 0:
+        ov_valid = np.all(np.isfinite(overlay_rgb), axis=-1)
+        overlay_rgba = np.zeros((tex_rows, tex_cols, 4), dtype=np.uint8)
+        overlay_rgba[ov_valid, :3] = np.clip(
+            overlay_rgb[ov_valid] * 255.0 + 0.5, 0.0, 255.0
+        ).astype(np.uint8)
+        overlay_rgba[ov_valid, 3] = 255
+        u = ((positions[:, 0] - x_local_origin) + 0.5 * dx) / max(cols * dx, 1e-6)
+        v = ((y_local_origin - positions[:, 1]) + 0.5 * dy) / max(rows * dy, 1e-6)
+        terrain_uv = np.column_stack([u, v]).astype(np.float32)
 
     return Mesh3DScene(
         terrain_positions=positions,

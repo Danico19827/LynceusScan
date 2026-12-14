@@ -21,7 +21,7 @@ from __future__ import annotations
 from pathlib import Path
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QThread, Qt, Signal, Slot
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -34,11 +34,20 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from lynceus.plugins.catalog import (
+    CatalogEntry,
+    download_and_install,
+    find_available_updates,
+    is_newer_version,
+    list_catalog,
+    load_recorded_versions,
+)
 from lynceus.plugins.importer import (
     ExtensionImportError,
     import_extension,
@@ -233,6 +242,33 @@ class _EulaDialog(QDialog):
 
 
 # ---------------------------------------------------------------------------
+# Background catalog worker (runs network I/O off the GUI thread)
+# ---------------------------------------------------------------------------
+
+
+class _CatalogWorker(QThread):
+    """Run one blocking catalog callable on a worker thread.
+
+    Emits ``(task_id, payload)`` back to a ``@Slot`` on the dialog (GUI thread)
+    via ``QueuedConnection`` so widgets are never touched from a worker thread.
+    """
+
+    task_done = Signal(int, object)
+    task_failed = Signal(int, str)
+
+    def __init__(self, task_id: int, fn: Callable[[], object], parent=None):
+        super().__init__(parent)
+        self._task_id = task_id
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            self.task_done.emit(self._task_id, self._fn())
+        except Exception as exc:
+            self.task_failed.emit(self._task_id, str(exc))
+
+
+# ---------------------------------------------------------------------------
 # Main dialog
 # ---------------------------------------------------------------------------
 
@@ -244,11 +280,31 @@ class ExtensionsDialog(QDialog):
         parent=None,
         on_extensions_changed: Callable[[], None] | None = None,
         active_check: Callable[[], bool] | None = None,
+        catalog_loader: Callable[[], list[CatalogEntry]] | None = None,
+        catalog_installer: Callable[[CatalogEntry, Path], object] | None = None,
+        initial_tab: int = 0,
+        preloaded_catalog: list[CatalogEntry] | None = None,
     ):
         super().__init__(parent)
         self._store = store
         self._on_extensions_changed = on_extensions_changed
         self._active_check = active_check or (lambda: False)
+        self._catalog_loader = catalog_loader or list_catalog
+        self._catalog_installer = catalog_installer or (
+            lambda entry, ext_dir: download_and_install(entry, ext_dir, force=True)
+        )
+        self._catalog_entries: list[CatalogEntry] = []
+        self._catalog_loaded = False
+        self._catalog_loading = False
+        self._installing_ids: set[str] = set()
+        self._update_queue: list[CatalogEntry] = []
+        self._next_task_id = 0
+        self._task_callbacks: dict[
+            int, tuple[Callable[[object], None], Callable[[str], None]]
+        ] = {}
+        self._workers: dict[int, _CatalogWorker] = {}
+        self._closing = False
+
         self.setWindowTitle(t("Extensions"))
         self.setProperty("origWinTitle_en", "Extensions")
         self.setModal(False)
@@ -256,19 +312,29 @@ class ExtensionsDialog(QDialog):
         # language_changed connections on dead instances.
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setAcceptDrops(True)
-        self.resize(720, 540)
+        self.resize(760, 560)
 
         root = QVBoxLayout(self)
 
-        # --- search (name / author / id) ---
+        self._tabs = QTabWidget()
+        self._tabs.currentChanged.connect(self._on_tab_changed)
+        root.addWidget(self._tabs, 1)
+
+        # --- Tab 0: Installed ---
+        installed_tab = QWidget()
+        installed_lay = QVBoxLayout(installed_tab)
+        installed_lay.setContentsMargins(6, 8, 6, 6)
+        installed_lay.setSpacing(8)
+
+        # search (name / author / id)
         self._search = QLineEdit()
         self._search.setClearButtonEnabled(True)
         self._search.setProperty("origPh_en", "Search extensions...")
         self._search.setPlaceholderText(t("Search extensions..."))
         self._search.textChanged.connect(self._apply_filter)
-        root.addWidget(self._search)
+        installed_lay.addWidget(self._search)
 
-        # --- extensions list (compact rows in a column) ---
+        # extensions list (compact rows in a column)
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._list_host = QWidget()
@@ -276,7 +342,57 @@ class ExtensionsDialog(QDialog):
         self._list_layout.setContentsMargins(0, 0, 0, 0)
         self._list_layout.addStretch(1)
         self._scroll.setWidget(self._list_host)
-        root.addWidget(self._scroll, 1)
+        installed_lay.addWidget(self._scroll, 1)
+
+        self._tabs.addTab(installed_tab, t("Installed"))
+
+        # --- Tab 1: Online catalog (privacy-first: loads only on click) ---
+        catalog_tab = QWidget()
+        catalog_lay = QVBoxLayout(catalog_tab)
+        catalog_lay.setContentsMargins(6, 8, 6, 6)
+        catalog_lay.setSpacing(8)
+
+        cat_bar = QHBoxLayout()
+        cat_bar.setContentsMargins(0, 0, 0, 0)
+        cat_bar.setSpacing(8)
+        self._cat_search = QLineEdit()
+        self._cat_search.setClearButtonEnabled(True)
+        self._cat_search.setProperty("origPh_en", "Search online catalog...")
+        self._cat_search.setPlaceholderText(t("Search online catalog..."))
+        self._cat_search.textChanged.connect(self._apply_catalog_filter)
+        cat_bar.addWidget(self._cat_search, 1)
+
+        self._cat_update_all_btn = QPushButton(t("Update all"))
+        self._cat_update_all_btn.setObjectName("catalogUpdateAllBtn")
+        self._cat_update_all_btn.setVisible(False)
+        self._cat_update_all_btn.clicked.connect(
+            self._update_all_catalog_entries
+        )
+        cat_bar.addWidget(self._cat_update_all_btn)
+
+        self._cat_refresh_btn = QPushButton(t("Refresh"))
+        self._cat_refresh_btn.setProperty("origText_en", "Refresh")
+        self._cat_refresh_btn.clicked.connect(self._load_catalog)
+        cat_bar.addWidget(self._cat_refresh_btn)
+        catalog_lay.addLayout(cat_bar)
+
+        self._cat_status = QLabel(
+            t("Connects only when you open or refresh this tab.")
+        )
+        self._cat_status.setObjectName("hintLabel")
+        self._cat_status.setWordWrap(True)
+        catalog_lay.addWidget(self._cat_status)
+
+        self._cat_scroll = QScrollArea()
+        self._cat_scroll.setWidgetResizable(True)
+        self._cat_host = QWidget()
+        self._cat_list_layout = QVBoxLayout(self._cat_host)
+        self._cat_list_layout.setContentsMargins(0, 0, 0, 0)
+        self._cat_list_layout.addStretch(1)
+        self._cat_scroll.setWidget(self._cat_host)
+        catalog_lay.addWidget(self._cat_scroll, 1)
+
+        self._tabs.addTab(catalog_tab, t("Online catalog"))
 
         # --- bottom actions ---
         bottom = QHBoxLayout()
@@ -315,7 +431,26 @@ class ExtensionsDialog(QDialog):
         language_changed.connect(self._on_language_changed)
 
         self._row_entries: dict[str, dict] = {}
+        self._cat_row_map: dict[str, CatalogEntry] = {}
         self._rebuild()
+        if preloaded_catalog is not None:
+            self._catalog_entries = list(preloaded_catalog)
+            self._catalog_loaded = True
+            self._cat_status.setText(
+                f"{len(self._catalog_entries)} {t('available')}  ·  "
+                f"{t('Signed catalog verified')}"
+            )
+            self._rebuild_catalog()
+        if initial_tab and 0 <= initial_tab < self._tabs.count():
+            self._tabs.setCurrentIndex(initial_tab)
+
+    def closeEvent(self, event) -> None:
+        self._closing = True
+        self._task_callbacks.clear()
+        for worker in list(self._workers.values()):
+            if worker.isRunning():
+                worker.wait(500)
+        super().closeEvent(event)
 
     def _on_language_changed(self, _code: str) -> None:
         """Re-render the open dialog in the new language.
@@ -326,7 +461,11 @@ class ExtensionsDialog(QDialog):
         from lynceus.ui.translate import translate_widget
 
         translate_widget(self)
+        self._tabs.setTabText(0, t("Installed"))
+        self._tabs.setTabText(1, t("Online catalog"))
         self._rebuild()
+        if self._catalog_loaded:
+            self._rebuild_catalog()
 
     # -- import -------------------------------------------------------------
 
@@ -821,8 +960,323 @@ class ExtensionsDialog(QDialog):
         """Rediscover and refresh everything after import/remove/toggle."""
         manager.discover()
         self._rebuild()
+        if self._catalog_loaded:
+            self._rebuild_catalog()
         if self._on_extensions_changed is not None:
             self._on_extensions_changed()
+
+    # -- online catalog -----------------------------------------------------
+
+    def _on_tab_changed(self, index: int) -> None:
+        if index == 1 and not self._catalog_loaded and not self._catalog_loading:
+            self._load_catalog()
+
+    def _run_background(
+        self,
+        fn: Callable[[], object],
+        on_done: Callable[[object], None],
+        on_error: Callable[[str], None],
+    ) -> None:
+        self._next_task_id += 1
+        task_id = self._next_task_id
+        self._task_callbacks[task_id] = (on_done, on_error)
+        worker = _CatalogWorker(task_id, fn, parent=self)
+        self._workers[task_id] = worker
+        worker.task_done.connect(
+            self._on_bg_done, Qt.ConnectionType.QueuedConnection
+        )
+        worker.task_failed.connect(
+            self._on_bg_failed, Qt.ConnectionType.QueuedConnection
+        )
+        worker.finished.connect(
+            self._on_worker_finished, Qt.ConnectionType.QueuedConnection
+        )
+        worker.start()
+
+    @Slot(int, object)
+    def _on_bg_done(self, task_id: int, result: object) -> None:
+        cbs = self._task_callbacks.pop(task_id, None)
+        if cbs is not None and not self._closing:
+            cbs[0](result)
+
+    @Slot(int, str)
+    def _on_bg_failed(self, task_id: int, message: str) -> None:
+        cbs = self._task_callbacks.pop(task_id, None)
+        if cbs is not None and not self._closing:
+            cbs[1](message)
+
+    @Slot()
+    def _on_worker_finished(self) -> None:
+        sender = self.sender()
+        for tid, worker in list(self._workers.items()):
+            if worker is sender:
+                self._workers.pop(tid, None)
+                worker.deleteLater()
+                break
+
+    def _load_catalog(self) -> None:
+        if self._catalog_loading:
+            return
+        self._catalog_loading = True
+        self._cat_refresh_btn.setEnabled(False)
+        self._cat_status.setText(t("Loading signed catalog..."))
+        self._run_background(
+            self._catalog_loader,
+            self._on_catalog_loaded,
+            self._on_catalog_error,
+        )
+
+    def _on_catalog_loaded(self, entries: object) -> None:
+        self._catalog_loading = False
+        self._catalog_loaded = True
+        self._cat_refresh_btn.setEnabled(True)
+        self._catalog_entries = list(entries) if isinstance(entries, list) else []
+        self._cat_status.setText(
+            f"{len(self._catalog_entries)} {t('available')}  ·  "
+            f"{t('Signed catalog verified')}"
+        )
+        self._rebuild_catalog()
+
+    def _on_catalog_error(self, message: str) -> None:
+        self._catalog_loading = False
+        self._cat_refresh_btn.setEnabled(True)
+        self._cat_status.setText(
+            f"{t('Could not load online catalog')}: {message}"
+        )
+
+    def _installed_versions(self) -> dict[str, str | None]:
+        """Map installed extension id -> installed version (or None if unversioned)."""
+        installed: dict[str, str | None] = {}
+        recorded = load_recorded_versions(manager.extensions_dir)
+        for row in self._row_entries.values():
+            ext_id = row["node_id"]
+            manifest = row.get("manifest")
+            if manifest is not None and getattr(manifest, "version", ""):
+                installed[ext_id] = str(manifest.version)
+            else:
+                installed[ext_id] = recorded.get(ext_id)
+        return installed
+
+    def _rebuild_catalog(self) -> None:
+        while self._cat_list_layout.count():
+            item = self._cat_list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._cat_list_layout.addStretch(1)
+
+        self._cat_row_map = {e.id: e for e in self._catalog_entries}
+        if not self._catalog_entries:
+            self._cat_update_all_btn.setVisible(False)
+            empty = QLabel(t("No extensions found in the online catalog."))
+            empty.setObjectName("hintLabel")
+            empty.setWordWrap(True)
+            self._cat_list_layout.insertWidget(
+                self._cat_list_layout.count() - 1, empty
+            )
+            return
+
+        installed_versions = self._installed_versions()
+        pending_updates = find_available_updates(
+            self._catalog_entries, installed_versions
+        )
+        if pending_updates:
+            self._cat_update_all_btn.setText(
+                f"{t('Update all')} ({len(pending_updates)})"
+            )
+            self._cat_update_all_btn.setEnabled(not self._installing_ids)
+            self._cat_update_all_btn.setVisible(True)
+        else:
+            self._cat_update_all_btn.setVisible(False)
+        grouped: dict[str, list[CatalogEntry]] = {}
+        for entry in self._catalog_entries:
+            grouped.setdefault(entry.kind or "node", []).append(entry)
+
+        order = sorted(
+            grouped,
+            key=lambda g: (g not in _GROUP_LABELS, _GROUP_LABELS.get(g, g)),
+        )
+        for group_key in order:
+            label = t(_GROUP_LABELS.get(group_key, group_key.capitalize()))
+            section = CollapsibleSection(label, initially_expanded=True)
+            for entry in grouped[group_key]:
+                section.content_layout().addWidget(
+                    self._build_catalog_row(entry, installed_versions)
+                )
+            self._cat_list_layout.insertWidget(
+                self._cat_list_layout.count() - 1, section
+            )
+        self._apply_catalog_filter()
+
+    def _build_catalog_row(
+        self,
+        entry: CatalogEntry,
+        installed_versions: dict[str, str | None],
+    ) -> QWidget:
+        """Calm two-line catalog card matching #extRow styling."""
+        row = QWidget()
+        row.setObjectName("extRow")
+        row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        row.setProperty("catalog_id", entry.id)
+
+        outer = QVBoxLayout(row)
+        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setSpacing(3)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(8)
+
+        is_installed = entry.id in installed_versions
+        inst_ver = installed_versions.get(entry.id)
+        has_update = is_installed and is_newer_version(entry.version, inst_ver)
+
+        if is_installed and not has_update:
+            state, tip = "ok", t("Installed")
+        elif has_update:
+            state, tip = "pending", t("Update available")
+        else:
+            state, tip = "disabled", t("Available")
+
+        dot = QLabel()
+        dot.setObjectName("statusDot")
+        dot.setProperty("extState", state)
+        dot.setFixedSize(8, 8)
+        dot.setToolTip(tip)
+        top.addWidget(dot, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        name = QLabel(entry.name)
+        name.setObjectName("extName")
+        top.addWidget(name)
+        top.addStretch(1)
+
+        meta_parts = [f"v{entry.version}", entry.size_label]
+        if entry.has_eula:
+            meta_parts.append("EULA")
+        meta = QLabel("  ·  ".join(meta_parts))
+        meta.setObjectName("extMeta")
+        top.addWidget(meta)
+
+        action_btn = QPushButton()
+        action_btn.setMinimumWidth(88)
+        if entry.id in self._installing_ids:
+            action_btn.setText(t("Installing..."))
+            action_btn.setEnabled(False)
+        elif has_update:
+            action_btn.setText(t("Update"))
+            action_btn.clicked.connect(
+                lambda _=False, e=entry: self._install_catalog_entry(e)
+            )
+        elif is_installed:
+            action_btn.setText(t("Installed"))
+            action_btn.setEnabled(False)
+        else:
+            action_btn.setText(t("Install"))
+            action_btn.clicked.connect(
+                lambda _=False, e=entry: self._install_catalog_entry(e)
+            )
+        top.addWidget(action_btn)
+        outer.addLayout(top)
+
+        detail_parts = []
+        if entry.description:
+            detail_parts.append(entry.description)
+        else:
+            detail_parts.append(entry.id)
+        if entry.category:
+            detail_parts.append(entry.category)
+        detail = QLabel("  ·  ".join(detail_parts))
+        detail.setObjectName("extDetail")
+        detail.setWordWrap(True)
+        outer.addWidget(detail)
+
+        row.setToolTip(
+            f"{entry.id}  v{entry.version}"
+            + (f"  ·  {entry.author}" if entry.author else "")
+            + (f"  ·  {entry.license}" if entry.license else "")
+        )
+        return row
+
+    def _apply_catalog_filter(self, _text: str = "") -> None:
+        needle = self._cat_search.text().strip().lower()
+        for idx in range(self._cat_list_layout.count()):
+            section = self._cat_list_layout.itemAt(idx).widget()
+            if not isinstance(section, CollapsibleSection):
+                continue
+            any_visible = False
+            content = section.content_layout()
+            for row_idx in range(content.count()):
+                row = content.itemAt(row_idx).widget()
+                if row is None or not row.property("catalog_id"):
+                    continue
+                entry = self._cat_row_map.get(row.property("catalog_id"))
+                if entry is None:
+                    continue
+                match = (
+                    not needle
+                    or needle in entry.name.lower()
+                    or needle in entry.id.lower()
+                    or needle in entry.description.lower()
+                    or needle in entry.category.lower()
+                )
+                row.setVisible(match)
+                any_visible = any_visible or match
+            section.setVisible(any_visible)
+
+    def _update_all_catalog_entries(self) -> None:
+        if self._warn_if_running() or self._installing_ids:
+            return
+        pending = find_available_updates(
+            self._catalog_entries, self._installed_versions()
+        )
+        if not pending:
+            return
+        self._update_queue = list(pending[1:])
+        self._install_catalog_entry(pending[0])
+
+    def _install_catalog_entry(self, entry: CatalogEntry) -> None:
+        if self._warn_if_running():
+            self._update_queue.clear()
+            return
+        if entry.id in self._installing_ids:
+            return
+        self._installing_ids.add(entry.id)
+        self._cat_status.setText(f"{t('Installing')} {entry.name}...")
+        self._rebuild_catalog()
+
+        ext_dir = manager.extensions_dir
+
+        def _task() -> object:
+            return self._catalog_installer(entry, ext_dir)
+
+        def _next_in_queue() -> None:
+            if self._update_queue and not self._closing:
+                nxt = self._update_queue.pop(0)
+                self._install_catalog_entry(nxt)
+
+        def _done(_result: object) -> None:
+            self._installing_ids.discard(entry.id)
+            self._after_change()
+            if entry.kind == "locale":
+                self._cat_status.setText(
+                    f"{t('Installed')} {entry.name}  ·  "
+                    f"{t('Switch language in Tools → Preferences → General')}"
+                )
+            else:
+                self._cat_status.setText(
+                    f"{t('Installed')} {entry.name}  ·  "
+                    f"{t('Now available in the Node Library')}"
+                )
+            _next_in_queue()
+
+        def _err(message: str) -> None:
+            self._installing_ids.discard(entry.id)
+            self._rebuild_catalog()
+            self._cat_status.setText(f"{entry.name}: {message}")
+            show_warning(self, t("Install extension"), f"{entry.name}: {message}")
+            _next_in_queue()
+
+        self._run_background(_task, _done, _err)
 
     def _accept_eula(self, entry: dict) -> None:
         dlg = _EulaDialog(entry["node_id"], entry["eula"], parent=self)
@@ -844,6 +1298,7 @@ class ExtensionsDialog(QDialog):
 
     def select_extension(self, extension_id: str) -> None:
         """Bring a specific extension into view (used by the add-node gate)."""
+        self._tabs.setCurrentIndex(0)
         self._search.setText("")
         for idx in range(self._list_layout.count()):
             item = self._list_layout.itemAt(idx)

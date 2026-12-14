@@ -68,6 +68,7 @@ from lynceus.processing.executor import (
 from lynceus.processing import provenance as prov
 from lynceus.processing.raster import RASTER_CELL_SIZE
 from lynceus.processing.steps import (
+    _resolve_tile_domains,
     build_ctx,
     build_dag,
     compile_pipeline,
@@ -275,6 +276,8 @@ class PipelineController:
         self._reused_tiles: set[str] = set()
         self._reused_barriers: set[str] = set()
         self._reused_prev: dict[str, tuple] = {}
+        # Source tag of each node's tiling domain (bundle attribution).
+        self._instance_tags: dict[str, str] = {}
         self._run_intermediate_ext: str = "laz"
         self._run_max_workers: int | None = None
         self._run_tiles_tmp: Path | None = None
@@ -334,8 +337,10 @@ class PipelineController:
         max_workers: int | None = None,
         memory_budget_bytes: int | None = None,
         operator: dict | None = None,
-        keep_intermediates: bool = False,
+        keep_intermediates: bool = True,
         file_overrides: dict[str, str] | None = None,
+        project_name: str = "",
+        project_path: str = "",
     ) -> None:
         """Start a complete pipeline run in a background worker.
 
@@ -347,7 +352,7 @@ class PipelineController:
         (Preferences > Performance): they never enter node fingerprints.
         ``operator`` (``{"name", "org"}``) is embedded in provenance sidecars
         and salts fingerprints (attribution changes recompute).
-        ``keep_intermediates`` (Preferences, default off) keeps per-tile
+        ``keep_intermediates`` (Preferences, default on) keeps per-tile
         intermediates and the shared tile cache so identical re-runs reuse
         previous sessions. Off: the session keeps only final products and
         every run re-tiles and recomputes from scratch. The flag never
@@ -360,6 +365,8 @@ class PipelineController:
         """
         self._run_max_workers = max_workers
         self._run_memory_budget_bytes = memory_budget_bytes
+        self._run_project_name = str(project_name or "").strip()
+        self._run_project_path = str(project_path or "").strip()
         self._run_operator = operator
         self._run_keep_intermediates = bool(keep_intermediates)
         self._begin_run()
@@ -750,7 +757,7 @@ class PipelineController:
             outputs_map: dict,
             cfg_map: dict,
         ) -> dict | None:
-            return _finalize._provenance_node_entry(
+            entry = _finalize._provenance_node_entry(
                 iid,
                 artifacts,
                 entry_fps,
@@ -766,6 +773,12 @@ class PipelineController:
                 node_failures=getattr(self, "_node_failures", {}),
                 warn_glob_mismatch=self._warn_glob_mismatch,
             )
+            if isinstance(entry, dict):
+                entry["files"] = _reuse._owned_bundle_files(
+                    entry.get("files") or [],
+                    self._instance_tags.get(iid, ""),
+                )
+            return entry
 
         return _finalize._save_provenance(
             session_dir,
@@ -870,7 +883,7 @@ class PipelineController:
         configs: dict | None = None,
         max_workers: int | None = None,
         memory_budget_bytes: int | None = None,
-        keep_intermediates: bool = False,
+        keep_intermediates: bool = True,
         file_overrides: dict[str, str] | None = None,
     ) -> None:
         try:
@@ -1684,6 +1697,26 @@ class PipelineController:
             )
         return names
 
+    def _instance_source_tags(
+        self, order: list[str], edges: list, configs: dict | None
+    ) -> dict[str, str]:
+        """Tile-id tag of the source domain each node works on ("" when none)."""
+        input_edges_by_node: dict[str, list] = {}
+        for edge in edges:
+            input_edges_by_node.setdefault(edge[1], []).append(edge)
+
+        def _caps_of(iid: str):
+            return self._modules.get(iid, iid), self._node_caps(iid, configs)
+
+        source_fps = getattr(self, "_run_source_fps", None) or {}
+        tags: dict[str, str] = {}
+        for iid, loader in _resolve_tile_domains(
+            order, input_edges_by_node, _caps_of
+        ).items():
+            fp = source_fps.get(loader or "", "")
+            tags[iid] = hashlib.sha1(fp.encode()).hexdigest()[:8] if fp else ""
+        return tags
+
     def _resolve_batch_reuse(
         self,
         order: list[str],
@@ -1697,6 +1730,7 @@ class PipelineController:
     ) -> dict[str, dict]:
         """Match and materialize reusable prior-session products for this batch."""
         reused: dict[str, dict] = {}
+        self._instance_tags = self._instance_source_tags(order, edges, configs)
         if getattr(self, "_run_keep_intermediates", True):
             candidates = [
                 (prev_dir, entry)
@@ -1726,7 +1760,15 @@ class PipelineController:
                 candidates, consumed, module_id, fps.get(iid, "")
             )
             if prev_dir and entry:
-                matched[iid] = (prev_dir, entry)
+                files = list(entry.get("files") or [])
+                # A ledger that captured a sibling instance's tiles is not
+                # trustworthy: its own files may have been a stale hardlink of
+                # them (see _owned_bundle_files).
+                owned = _reuse._owned_bundle_files(
+                    files, self._instance_tags.get(iid, "")
+                )
+                if owned == files:
+                    matched[iid] = (prev_dir, entry)
 
         tile_reuse, barrier_reuse = self._effective_reuse(
             order, edges, matched, configs
@@ -1753,6 +1795,25 @@ class PipelineController:
                 "info",
             )
         return reused
+
+    @staticmethod
+    def _infer_workflow_tags(modules) -> list[str]:
+        tags: set[str] = set()
+        for mod in modules or ():
+            m = str(mod or "").lower()
+            if ".lidar." in m:
+                tags.add("LiDAR")
+            elif ".raster." in m or "forestry" in m:
+                tags.add("Raster")
+            elif ".vector." in m:
+                tags.add("Vector")
+            elif ".table." in m or "open_meteo" in m:
+                tags.add("Table")
+            elif ".ml." in m:
+                tags.add("ML")
+            elif ".flow." in m:
+                tags.add("Flow")
+        return sorted(tags)
 
     def _write_batch_session_files(
         self,
@@ -1836,6 +1897,13 @@ class PipelineController:
                         {"iid": iid, "module": module}
                         for iid, module in self._modules.items()
                     ],
+                    "project_name": getattr(self, "_run_project_name", "") or "",
+                    "project_path": (
+                        prov.normalize_path(getattr(self, "_run_project_path", ""))
+                        if getattr(self, "_run_project_path", "")
+                        else ""
+                    ),
+                    "workflow_tags": self._infer_workflow_tags(self._modules.values()),
                     "source_meta": run_tiling.source_meta if run_tiling else {},
                     "reused_nodes": list(reused_nodes_list),
                     **(
@@ -2572,13 +2640,31 @@ class PipelineController:
 
     def _format_stage_progress(self) -> str:
         """Compact stage completion summary for live DAG progress and heartbeats."""
-        parts = []
-        for node_iid, total_n in self._stage_total.items():
-            label = self._module_label(node_iid)
-            parts.append(
-                f"{label} {self._stage_done.get(node_iid, 0)}/{total_n}"
-            )
-        return "  |  ".join(parts)
+        items = list(self._stage_total.items())
+        if not items:
+            return ""
+        done_stages = 0
+        active: list[str] = []
+        pending_count = 0
+        for node_iid, total_n in items:
+            cur = self._stage_done.get(node_iid, 0)
+            if total_n > 0 and cur >= total_n:
+                done_stages += 1
+            elif cur > 0:
+                active.append(f"{self._module_label(node_iid)} {cur}/{total_n}")
+            else:
+                pending_count += 1
+        parts: list[str] = []
+        if active:
+            shown = active[:2]
+            if len(active) > 2:
+                shown.append(f"+{len(active) - 2} active")
+            parts.append("  |  ".join(shown))
+        summary = f"Stages {done_stages}/{len(items)}"
+        if pending_count and not active:
+            summary += f" ({pending_count} pending)"
+        parts.insert(0, summary)
+        return "  ·  ".join(parts)
 
     def _make_dag_heartbeat(self, cb: PipelineCallbacks):
         """Emit periodic activity updates while a slow tile or barrier runs."""

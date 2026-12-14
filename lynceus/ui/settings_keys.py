@@ -28,6 +28,7 @@ RECENT_LIMIT_DEFAULT = 10
 SNAP_KEY = "snap_enabled"
 # Finals-only sessions: keep per-tile intermediates + shared tile cache.
 KEEP_INTERMEDIATES_KEY = "keep_intermediates"
+KEEP_INTERMEDIATES_DEFAULT = True
 # Color theme pack id (Preferences > General); "default" is the core dark. 
 THEME_KEY = "theme"
 THEME_DEFAULT = "default"
@@ -53,3 +54,14 @@ TERMINAL_HEIGHT_KEY = "terminal_panel_height"
 TERMINAL_HEIGHT_DEFAULT = 240
 # Optional explicit QGIS executable path (Preferences > General); "" = OS default.
 QGIS_EXECUTABLE_KEY = "qgis_executable"
+# Corporate network / proxy settings (Preferences > Network).
+PROXY_MODE_KEY = "network/proxy_mode"
+PROXY_MODE_DEFAULT = "system"
+PROXY_HTTP_KEY = "network/http_proxy"
+PROXY_HTTPS_KEY = "network/https_proxy"
+PROXY_NO_PROXY_KEY = "network/no_proxy"
+PROXY_NO_PROXY_DEFAULT = "localhost,127.0.0.1"
+PROXY_USER_KEY = "network/proxy_user"
+PROXY_USE_SYSTEM_CA_KEY = "network/use_system_ca"
+PROXY_USE_SYSTEM_CA_DEFAULT = True
+PROXY_CA_BUNDLE_KEY = "network/ca_bundle"

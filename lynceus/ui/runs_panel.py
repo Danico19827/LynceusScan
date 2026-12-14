@@ -24,6 +24,7 @@ from collections.abc import Callable
 from PySide6.QtCore import QObject, QProcess, QSettings, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -60,6 +61,7 @@ from lynceus.ui.runs_model import (
     _extract_source_names as _extract_source_names,
     _format_source_summary as _format_source_summary,
     _group_origins as _group_origins,
+    _group_sessions_by as _group_sessions_by,
     _is_session_dir as _is_session_dir,
     _iter_cache_files as _iter_cache_files,
     _open_dir as _open_dir,
@@ -71,6 +73,7 @@ from lynceus.ui.runs_model import (
     _rmtree_onerror as _rmtree_onerror,
     _session_badge as _session_badge,
     _session_children as _session_children,
+    _session_matches_category as _session_matches_category,
     _sessions_in as _sessions_in,
     _tiles_cache_dirs as _tiles_cache_dirs,
     _tiles_cache_size as _tiles_cache_size,
@@ -132,6 +135,43 @@ class RunsPanel(QWidget):
 
         layout.addWidget(self._build_header(), 0)
 
+        controls = QHBoxLayout()
+        controls.setContentsMargins(2, 0, 2, 0)
+        controls.setSpacing(4)
+
+        self._group_combo = QComboBox(self)
+        self._group_combo.setToolTip(t("Group runs by"))
+        for label, key in (
+            ("Project", "project"),
+            ("Source", "source"),
+            ("Date", "date"),
+        ):
+            self._group_combo.addItem(t(label), key)
+        saved_group = str(
+            QSettings(SETTINGS_ORG, SETTINGS_APP).value("runs_group_by", "project")
+            or "project"
+        )
+        gidx = self._group_combo.findData(saved_group)
+        self._group_combo.setCurrentIndex(gidx if gidx >= 0 else 0)
+        self._group_combo.currentIndexChanged.connect(self._on_group_mode_changed)
+        controls.addWidget(self._group_combo, 1)
+
+        self._category_combo = QComboBox(self)
+        self._category_combo.setToolTip(t("Filter by workflow or status"))
+        for label, key in (
+            ("All", "all"),
+            ("Failed", "failed"),
+            ("LiDAR", "lidar"),
+            ("Raster", "raster"),
+            ("ML", "ml"),
+            ("Table", "table"),
+            ("Vector", "vector"),
+        ):
+            self._category_combo.addItem(t(label), key)
+        self._category_combo.currentIndexChanged.connect(lambda _i: self.refresh())
+        controls.addWidget(self._category_combo, 1)
+        layout.addLayout(controls)
+
         self._filter_edit = QLineEdit(self)
         self._filter_edit.setObjectName("viewerFilterEdit")
         self._filter_edit.setClearButtonEnabled(True)
@@ -166,6 +206,11 @@ class RunsPanel(QWidget):
         layout.addWidget(self._empty_hint, 1)
         self._update_empty_state()
         self._update_buttons_state()
+
+    def _on_group_mode_changed(self, _index: int) -> None:
+        mode = str(self._group_combo.currentData() or "project")
+        QSettings(SETTINGS_ORG, SETTINGS_APP).setValue("runs_group_by", mode)
+        self.refresh()
 
     def _apply_run_filter(self, text: str) -> None:
         needle = (text or "").strip().lower()
@@ -317,24 +362,40 @@ class RunsPanel(QWidget):
         selected = self._selected_path()
         try:
             origins = self._collect_origins()
-            grouped = self._group_origins(origins, self._always_root)
         except Exception as exc:
             logger.warning("Runs refresh skipped: %s", exc)
             return
 
+        all_sessions: list[Path] = []
+        seen_sessions: set[Path] = set()
+        for sessions in origins.values():
+            for s in sessions:
+                if s not in seen_sessions:
+                    seen_sessions.add(s)
+                    all_sessions.append(s)
+
+        category = str(self._category_combo.currentData() or "all")
+        filtered_sessions = [
+            s for s in all_sessions if _session_matches_category(s, category)
+        ]
+        mode = str(self._group_combo.currentData() or "project")
+        buckets = _group_sessions_by(
+            filtered_sessions,
+            mode=mode,
+            unsaved_label=t("Unsaved project"),
+            no_source_label=t("No LiDAR source"),
+        )
+
         newest: Path | None = None
-        for _group, sources in grouped:
-            for _source, sessions in sources:
-                for session in sessions:
-                    if newest is None or session.name > newest.name:
-                        newest = session
+        for _key, sessions in buckets:
+            for session in sessions:
+                if newest is None or session.name > newest.name:
+                    newest = session
 
         self.tree.clear()
         self._populated.clear()
         root_label = self._always_root.name or str(self._always_root)
-        total = sum(
-            len(sessions) for _, sources in grouped for _, sessions in sources
-        )
+        total = len(filtered_sessions)
         root_item = QTreeWidgetItem(
             [f"{root_label}  [{t('Runs')}: {total}]"]
         )
@@ -343,35 +404,19 @@ class RunsPanel(QWidget):
         root_item.setData(0, Qt.ItemDataRole.FontRole, self._bold_font())
         self.tree.addTopLevelItem(root_item)
 
-        for group, sources in grouped:
-            if group:
-                group_path = self._always_root / group
-                group_item = QTreeWidgetItem([group])
-                group_item.setData(0, Qt.ItemDataRole.UserRole, str(group_path))
-                group_item.setData(0, Qt.ItemDataRole.ToolTipRole, str(group_path))
-                group_item.setData(0, Qt.ItemDataRole.FontRole, self._bold_font())
-                root_item.addChild(group_item)
-                parent = group_item
-            else:
-                parent = root_item
-            for source, sessions in sources:
-                if source:
-                    source_path = (
-                        (self._always_root / group / source)
-                        if group
-                        else (self._always_root / source)
-                    )
-                    source_item = QTreeWidgetItem([source])
-                    source_item.setData(0, Qt.ItemDataRole.UserRole, str(source_path))
-                    source_item.setData(0, Qt.ItemDataRole.ToolTipRole, str(source_path))
-                    parent.addChild(source_item)
-                    holder = source_item
-                else:
-                    holder = parent
-                for session in sessions:
-                    self._add_session(session, holder)
-        self._expand_newest(root_item, newest)
+        for key, sessions in buckets:
+            group_item = QTreeWidgetItem([f"{key} ({len(sessions)})"])
+            group_item.setData(0, Qt.ItemDataRole.UserRole, f"__group__:{mode}:{key}")
+            group_item.setData(0, Qt.ItemDataRole.ToolTipRole, key)
+            group_item.setData(0, Qt.ItemDataRole.FontRole, self._bold_font())
+            root_item.addChild(group_item)
+            for session in sessions:
+                self._add_session(session, group_item)
+            if newest is not None and newest in sessions:
+                group_item.setExpanded(True)
         root_item.setExpanded(True)
+        if self._filter_edit.text().strip():
+            self._apply_run_filter(self._filter_edit.text())
 
         if selected is not None:
             self._populate_ancestor(selected)

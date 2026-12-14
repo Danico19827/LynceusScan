@@ -37,6 +37,7 @@ OUTPUTS = (PortType.TABLE, PortType.RASTER)
 
 PROCESSING_SPECS = {
     "barrier_task": "barrier_satellite_time_series",
+    "requires_network": True,
     "input_ports": ("vector",),
     "output_ports": ("table", "raster"),
     "output_files": {

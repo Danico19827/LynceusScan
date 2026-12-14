@@ -108,6 +108,37 @@ class TwinBarrierTests(unittest.TestCase):
                 bctx.get("in1_path"), str(arts / "p2" / "concatenated.csv")
             )
 
+    def test_multi_source_tile_mosaic_twins_scope_apart(self) -> None:
+        from lynceus.processing.steps import build_dag, compile_pipeline
+
+        loader = "lynceus.nodes.lidar.source.load_las_laz"
+        dtm = "lynceus.nodes.lidar.terrain.generate_dtm"
+        nodes = [("l1", loader), ("d1", dtm), ("l2", loader), ("d2", dtm)]
+        edges = [
+            ("l1", "d1", "point_cloud", "point_cloud"),
+            ("l2", "d2", "point_cloud", "point_cloud"),
+        ]
+        order = compile_pipeline(nodes, edges)
+        modules = dict(nodes)
+        tiles = [
+            {"tile_id": "src1_c0_r0", "src_iid": "l1", "point_count": 100},
+            {"tile_id": "src2_c0_r0", "src_iid": "l2", "point_count": 100},
+        ]
+        tasks = {
+            t.task_id: t
+            for t in build_dag(
+                order, edges, tiles, {"session_dir": "out"}, modules=modules
+            )
+        }
+        self.assertEqual(tasks["d1|merge"].deps, {"d1|src1_c0_r0"})
+        self.assertEqual(tasks["d2|merge"].deps, {"d2|src2_c0_r0"})
+        # Each DTM branch writes to its own scoped subfolder so merge never
+        # mixes disjoint-source tiles into a giant 135 TiB mosaic.
+        self.assertEqual(tasks["d1|src1_c0_r0"].args[1]["tile_scope"], "d1")
+        self.assertEqual(tasks["d2|src2_c0_r0"].args[1]["tile_scope"], "d2")
+        self.assertEqual(tasks["d1|merge"].args[1]["tile_scope"], "d1")
+        self.assertEqual(tasks["d2|merge"].args[1]["tile_scope"], "d2")
+
 
 class LabeledCustomPortTests(unittest.TestCase):
     def test_portdef_custom_id_with_label(self) -> None:

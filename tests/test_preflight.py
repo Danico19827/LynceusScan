@@ -594,6 +594,23 @@ class ReprojectPreflightTests(unittest.TestCase):
         assert pf.area_m2 is not None
         self.assertGreater(pf.area_m2, 10_000_000.0)
 
+    def test_two_distant_clouds_same_crs_do_not_inflate_area(self) -> None:
+        a = _las12(1_000_000, 0.0, 0.0, 1000.0, 1000.0)
+        b = _las12(1_000_000, 50_000.0, 50_000.0, 51_000.0, 51_000.0)
+        self.addCleanup(_tmp, a)
+        self.addCleanup(_tmp, b)
+
+        pf = build_preflight(
+            [str(a), str(b)], [1.0], workers=4,
+            budget_bytes=8 * 1024 ** 3, cache_enabled=True, has_mosaic=True,
+        )
+        assert pf is not None
+        # Exact union of two 1 km2 squares is 2 km2 (200 tiles), never 2,601 km2.
+        self.assertAlmostEqual(pf.area_m2, 2_000_000.0)
+        self.assertEqual(pf.tile_count_est, 200)
+        self.assertEqual(pf.merge_floor_suggest, 0)
+        self.assertFalse(pf.ask_mosaic)
+
 
 if __name__ == "__main__":
     unittest.main()
