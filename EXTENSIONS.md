@@ -1,6 +1,6 @@
-# LynceusScan Extension Authoring Guide (Beta `0.1.0b6`)
+# LynceusScan Extension Authoring Guide (Beta `0.1.0b7`)
 
-> **Target release:** LynceusScan `0.1.0b6` (Beta 6)  
+> **Target release:** LynceusScan `0.1.0b7` (Beta 7)  
 > **Extensions repository:** <https://github.com/Danico19827/LynceusScan-Extensions>
 
 This guide is the complete, authoritative specification for creating, validating, packaging, and distributing LynceusScan extensions. It is written for **human extension authors** and **AI coding agents** generating extensions from scratch.
@@ -105,7 +105,7 @@ All packs (`node`, `locale`, `theme`) share the same v2 envelope validated by `E
 | `kind` | `str` | Recommended | `"node"` (default if omitted), `"locale"`, or `"theme"`. |
 | `display_name` | `str` | Optional | Human-readable pack title (defaults to `id`). |
 | `description` | `str` | Optional | Short pack summary. |
-| `min_app_version` | `str` | Optional | Minimum LynceusScan version string (e.g. `"0.1.0b6"`). |
+| `min_app_version` | `str` | Optional | Minimum LynceusScan version string (e.g. `"0.1.0b7"`). |
 | `license` | `str` | Optional | SPDX id matching `^[A-Za-z0-9][A-Za-z0-9.\-]*$`. Omitted defaults to `"GPL-3.0-or-later"`. |
 | `eula` | `str` | Optional | Consent text shown once before first use. Acceptance is persisted by SHA-256 hash in `%APPDATA%\LynceusScan\eulas.json`; until accepted in **File → Extensions...**, adding/running the pack is blocked. |
 | `disclaimer` | `str` | Optional | Short attribution/warning stamped into product provenance sidecars (individual nodes can override with `NODE_DISCLAIMER`). |
@@ -136,7 +136,7 @@ In `payload.nodes`, every entry requires `"id"` and `"file"`. Each node `"id"` *
   "description": "Custom raster and table utilities for LynceusScan.",
   "author": "Jane Doe",
   "license": "GPL-3.0-or-later",
-  "min_app_version": "0.1.0b6",
+  "min_app_version": "0.1.0b7",
   "homepage": "https://example.com/acme-lidar",
   "repository": "https://github.com/example/acme-lidar",
   "issues": "https://github.com/example/acme-lidar/issues",
@@ -230,7 +230,7 @@ Place these at the top level of your `.py` file using plain AST literals:
 
 #### Built-in `PortType` Hierarchy (`lynceus/nodes/ports.py`)
 
-Beta 6 uses a unified 6-type hierarchical port system (`PortType` enum):
+Beta 7 uses a unified 6-type hierarchical port system (`PortType` enum):
 
 | Enum Member | Canonical String ID | Color | Parent | Traits | Viewer Kind | Meaning |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -559,7 +559,7 @@ acme_tools/
   "description": "Compute basic summary statistics from any GeoTIFF raster.",
   "author": "Jane Doe",
   "license": "GPL-3.0-or-later",
-  "min_app_version": "0.1.0b6",
+  "min_app_version": "0.1.0b7",
   "payload": {
     "nodes": [
       {
@@ -891,3 +891,5 @@ Additional packages pinned in `requirements.txt` and collected in `build/Lynceus
 
 Publish your validated `.lxpkg` or pack folder to the community catalog repository:  
 <https://github.com/Danico19827/LynceusScan-Extensions>
+
+Starting in Beta 7, the online catalog is distributed as a signed index (`v1/index.json` paired with an Ed25519 signature `index.json.sig`).

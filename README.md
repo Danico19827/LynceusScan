@@ -1,4 +1,4 @@
-# LynceusScan — Public Beta (`0.1.0b6`)
+# LynceusScan — Public Beta (`0.1.0b7`)
 
 > **Versión en español:** [README.es.md](README.es.md) · **5-Minute Quickstart:** [docs/quickstart.md](docs/quickstart.md) · **Extension Authoring:** [EXTENSIONS.md](EXTENSIONS.md) ([es](EXTENSIONES.es.md))
 
@@ -10,7 +10,7 @@
 - **Extensions Catalog:** https://github.com/Danico19827/LynceusScan-Extensions
 - **Issues & Contact:** https://github.com/Danico19827/LynceusScan/issues · `lynceusscan@gmail.com`
 
-> **Public Beta Notice (`0.1.0b6`):** LynceusScan runs real multi-gigabyte LiDAR, raster, satellite, vector, and tabular workflows end to end, but node schemas, session layouts, and `.lynx` project schemas may still evolve before `1.0`. Always verify outputs against ground control points (ASPRS/USGS standards) before operational or commercial use.
+> **Public Beta Notice (`0.1.0b7`):** LynceusScan runs real multi-gigabyte LiDAR, raster, satellite, vector, and tabular workflows end to end, but node schemas, session layouts, and `.lynx` project schemas may still evolve before `1.0`. Always verify outputs against ground control points (ASPRS/USGS standards) before operational or commercial use.
 
 ---
 
@@ -25,12 +25,13 @@
    - [Step 2: Add Nodes & Wire Typed Ports](#step-2-add-nodes--wire-typed-ports)
    - [Step 3: Edit Efficiently (Groups, Mute, Replace, Insert on Wire)](#step-3-edit-efficiently-groups-mute-replace-insert-on-wire)
    - [Step 4: Run, Cache & Inspect Outputs (2D/3D/Table Viewers & QGIS)](#step-4-run-cache--inspect-outputs-2d3dtable-viewers--qgis)
-3. [Built-in Node Catalog (98 Nodes by Domain)](#built-in-node-catalog-98-nodes-by-domain)
+3. [Built-in Node Catalog (112 Nodes by Domain)](#built-in-node-catalog-112-nodes-by-domain)
    - [Key Pipeline Concepts](#key-pipeline-concepts)
-   - [Geospatial/LiDAR (30 Nodes)](#geospatiallidar-30-nodes)
-   - [Geospatial/Raster (28 Nodes)](#geospatialraster-28-nodes)
-   - [Geospatial/Imagery (5 Nodes)](#geospatialimagery-5-nodes)
-   - [Geospatial/Vector (20 Nodes)](#geospatialvector-20-nodes)
+   - [Geospatial/LiDAR (34 Nodes)](#geospatiallidar-34-nodes)
+   - [Geospatial/Raster (29 Nodes)](#geospatialraster-29-nodes)
+   - [Geospatial/Imagery (7 Nodes)](#geospatialimagery-7-nodes)
+   - [Geospatial/Vector (22 Nodes)](#geospatialvector-22-nodes)
+   - [Geospatial/ML (5 Nodes)](#geospatialml-5-nodes)
    - [Table (11 Nodes)](#table-11-nodes)
    - [Flow (4 Nodes)](#flow-4-nodes)
 4. [Extensions & Language Packs](#extensions--language-packs)
@@ -45,13 +46,13 @@
 
 ### Option A: Windows Installer (Per-User `.exe`)
 
-1. Download `LynceusScan-Setup-0.1.0b6.exe` from [GitHub Releases](https://github.com/Danico19827/LynceusScan/releases).
+1. Download `LynceusScan-Setup-0.1.0b7.exe` from [GitHub Releases](https://github.com/Danico19827/LynceusScan/releases).
 2. Run the Inno Setup installer (`packaging/LynceusScan.iss`). It installs **per-user** into `%LOCALAPPDATA%\Programs\LynceusScan` (no administrator privileges required) and associates `.lynx` project files.
    - *Note:* Beta executables are unsigned, so Windows SmartScreen may ask for confirmation on first launch.
 3. Launch **LynceusScan** from the Start Menu and accept the first-launch Terms & Conditions.
 4. **Silent / Automated Installation:**
    ```powershell
-   .\LynceusScan-Setup-0.1.0b6.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+   .\LynceusScan-Setup-0.1.0b7.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
    ```
    Uninstalling preserves your user data by default (unless you explicitly choose to wipe user data in the interactive uninstaller).
 
@@ -114,7 +115,7 @@ To open a `.lynx` project directly (bypassing the Start Launcher):
 ### Step 1: Launch & Start from a Template or Blank Canvas
 
 1. On startup, accept the Terms & Conditions dialog.
-2. The **Start Launcher** lets you open a **Blank Canvas**, **Open an existing `.lynx` project**, pick from **Recent Projects**, or start from one of **9 bundled localized project templates** (stored in `templates/`):
+2. The **Start Launcher** lets you open a **Blank Canvas**, **Open an existing `.lynx` project**, pick from **Recent Projects**, jump straight into **Quick Tools** (2×2 cards, including the standalone Point Cloud Inspector), or start from one of **9 bundled localized project templates** (stored in `templates/`, repaired and auto-laid out in `0.1.0b7`):
    - *Deep LiDAR File Analysis* · *Canopy Change Between Two CHMs* · *Large Dataset Segmented & Consolidated* · *LiDAR Flight Diagnostic* · *Forest Inventory (LiDAR + Extensions)* · *LiDAR Cloud Cleaning* · *High-Resolution Terrain Models (LiDAR)* · *3D Terrain Mesh & Hydrological Flood Simulation* · *Vegetation Indices (Multispectral)*
    - Opening a template starts an **untitled copy** so the template file is never overwritten.
    - You can also open templates later via **File → New From Template...** or save your own graph via **File → Save as Template...**.
@@ -147,7 +148,7 @@ Let's build a 6-node LiDAR terrain & canopy pipeline from scratch:
 - **Mute (Bypass) a Node:** Right-click any node → **Mute node** (or **Unmute node**) to skip it at runtime without deleting it; 1-in/1-out pass-throughs are bridged automatically.
 - **Replace a Node:** Right-click a node → **Replace node...** (or drag an output-compatible node from the library or canvas directly onto an existing node) to swap implementations while preserving compatible connections.
 - **Insert a Node on a Wire:** Right-click a wire → **Insert node...** (or drag a compatible node from the library directly onto a wire) to splice it inline. Double-click a wire to add bend waypoints.
-- **Viewport & Layout:** Press **`F`** to fit all nodes, **`Ctrl+0`** to reset view, **`Ctrl+1`** for 100% zoom, **`Ctrl+G`** to toggle grid snapping, or click **Auto-Layout** on the canvas toolbar. Saving (`Ctrl+S`) preserves both the graph and your current zoom/viewport center (`view`).
+- **Viewport & Layout:** Press **`F`** to fit all nodes, **`Ctrl+0`** to reset view, **`Ctrl+1`** for 100% zoom, **`Ctrl+G`** to toggle grid snapping, or click **Auto-Layout** on the canvas toolbar (symmetrical `auto_layout` with drag-aware wire routing). A global wheel guard keeps unfocused Inspector controls from scrolling accidentally. Saving (`Ctrl+S`) preserves both the graph and your current zoom/viewport center (`view`).
 
 ### Step 4: Run, Cache & Inspect Outputs (2D/3D/Table Viewers & QGIS)
 
@@ -156,7 +157,7 @@ Let's build a 6-node LiDAR terrain & canopy pipeline from scratch:
    - Subsequent runs automatically **reuse unchanged upstream nodes** via content-addressed fingerprints.
 2. Watch progress in the canvas and inspect outputs in the bottom-right **Outputs** gallery:
    - **2D Viewers:** `Raster2DViewer`, `Map2DViewer` (layered overlays + basemap presets), `Vector2DViewer`, and `ImageViewer` — supporting interactive class legends, cross-section elevation profiles, and pan/zoom.
-   - **3D Viewers:** `PointCloud3DViewer` (OpenGL LAS/LAZ viewer with ASPRS class filtering, color modes, and 3D cross-sections) and `Mesh3DViewer` (3D terrain & flood mesh `.glb` viewer).
+   - **3D Viewers & Interactive QA/QC:** `PointCloud3DViewer` (OpenGL LAS/LAZ viewer with GPU shader ASPRS class filtering, color modes, 3D cross-sections, and an interactive **Classify/Crop** editor featuring lasso/rect/circle/box rules, independent Classify/Crop tabs, manual preview/reset, and async LAS/LAZ export) and `Mesh3DViewer` (3D terrain & flood mesh `.glb` viewer). Launch the standalone QA/QC Point Cloud Inspector anytime via **Tools → Explore & Edit**, the quick toolbar, or the Start Launcher **Quick Tools** cards.
    - **Tabular & Metadata Viewers:** `TableCsvViewer` (paginated CSV tables) and `JsonTreeViewer` (provenance & `quality_report.json`).
    - *(Tip: Use **File → Open Preview...** (`Ctrl+Shift+O`) anytime to preview external `.las`/`.laz`, `.tif`, `.gpkg`/`.geojson`, `.csv`, or `.json` files without running a pipeline.)*
 3. **Open in QGIS:** Click **Open in QGIS** in the Outputs/Runs dock (or double-click `lynceus.qgz` inside the session folder). Every completed session writes:
@@ -166,9 +167,9 @@ Let's build a 6-node LiDAR terrain & canopy pipeline from scratch:
 
 ---
 
-## Built-in Node Catalog (98 Nodes by Domain)
+## Built-in Node Catalog (112 Nodes by Domain)
 
-All **98 built-in nodes** run Qt-free inside `lynceus/nodes/` so the exact same pipeline graph executes identically in the GUI and headless CLI.
+All **112 built-in nodes** run Qt-free inside `lynceus/nodes/` so the exact same pipeline graph executes identically in the GUI and headless CLI.
 
 ### Key Pipeline Concepts
 
@@ -179,12 +180,13 @@ All **98 built-in nodes** run Qt-free inside `lynceus/nodes/` so the exact same 
 - **Optional Ports (`required=False`) & Generic Type Variables:** Optional sockets appear hollow on the canvas (for example `Grid Vegetation`'s optional `DTM` input, `Fetch Satellite Imagery`'s optional AOI `Vector`, or `Raster Calculator`'s optional extra raster inputs). `Consolidate` uses a generic `type_var="T"` socket to automatically adapt to `Raster`, `Imagery`, `Vector`, or `Table`.
 
 <details>
-<summary><h3>Geospatial/LiDAR (30 Nodes)</h3></summary>
+<summary><h3>Geospatial/LiDAR (34 Nodes)</h3></summary>
 
 | Subcategory | Node Name | Module ID | Notes |
 |---|---|---|---|
 | **Source** | `File Info` | `lynceus.nodes.lidar.source.file_info` | Header, CRS, point-count & QA inspection |
 | **Source** | `Load LAS/LAZ` | `lynceus.nodes.lidar.source.load_las_laz` | Tiled streaming, auto-UTM, segmentation |
+| **Source** | `Raster to Point Cloud` | `lynceus.nodes.lidar.source.raster_to_point_cloud` | Generate georeferenced LAZ from DEM/DSM + optional RGB |
 | **Cleaning** | `Classify Noise` | `lynceus.nodes.lidar.clean.class_noise` | SOR / ROR outlier classification |
 | **Cleaning** | `Clip by Polygon` | `lynceus.nodes.lidar.clean.clip_polygon` | Clip cloud by polygon file or `Vector` port |
 | **Cleaning** | `Colorize Point Cloud` | `lynceus.nodes.lidar.clean.colorize_cloud` | Sample RGB bands from raster/imagery |
@@ -195,7 +197,10 @@ All **98 built-in nodes** run Qt-free inside `lynceus/nodes/` so the exact same 
 | **Cleaning** | `Filter by QA Flags` | `lynceus.nodes.lidar.clean.filter_qa_flags` | Filter synthetic/keypoint/withheld/overlap flags |
 | **Cleaning** | `Filter by Return` | `lynceus.nodes.lidar.clean.return_filter` | First, last, single, or multi-returns |
 | **Cleaning** | `Intensity Range` | `lynceus.nodes.lidar.clean.intensity_range` | Filter points by intensity bounds |
+| **Cleaning** | `Merge Point Clouds` | `lynceus.nodes.lidar.clean.merge_point_clouds` | Combine multiple LAZ/LAS clouds or tiled streams |
 | **Cleaning** | `Normalize Heights` | `lynceus.nodes.lidar.clean.normalize_heights` | Subtract ground / DTM to height above ground |
+| **Cleaning** | `Reclassify Points` | `lynceus.nodes.lidar.clean.reclassify` | Remap or unclassify LAS classes |
+| **Cleaning** | `Sample Raster to Point Cloud` | `lynceus.nodes.lidar.clean.sample_raster_to_cloud` | Sample arbitrary rasters into ExtraBytes |
 | **Cleaning** | `Scan Angle` | `lynceus.nodes.lidar.clean.scan_angle` | Filter points by scan angle |
 | **Cleaning** | `Transform Point Cloud` | `lynceus.nodes.lidar.clean.transform_point_cloud` | CRS reprojection, datum/Z shift & scale |
 | **Cleaning** | `Voxel Grid Downsampling` | `lynceus.nodes.lidar.clean.voxel_downsample` | 3D voxel thinning |
@@ -217,7 +222,7 @@ All **98 built-in nodes** run Qt-free inside `lynceus/nodes/` so the exact same 
 </details>
 
 <details>
-<summary><h3>Geospatial/Raster (28 Nodes)</h3></summary>
+<summary><h3>Geospatial/Raster (29 Nodes)</h3></summary>
 
 | Subcategory | Node Name | Module ID | Notes |
 |---|---|---|---|
@@ -241,6 +246,7 @@ All **98 built-in nodes** run Qt-free inside `lynceus/nodes/` so the exact same 
 | **Transform** | `Reclassify Raster` | `lynceus.nodes.raster.ops.reclassify_raster` | Value ranges/classes remapping |
 | **Transform** | `Reproject / Resample Raster` | `lynceus.nodes.raster.ops.reproject_raster` | CRS warp & resolution resampling |
 | **Analysis** | `CHM Difference` | `lynceus.nodes.raster.ops.chm_difference` | Multi-temporal canopy change (`CHM B - CHM A`) |
+| **Analysis** | `Fire Weather Index (FWI)` | `lynceus.nodes.raster.ops.fire_weather_index` | CFFWIS (Van Wagner 1987) across spatial/table formats |
 | **Analysis** | `Land Cover Transition Matrix` | `lynceus.nodes.raster.ops.transition_matrix` | Class-to-class change table |
 | **Analysis** | `Management Zones` | `lynceus.nodes.raster.ops.management_zones` | K-means / quantile zoning polygons |
 | **Analysis** | `Raster Calculator` | `lynceus.nodes.raster.ops.raster_calculator` | Safe numpy math expressions over up to 4 rasters |
@@ -253,28 +259,32 @@ All **98 built-in nodes** run Qt-free inside `lynceus/nodes/` so the exact same 
 </details>
 
 <details>
-<summary><h3>Geospatial/Imagery (5 Nodes)</h3></summary>
+<summary><h3>Geospatial/Imagery (7 Nodes)</h3></summary>
 
 | Subcategory | Node Name | Module ID | Notes |
 |---|---|---|---|
+| **Source** | `Fetch Basemap Orthomosaic` | `lynceus.nodes.imagery.fetch_basemap_ortho` | High-res georeferenced RGB GeoTIFF from XYZ tiles |
 | **Source** | `Fetch Satellite Imagery` | `lynceus.nodes.imagery.fetch_satellite` | Cloud-native STAC COG streaming (Sentinel-2 L2A, Landsat C2 L2, HLS 30 m) |
 | **Source** | `Input Imagery` | `lynceus.nodes.imagery.input_imagery` | Load local multiband optical/multispectral imagery |
 | **Preprocess** | `Cloud & Shadow Mask` | `lynceus.nodes.imagery.cloud_mask` | Mask clouds, cirrus, and cloud shadows using QA/SCL bands |
+| **Indices** | `Band Composite (RGB)` | `lynceus.nodes.imagery.band_composite` | RGB false-color & thematic satellite visualizations |
 | **Indices** | `Spectral Index` | `lynceus.nodes.raster.ops.vegetation_index` | NDVI, NDRE, GNDVI, NDMI, NDWI, NBR, NDBI, SAVI, VARI, GLI, or custom formula |
 | **Analysis** | `Satellite Time Series` | `lynceus.nodes.imagery.time_series` | Multi-date STAC composite & temporal statistics |
 
 </details>
 
 <details>
-<summary><h3>Geospatial/Vector (20 Nodes)</h3></summary>
+<summary><h3>Geospatial/Vector (22 Nodes)</h3></summary>
 
 | Subcategory | Node Name | Module ID | Notes |
 |---|---|---|---|
 | **Input** | `CSV Points to Vector` | `lynceus.nodes.vector.csv_to_vector` | Build point vector layer from XY/WKT columns |
+| **Input** | `Draw Polygons` | `lynceus.nodes.vector.draw_polygons` | Interactive satellite-map polygon digitizer |
 | **Input** | `Input DXF (CAD)` | `lynceus.nodes.vector.input_dxf` | Import AutoCAD `.dxf` drawings via `ezdxf` |
 | **Input** | `Input Vector` | `lynceus.nodes.vector.input_vector` | Load `.gpkg`, `.shp`, `.geojson`, etc. |
 | **Source** | `Fetch OGC Features (WFS / API)` | `lynceus.nodes.vector.fetch_ogc_features` | Query OGC WFS / OGC API Features endpoints |
 | **Source** | `Fetch OSM` | `lynceus.nodes.vector.fetch_osm` | Download OpenStreetMap vectors for an AOI |
+| **Geometry** | `Edit Vector` | `lynceus.nodes.vector.edit_vector` | Interactive satellite-map editor for existing vector layers |
 | **Geometry** | `Geometry Type Converter` | `lynceus.nodes.vector.geometry_converter` | Convert points/lines/polygons (centroids, boundaries) |
 | **Geometry** | `Multipart <-> Singlepart` | `lynceus.nodes.vector.multipart_singlepart` | Explode or collect multi-geometries |
 | **Geometry** | `Simplify / Smooth / Densify` | `lynceus.nodes.vector.simplify_smooth` | Douglas-Peucker, Chaikin smoothing, densification |
@@ -290,6 +300,19 @@ All **98 built-in nodes** run Qt-free inside `lynceus/nodes/` so the exact same 
 | **QA & Topology** | `Validate & Repair Geometry` | `lynceus.nodes.vector.validate_repair` | Check & fix invalid geometries (`make_valid`) |
 | **Export** | `Export Agricultural Prescription` | `lynceus.nodes.vector.export_prescription` | Export zone prescription maps |
 | **Export** | `Export Vector` | `lynceus.nodes.vector.export_vector` | Export `.gpkg`, `.geojson`, or `.dxf` |
+
+</details>
+
+<details>
+<summary><h3>Geospatial/ML (5 Nodes)</h3></summary>
+
+| Subcategory | Node Name | Module ID | Notes |
+|---|---|---|---|
+| **Analysis** | `Apply Point Classifier` | `lynceus.nodes.ml.apply_point_classifier` | Label points of one learned LAS class |
+| **Analysis** | `Cluster Objects (DBSCAN)` | `lynceus.nodes.ml.cluster_objects` | DBSCAN object clustering → polygons + metrics table |
+| **Analysis** | `Detect Patterns` | `lynceus.nodes.ml.detect_patterns` | Classify point cloud & vectorize matching objects |
+| **Analysis** | `Train Pattern Model` | `lynceus.nodes.ml.train_pattern_model` | Few-shot learning from positive/negative polygons |
+| **Analysis** | `Train Point Classifier` | `lynceus.nodes.ml.train_point_classifier` | Learn one LAS class from a classified cloud |
 
 </details>
 
@@ -331,12 +354,12 @@ All **98 built-in nodes** run Qt-free inside `lynceus/nodes/` so the exact same 
 LynceusScan supports three kinds of extensions packaged as **`.lxpkg`** (zip archives with a v2 `manifest.json`), `.lxext`, pack folders, or standalone `.py` node files:
 
 1. **Node Packs (`kind: "node"`):** Add domain nodes, custom `PortType` definitions (`PORT_TYPE_DEFS`), and optional `.i18n.json` sidecars.
-2. **Locale Packs (`kind: "locale"`):** Enable additional UI languages (14 language packs available in the extensions repo: `ar`, `bn`, `de`, `es`, `fr`, `hi`, `id`, `it`, `ja`, `ko`, `pl`, `pt-BR`, `ru`, `zh`).
+2. **Locale Packs (`kind: "locale"`):** Enable additional UI languages (14 language packs updated to `0.1.1` with 4,638 keys in the extensions repo: `ar`, `bn`, `de`, `es`, `fr`, `hi`, `id`, `it`, `ja`, `ko`, `pl`, `pt-BR`, `ru`, `zh`).
 3. **Theme Packs (`kind: "theme"`):** Custom color palettes (22 theme packs ship bundled alongside `default`: `catppuccin`, `catppuccin-latte`, `dark`, `dracula`, `ember`, `everforest`, `github-light`, `gruvbox`, `gruvbox-light`, `light`, `mono`, `nord`, `ocean`, `one-dark`, `phosphor`, `rose-pine`, `rose-pine-dawn`, `sepia`, `solarized-dark`, `solarized-light`, `tokyo-night`, `tokyo-night-light`).
 
 ### Installing & Managing Packs
 
-- **Download packs:** Open **Tools → Preferences → General → Language** and click **"Download additional language packs here"** (or use **Help → Get Extensions**), which opens https://github.com/Danico19827/LynceusScan-Extensions.
+- **Download packs:** Browse the signed online extensions catalog client (with **Ed25519** signature verification), or open **Tools → Preferences → General → Language** and click **"Download additional language packs here"** (or use **Help → Get Extensions**), which opens https://github.com/Danico19827/LynceusScan-Extensions.
 - **Install `.lxpkg` / `.py` packs:** Open **File → Extensions...**, click **Import extension...** (or **Import pack folder...**), or drag and drop `.lxpkg` / `.py` files directly onto the Extensions dialog or canvas.
 - **Switch language or theme:** Go to **Tools → Preferences → General**, choose your installed **Language** and **Theme**, and click **Ok** (updates immediately).
 - **Build your own extension:** See [EXTENSIONS.md](EXTENSIONS.md) ([en español](EXTENSIONES.es.md)) and use `.venv\Scripts\python -m lynceus.tools.extension_tool` (`scaffold`, `validate`, `pack`).
@@ -396,9 +419,9 @@ LynceusScan/
 ├── main.py                      # GUI entry point (QSS, T&C gate, StartDialog, MainWindow)
 ├── requirements.txt             # Pinned direct dependencies (Python 3.13, Win 10/11)
 ├── lynceus/
-│   ├── __init__.py              # __version__ ("0.1.0b6")
+│   ├── __init__.py              # __version__ ("0.1.0b7")
 │   ├── cli.py                   # Headless CLI (run, validate, nodes list)
-│   ├── mcp_server.py            # Local JSON-RPC MCP tool server (list_nodes, get_node_schema, read_product, ...)
+│   ├── mcp_server.py            # Local JSON-RPC MCP server & live bridge (list_nodes, get_node_schema, read_product, ...)
 │   ├── links.py                 # Single source of truth for public URLs
 │   ├── project.py               # .lynx JSON project serialization & validation
 │   ├── templates.py             # Bundled & user project template discovery/metadata
@@ -409,6 +432,7 @@ LynceusScan/
 │   │   ├── raster/              # input_raster & ops/ (+ terrain_derivatives strategies, vegetation_index)
 │   │   ├── imagery/             # STAC fetch, input_imagery, cloud_mask, time_series
 │   │   ├── vector/              # Input, source, geometry, transform, analysis, QA & topology, export
+│   │   ├── ml/                  # Point classifiers, few-shot pattern models, DBSCAN clustering
 │   │   ├── table/               # Input, transform, export
 │   │   └── flow/                # Consolidate, Group, Report Generator, Schema & QA Validator Gate
 │   ├── processing/              # Qt-free execution engine

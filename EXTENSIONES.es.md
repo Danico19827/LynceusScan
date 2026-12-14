@@ -1,7 +1,7 @@
-# Guía de creación de extensiones de LynceusScan (Beta `0.1.0b6`)
+# Guía de creación de extensiones de LynceusScan (Beta `0.1.0b7`)
 
 > **English:** [EXTENSIONS.md](EXTENSIONS.md) · **Documentación principal (ES):** [README.es.md](README.es.md)  
-> **Versión objetivo:** LynceusScan `0.1.0b6` (Beta 6)  
+> **Versión objetivo:** LynceusScan `0.1.0b7` (Beta 7)  
 > **Repositorio de extensiones:** <https://github.com/Danico19827/LynceusScan-Extensions>
 
 Esta guía es la especificación completa y autoritativa para crear, validar, empaquetar y distribuir extensiones de LynceusScan. Está redactada para ser clara e inequívoca tanto para **autores humanos** como para **agentes de IA de programación** que generen extensiones desde cero.
@@ -106,7 +106,7 @@ Todos los packs (`node`, `locale`, `theme`) comparten la misma envolvente v2 val
 | `kind` | `str` | Recomendado | `"node"` (valor por defecto si se omite), `"locale"` o `"theme"`. |
 | `display_name` | `str` | Opcional | Título legible del pack (por defecto toma el valor de `id`). |
 | `description` | `str` | Opcional | Resumen breve del pack. |
-| `min_app_version` | `str` | Opcional | Versión mínima de LynceusScan (p. ej. `"0.1.0b6"`). |
+| `min_app_version` | `str` | Opcional | Versión mínima de LynceusScan (p. ej. `"0.1.0b7"`). |
 | `license` | `str` | Opcional | Identificador SPDX que cumpla `^[A-Za-z0-9][A-Za-z0-9.\-]*$`. Si se omite, toma `"GPL-3.0-or-later"`. |
 | `eula` | `str` | Opcional | Texto de consentimiento mostrado una sola vez antes del primer uso. La aceptación se guarda por hash SHA-256 en `%APPDATA%\LynceusScan\eulas.json`; hasta aceptarse en **File → Extensions...** (o **Archivo → Extensiones...**), se bloquea agregar o ejecutar el pack. |
 | `disclaimer` | `str` | Opcional | Aviso breve de atribución o advertencia grabado en los sidecars de procedencia de los productos (cada nodo puede sobrescribirlo con `NODE_DISCLAIMER`). |
@@ -137,7 +137,7 @@ En `payload.nodes`, cada entrada requiere `"id"` y `"file"`. Cada `"id"` de nodo
   "description": "Custom raster and table utilities for LynceusScan.",
   "author": "Jane Doe",
   "license": "GPL-3.0-or-later",
-  "min_app_version": "0.1.0b6",
+  "min_app_version": "0.1.0b7",
   "homepage": "https://example.com/acme-lidar",
   "repository": "https://github.com/example/acme-lidar",
   "issues": "https://github.com/example/acme-lidar/issues",
@@ -231,7 +231,7 @@ Colócalas en el nivel superior de tu archivo `.py` usando literales AST simples
 
 #### Jerarquía integrada de `PortType` (`lynceus/nodes/ports.py`)
 
-La Beta 6 utiliza un sistema jerárquico unificado de 6 tipos de puerto (enum `PortType`):
+La Beta 7 utiliza un sistema jerárquico unificado de 6 tipos de puerto (enum `PortType`):
 
 | Miembro del Enum | ID string canónico | Color | Padre (`parent`) | Rasgos (`traits`) | Visor (`viewer_kind`) | Significado |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -560,7 +560,7 @@ acme_tools/
   "description": "Compute basic summary statistics from any GeoTIFF raster.",
   "author": "Jane Doe",
   "license": "GPL-3.0-or-later",
-  "min_app_version": "0.1.0b6",
+  "min_app_version": "0.1.0b7",
   "payload": {
     "nodes": [
       {
@@ -892,3 +892,5 @@ Paquetes adicionales fijados en `requirements.txt` y empaquetados en `build/Lync
 
 Publica tu `.lxpkg` o carpeta de pack validada en el repositorio comunitario del catálogo de extensiones:  
 <https://github.com/Danico19827/LynceusScan-Extensions>
+
+A partir de la Beta 7, el catálogo en línea se distribuye como un índice firmado (`v1/index.json` acompañado de una firma Ed25519 `index.json.sig`).
